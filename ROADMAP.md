@@ -77,14 +77,25 @@ cortex has only ever been validated on Qwen 2.5. A first real client
 (MyERP's assistant, under CMMC) cannot use Qwen, so cortex must run other
 model families, proven end to end, not just accepted by the loader.
 
-1. **Llama 3.x (IN PROGRESS).** Targets: Llama-3.2-3B-Instruct (dev loop),
-   Llama-3.1-8B-Instruct (the quality / tool-calling bar). Gaps:
-   - chat template chosen per model (today ChatML is hard-coded in
-     `cortex-cloud/src/chat.rs` and `cortex-local`);
-   - `llama3` RoPE frequency scaling (`rope_freqs.weight`), today warned
-     about and ignored;
-   - an e2e check: logits vs a llama.cpp reference on the same prompt,
-     plus a chat and a tool-call round trip.
+1. **Llama 3.x (3B WORKS, 2026-12-12; 8B blocked on VRAM).**
+   Llama-3.2-3B-Instruct answers correctly end to end (chat, tool call,
+   greedy + sampled). What it took:
+   - chat format detected per model (`cortex/src/chat_format.rs`; ChatML
+     token-identical, Llama 3 headers, review-#2 forgery-safe);
+   - `rope_freqs.weight` frequency factors applied (validated as untrusted);
+   - interleaved (NORM) RoPE served by reordering Q/K rows per head at
+     load: the GPU shaders are halved-only and silently ignored the layout;
+   - the Llama 3 pre-tokenizer split every space off its word (" capital"
+     became " " + "capital"): rewritten to the regex, alternation order
+     exact. `ternary-rs` (Falcon3 shares this splitter) likely has it too;
+   - greedy decode (`temperature: 0`) failed wgpu validation on every
+     model on this GPU: two argmax scratch buffers shared a heap lane.
+   Still open:
+   - **8B needs ~16 GB**: weights are expanded to f16 on the GPU, so
+     Llama-3.1-8B does not fit a 12 GB card (OOM at layer 17/32). Fix =
+     quantized (Q4_K / Q8_0) GPU matmul, or a >=24 GB card. Also: weight
+     OOM panics instead of returning an error.
+   - an e2e check of logits vs a llama.cpp reference on the same prompt.
 2. **Shim-author guide + SDK (NEXT).** The shim contract (manifest fields,
    ONNX input/output shapes, rule language, gate/steer/inject phases) is
    not written down in this repo; a developer must read `shims.rs`. Ship

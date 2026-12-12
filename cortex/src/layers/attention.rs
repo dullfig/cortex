@@ -122,6 +122,12 @@ impl MultiHeadAttention {
         }
     }
 
+    /// Scale this layer's RoPE frequencies by Llama 3.1+ `rope_freqs` factors.
+    /// See [`RoPE::apply_freq_factors`]; the loader validates `factors` first.
+    pub fn set_rope_freq_factors(&mut self, factors: &[f32]) {
+        self.rope.apply_freq_factors(factors);
+    }
+
     /// Set attention biases (Qwen2-style: Q, K, V projections have additive biases).
     pub fn set_biases(&mut self, q_bias: Vec<f32>, k_bias: Vec<f32>, v_bias: Vec<f32>) {
         assert_eq!(q_bias.len(), self.n_heads * self.head_dim, "q_bias size mismatch");

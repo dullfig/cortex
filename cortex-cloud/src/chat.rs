@@ -47,63 +47,52 @@ pub(crate) fn apply_chat_template(
     tools: Option<&[Tool]>,
     tokenizer: &Tokenizer,
 ) -> Vec<u32> {
-    // Review #2: build the token sequence PIECEWISE. Template scaffolding
-    // is encoded with special-token parsing; every client-supplied string
-    // (role, content, tool_call_id, tool JSON) is encoded LITERALLY, so a
-    // caller cannot forge a control token (e.g. `<|im_start|>system`) by
-    // putting its text in a message. Segment boundaries are exactly the
-    // ones the special-token scanner produced from the old single string,
-    // so benign requests tokenize identically to before.
-    let mut tokens: Vec<u32> = tokenizer.encode("", tokenizer.add_bos_default());
-    let special = |t: &mut Vec<u32>, s: &str| t.extend(tokenizer.encode(s, false));
-    let literal = |t: &mut Vec<u32>, s: &str| t.extend(tokenizer.encode_literal(s));
-
+    // The format (ChatML for Qwen, Llama 3 headers, ...) is detected from
+    // the tokenizer; `cortex::ChatFormat::encode` keeps review #2: template
+    // scaffolding is special-parsed, every client string (role, content,
+    // tool_call_id, tool JSON) is encoded LITERALLY so it cannot forge a
+    // control token. ChatML output is token-identical to the old builder.
+    let mut owned: Vec<(String, String)> = Vec::with_capacity(messages.len() + 1);
     for msg in messages {
-        special(&mut tokens, "<|im_start|>");
-        // role + "\n" + content [+ tool id] is ONE literal segment: the
-        // run the scanner would have BPE'd between the two control tokens.
-        let mut body = String::with_capacity(
-            msg.role.len() + 1 + msg.content.as_deref().map_or(0, str::len),
-        );
-        body.push_str(&msg.role);
-        body.push('\n');
-        if let Some(ref content) = msg.content {
-            body.push_str(content);
-        }
+        let mut content = msg.content.clone().unwrap_or_default();
         // For tool result messages, include the tool_call_id context
         if msg.role == "tool" {
             if let Some(ref id) = msg.tool_call_id {
-                body.push_str(&format!("\n[tool_call_id: {id}]"));
+                content.push_str(&format!("\n[tool_call_id: {id}]"));
             }
         }
-        literal(&mut tokens, &body);
-        special(&mut tokens, "<|im_end|>\n");
+        owned.push((msg.role.clone(), content));
     }
 
-    // If tools are provided, inject their definitions into the prompt
-    // so the model knows what's available. The tool JSON is client data.
+    // If tools are provided, inject their definitions as a system turn so
+    // the model knows what's available. The tool JSON is client data.
     if let Some(tools) = tools {
         if !tools.is_empty() {
-            special(&mut tokens, "<|im_start|>");
-            let mut body = String::from("system\n");
-            body.push_str("You have access to the following tools. To call a tool, respond with a JSON object in this exact format:\n");
-            body.push_str("{\"tool_call\": {\"name\": \"<function_name>\", \"arguments\": {<args>}}}\n\n");
-            body.push_str("Available tools:\n");
-            for tool in tools {
-                if let Ok(json) = serde_json::to_string_pretty(&tool.function) {
-                    body.push_str(&json);
-                    body.push('\n');
-                }
-            }
-            literal(&mut tokens, &body);
-            special(&mut tokens, "<|im_end|>\n");
+            owned.push(("system".to_string(), tool_instructions(tools)));
         }
     }
 
-    // Start the assistant turn
-    special(&mut tokens, "<|im_start|>assistant\n");
+    let turns: Vec<cortex::Turn<'_>> = owned
+        .iter()
+        .map(|(role, content)| cortex::Turn { role, content })
+        .collect();
+    cortex::ChatFormat::detect(tokenizer).encode(tokenizer, &turns)
+}
 
-    tokens
+/// The system-turn text that tells the model which tools it may call and
+/// the JSON shape to call them with (parsed back by the response builder).
+fn tool_instructions(tools: &[Tool]) -> String {
+    let mut body = String::new();
+    body.push_str("You have access to the following tools. To call a tool, respond with a JSON object in this exact format:\n");
+    body.push_str("{\"tool_call\": {\"name\": \"<function_name>\", \"arguments\": {<args>}}}\n\n");
+    body.push_str("Available tools:\n");
+    for tool in tools {
+        if let Ok(json) = serde_json::to_string_pretty(&tool.function) {
+            body.push_str(&json);
+            body.push('\n');
+        }
+    }
+    body
 }
 
 /// Review #1: how many tokens may be generated into a cache with `room`

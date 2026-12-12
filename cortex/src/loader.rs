@@ -91,16 +91,56 @@ fn load_linear_layer(
     // Quantized or float → dequantize to f32
     let tensor = gguf.load_float(name)?;
     expect_shape(&tensor, name, &expected)?;
+    Ok(build_linear(tensor, ctx))
+}
+
+/// A Q or K projection, with each head's output rows reordered by
+/// `head_order` when given (interleaved-RoPE models; see
+/// [`crate::layers::rope::deinterleave_order`]).
+fn load_qk_layer(
+    gguf: &GgufFile,
+    name: &str,
+    ctx: &LoadCtx,
+    expected: [usize; 2],
+    head_order: Option<&[usize]>,
+) -> Result<Box<dyn LinearLayer>, GgufError> {
+    let mut tensor = gguf.load_float(name)?;
+    expect_shape(&tensor, name, &expected)?;
+    if let Some(order) = head_order {
+        let cols = expected[1];
+        reorder_head_rows(tensor.data_mut(), order, cols);
+    }
+    Ok(build_linear(tensor, ctx))
+}
+
+/// Reorders rows within each head-sized block: destination row `i` of a
+/// block takes source row `order[i]`. `row_len` is 1 for bias vectors.
+/// The caller has checked the data is `n_heads * order.len()` rows long.
+fn reorder_head_rows(data: &mut [f32], order: &[usize], row_len: usize) {
+    let block = order.len() * row_len;
+    let mut src = vec![0.0f32; block];
+    for head in data.chunks_exact_mut(block) {
+        src.copy_from_slice(head);
+        for (dst_row, &src_row) in order.iter().enumerate() {
+            head[dst_row * row_len..(dst_row + 1) * row_len]
+                .copy_from_slice(&src[src_row * row_len..(src_row + 1) * row_len]);
+        }
+    }
+}
+
+fn build_linear(tensor: crate::tensor::FloatTensor, ctx: &LoadCtx) -> Box<dyn LinearLayer> {
     #[cfg(feature = "gpu")]
     if let Some(gpu) = ctx.gpu {
         // f16 packing requires even in_features; fall back to CPU if odd.
         if tensor.shape().len() == 2 && tensor.shape()[1] % 2 == 0 {
-            return Ok(Box::new(crate::layers::gpu_floatlinear::GpuFloatLinear::from_float_tensor(
+            return Box::new(crate::layers::gpu_floatlinear::GpuFloatLinear::from_float_tensor(
                 gpu.clone(), tensor,
-            )));
+            ));
         }
     }
-    Ok(Box::new(FloatLinear::from_float_tensor(tensor)))
+    #[cfg(not(feature = "gpu"))]
+    let _ = ctx;
+    Box::new(FloatLinear::from_float_tensor(tensor))
 }
 
 /// Review #18: the RoPE layout is a property of the architecture — what
@@ -250,6 +290,15 @@ pub fn load_from_gguf(
 
     // RoPE layout from the architecture (review #18).
     let rope_layout = rope_layout_for(arch)?;
+    // The GPU RoPE shaders implement the halved (NEOX) pairing only. An
+    // interleaved (NORM) model is served exactly by reordering each head's
+    // Q/K rows (evens, then odds) and running halved RoPE: q.k is unchanged
+    // and the rotation matches (rope::deinterleave_order). So every path,
+    // CPU and GPU, runs halved.
+    let qk_head_order: Option<Vec<usize>> = match rope_layout {
+        RoPELayout::Interleaved => Some(crate::layers::rope::deinterleave_order(head_dim)),
+        RoPELayout::Halved => None,
+    };
     info!(arch, ?rope_layout, "RoPE layout");
     if let Some(scaling) = &config.rope_scaling {
         tracing::warn!(
@@ -285,24 +334,51 @@ pub fn load_from_gguf(
     expect_shape(&embedding, "token_embd.weight", &[vocab, embed_dim])?;
     info!("loaded embedding: {:?}", embedding.shape());
 
+    // Llama 3.1+ long-context RoPE: one factor per frequency pair, shared by
+    // every layer. A model file is untrusted input, so the length and every
+    // value are checked here (RoPE::apply_freq_factors only asserts).
+    let rope_freq_factors = if gguf.tensor_info("rope_freqs.weight").is_some() {
+        let factors = load_vector(&gguf, "rope_freqs.weight", head_dim / 2)?;
+        if let Some(bad) = factors.iter().find(|k| !(k.is_finite() && **k > 0.0)) {
+            return Err(GgufError::InvalidConfig {
+                key: "rope_freqs.weight".to_string(),
+                value: bad.to_string(),
+                reason: "every RoPE frequency factor must be finite and > 0",
+            });
+        }
+        info!(n = factors.len(), "applying RoPE frequency factors (rope_freqs.weight)");
+        Some(factors)
+    } else {
+        None
+    };
+
     // Transformer blocks (n_layers validated <= MAX_LAYERS)
     let mut blocks = Vec::with_capacity(config.n_layers as usize);
 
     for i in 0..config.n_layers as usize {
-        let q_proj = load_linear_layer(&gguf, &format!("blk.{i}.attn_q.weight"), &ctx, [q_dim, embed_dim])?;
-        let k_proj = load_linear_layer(&gguf, &format!("blk.{i}.attn_k.weight"), &ctx, [kv_dim, embed_dim])?;
+        let order = qk_head_order.as_deref();
+        let q_proj = load_qk_layer(&gguf, &format!("blk.{i}.attn_q.weight"), &ctx, [q_dim, embed_dim], order)?;
+        let k_proj = load_qk_layer(&gguf, &format!("blk.{i}.attn_k.weight"), &ctx, [kv_dim, embed_dim], order)?;
         let v_proj = load_linear_layer(&gguf, &format!("blk.{i}.attn_v.weight"), &ctx, [kv_dim, embed_dim])?;
         let o_proj = load_linear_layer(&gguf, &format!("blk.{i}.attn_output.weight"), &ctx, [embed_dim, q_dim])?;
 
         let mut attention = MultiHeadAttention::with_rope_layout(
             q_proj, k_proj, v_proj, o_proj,
-            n_heads, n_kv_heads, head_dim, config.rope_theta, rope_layout,
+            n_heads, n_kv_heads, head_dim, config.rope_theta, RoPELayout::Halved,
         );
+
+        if let Some(factors) = &rope_freq_factors {
+            attention.set_rope_freq_factors(factors);
+        }
 
         // Optional attention biases (Qwen2 has Q/K/V biases)
         if gguf.tensor_info(&format!("blk.{i}.attn_q.bias")).is_some() {
-            let q_bias = load_vector(&gguf, &format!("blk.{i}.attn_q.bias"), q_dim)?;
-            let k_bias = load_vector(&gguf, &format!("blk.{i}.attn_k.bias"), kv_dim)?;
+            let mut q_bias = load_vector(&gguf, &format!("blk.{i}.attn_q.bias"), q_dim)?;
+            let mut k_bias = load_vector(&gguf, &format!("blk.{i}.attn_k.bias"), kv_dim)?;
+            if let Some(order) = order {
+                reorder_head_rows(&mut q_bias, order, 1);
+                reorder_head_rows(&mut k_bias, order, 1);
+            }
             let v_bias = load_vector(&gguf, &format!("blk.{i}.attn_v.bias"), kv_dim)?;
             if i == 0 {
                 info!("loading attention biases (Q/K/V)");
@@ -424,6 +500,7 @@ mod tests {
         arch: Option<&'static str>,
         hidden_act: Option<&'static str>,
         rope_scaling: Option<&'static str>,
+        rope_freqs: Option<Vec<f32>>,
     }
 
     /// A complete, loadable toy model: vocab 8, embed 8, 2 layers, 2 heads,
@@ -473,6 +550,10 @@ mod tests {
             b.add_tensor(&format!("blk.{i}.attn_norm.weight"), &[an as u64], F32, zeros(an));
             b.add_tensor(&format!("blk.{i}.ffn_norm.weight"), &[embed as u64], F32, zeros(embed));
         }
+        if let Some(f) = &c.rope_freqs {
+            let bytes: Vec<u8> = f.iter().flat_map(|v| v.to_le_bytes()).collect();
+            b.add_tensor("rope_freqs.weight", &[f.len() as u64], F32, bytes);
+        }
         let fnl = c.final_norm_len.unwrap_or(embed);
         b.add_tensor("output_norm.weight", &[fnl as u64], F32, zeros(fnl));
         b.build()
@@ -485,6 +566,52 @@ mod tests {
             #[cfg(feature = "gpu")]
             None,
         )
+    }
+
+    #[test]
+    fn reorder_head_rows_moves_whole_rows_per_head() {
+        // 2 heads x head_dim 4, rows of length 2: row r holds [r, r + 0.5].
+        let mut data: Vec<f32> = (0..8).flat_map(|r| [r as f32, r as f32 + 0.5]).collect();
+        reorder_head_rows(&mut data, &crate::layers::rope::deinterleave_order(4), 2);
+        let rows: Vec<f32> = data.chunks(2).map(|r| r[0]).collect();
+        assert_eq!(rows, vec![0.0, 2.0, 1.0, 3.0, 4.0, 6.0, 5.0, 7.0]);
+        assert!(data.chunks(2).all(|r| r[1] == r[0] + 0.5), "rows must move whole");
+        // Bias vectors: row_len 1.
+        let mut bias: Vec<f32> = (0..4).map(|v| v as f32).collect();
+        reorder_head_rows(&mut bias, &crate::layers::rope::deinterleave_order(4), 1);
+        assert_eq!(bias, vec![0.0, 2.0, 1.0, 3.0]);
+    }
+
+    #[test]
+    fn every_model_runs_halved_rope() {
+        // Interleaved (llama) is converted at load; halved (qwen2) is native.
+        for arch in ["llama", "qwen2"] {
+            let m = load(tiny_model(&Corrupt { arch: Some(arch), q_bias_len: Some(8), ..Default::default() }))
+                .unwrap_or_else(|e| panic!("{arch}: {e}"));
+            for blk in m.model.blocks() {
+                assert_eq!(blk.attention().rope().layout(), RoPELayout::Halved, "{arch}");
+            }
+        }
+    }
+
+    #[test]
+    fn rope_freqs_scale_every_layer() {
+        // head_dim 4 -> 2 frequency pairs; base 10000 -> inv_freq [1.0, 0.01].
+        let m = load(tiny_model(&Corrupt { rope_freqs: Some(vec![1.0, 8.0]), ..Default::default() }))
+            .expect("a model with valid rope_freqs must load");
+        for blk in m.model.blocks() {
+            let f = blk.attention().rope().inv_freq();
+            assert!((f[0] - 1.0).abs() < 1e-6);
+            assert!((f[1] - 0.01 / 8.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn malformed_rope_freqs_are_errors_not_panics() {
+        for bad in [vec![1.0], vec![1.0, 0.0], vec![1.0, -2.0], vec![f32::NAN, 1.0], vec![1.0, f32::INFINITY]] {
+            let r = load(tiny_model(&Corrupt { rope_freqs: Some(bad.clone()), ..Default::default() }));
+            assert!(r.is_err(), "rope_freqs {bad:?} must be rejected");
+        }
     }
 
     #[test]

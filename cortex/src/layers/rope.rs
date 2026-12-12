@@ -31,6 +31,22 @@ pub enum RoPELayout {
     Halved,
 }
 
+/// Row order that turns one head of an interleaved-RoPE projection into a
+/// halved-RoPE one: destination `i` takes source `order[i]` (evens, then
+/// odds). Applying it to both Q and K rows leaves every q·k dot product
+/// unchanged, and halved RoPE on the reordered vector equals the reordered
+/// interleaved RoPE, so the GPU (halved-only) shaders serve Llama-family
+/// models exactly. This undoes llama.cpp's HF→GGUF Q/K permutation.
+///
+/// # Arguments
+/// * `head_dim` - the per-head dimension (even)
+///
+/// # Returns
+/// `head_dim` source indices.
+pub fn deinterleave_order(head_dim: usize) -> Vec<usize> {
+    (0..head_dim / 2).map(|i| 2 * i).chain((0..head_dim / 2).map(|i| 2 * i + 1)).collect()
+}
+
 /// Rotary Position Embedding layer.
 ///
 /// Precomputes the inverse-frequency table at construction time.
@@ -65,6 +81,27 @@ impl RoPE {
             .collect();
 
         Self { dim, inv_freq, layout }
+    }
+
+    /// Applies per-frequency scaling factors (Llama 3.1+ `rope_freqs.weight`).
+    ///
+    /// Llama 3's long-context RoPE ships one factor per frequency pair; the
+    /// effective frequency is `inv_freq[i] / factors[i]` (llama.cpp's
+    /// `freq_factors`). Every RoPE consumer (CPU rotation, the GPU cos/sin
+    /// tables) reads `inv_freq`, so scaling it here covers all paths.
+    ///
+    /// # Arguments
+    /// * `factors` - one factor per frequency pair, length `dim / 2`, each
+    ///   finite and > 0 (the loader validates this before calling)
+    ///
+    /// # Panics
+    /// When the length or a value is invalid; the loader checks both first.
+    pub fn apply_freq_factors(&mut self, factors: &[f32]) {
+        assert_eq!(factors.len(), self.inv_freq.len(), "one RoPE freq factor per frequency pair");
+        for (f, &k) in self.inv_freq.iter_mut().zip(factors) {
+            assert!(k.is_finite() && k > 0.0, "RoPE freq factor must be finite and > 0");
+            *f /= k;
+        }
     }
 
     /// Dimension this RoPE layer was created for.
@@ -220,6 +257,45 @@ mod tests {
         // θ_1 = 1 / (10000^(2/4)) = 1/100 = 0.01
         assert!((rope.inv_freq()[0] - 1.0).abs() < 1e-6);
         assert!((rope.inv_freq()[1] - 0.01).abs() < 1e-6);
+    }
+
+    /// The loader turns an interleaved model into a halved one by reordering
+    /// each head's Q/K rows with `deinterleave_order`. That is only sound if
+    /// halved RoPE on the reordered vector == the reordered interleaved RoPE.
+    #[test]
+    fn deinterleave_turns_interleaved_rope_into_halved() {
+        let dim = 8;
+        let order = deinterleave_order(dim);
+        assert_eq!(order, vec![0, 2, 4, 6, 1, 3, 5, 7]);
+        let inter = RoPE::with_layout(dim, 10000.0, RoPELayout::Interleaved);
+        let halved = RoPE::with_layout(dim, 10000.0, RoPELayout::Halved);
+        let x: Vec<f32> = (0..dim).map(|i| ((i * 37 + 11) % 17) as f32 / 7.0 - 1.0).collect();
+        for pos in [0usize, 1, 5, 300] {
+            let a: Vec<f32> = {
+                let r = inter.forward(&x, pos);
+                order.iter().map(|&s| r[s]).collect()
+            };
+            let px: Vec<f32> = order.iter().map(|&s| x[s]).collect();
+            let b = halved.forward(&px, pos);
+            for (u, v) in a.iter().zip(&b) {
+                assert!((u - v).abs() < 1e-5, "pos {pos}: {a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn freq_factors_divide_inv_freq() {
+        // Llama 3.1+ rope_freqs: effective freq = inv_freq / factor.
+        let mut rope = RoPE::new(4, 10000.0);
+        rope.apply_freq_factors(&[1.0, 8.0]);
+        assert!((rope.inv_freq()[0] - 1.0).abs() < 1e-6);
+        assert!((rope.inv_freq()[1] - 0.01 / 8.0).abs() < 1e-9);
+    }
+
+    #[test]
+    #[should_panic(expected = "one RoPE freq factor per frequency pair")]
+    fn freq_factors_wrong_length_panics() {
+        RoPE::new(4, 10000.0).apply_freq_factors(&[1.0]);
     }
 
     #[test]
