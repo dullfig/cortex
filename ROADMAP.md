@@ -71,6 +71,35 @@ stable, deployable state on 2026-06-13 (device-probe consumption followed
 TTFT cliff, no panics under normal load. The tensor-core decode win is the
 one unfinished piece of the original perf bar.
 
+## Stage F — Model families + developer surface (ACTIVE 2026-12-12)
+
+cortex has only ever been validated on Qwen 2.5. A first real client
+(MyERP's assistant, under CMMC) cannot use Qwen, so cortex must run other
+model families, proven end to end, not just accepted by the loader.
+
+1. **Llama 3.x (IN PROGRESS).** Targets: Llama-3.2-3B-Instruct (dev loop),
+   Llama-3.1-8B-Instruct (the quality / tool-calling bar). Gaps:
+   - chat template chosen per model (today ChatML is hard-coded in
+     `cortex-cloud/src/chat.rs` and `cortex-local`);
+   - `llama3` RoPE frequency scaling (`rope_freqs.weight`), today warned
+     about and ignored;
+   - an e2e check: logits vs a llama.cpp reference on the same prompt,
+     plus a chat and a tool-call round trip.
+2. **Shim-author guide + SDK (NEXT).** The shim contract (manifest fields,
+   ONNX input/output shapes, rule language, gate/steer/inject phases) is
+   not written down in this repo; a developer must read `shims.rs`. Ship
+   `SHIMS.md` + a `shim-sdk/` folder: collect training vectors via
+   `POST /v1/shims/embed`, train a small classifier, export ONNX, manifest
+   template, `PUT` + `POST /v1/shims/infer` to test; one worked example
+   (e.g. an "off-topic for ERP" gate). This is the shim-author API,
+   separate from the OpenAPI for talking to a running cortex.
+   *Later, only if a caller needs logic JSON rules cannot express:*
+   WASM/WIT shims for the decision layer (the shim decides, cortex executes
+   the GPU math; never per-token WASM in the forward pass).
+3. **More US-origin families (LATER, on demand):** IBM Granite 3.x
+   (embedding/residual/attention/logit multipliers), Microsoft Phi-4-mini
+   (fused QKV / gate-up split), Google Gemma (norm offset, GeGLU, softcaps).
+
 ## Stage M — Memory / retrieval (the real next code phase)
 
 Not in the old roadmap, but this is what "cortex resumes" actually means
