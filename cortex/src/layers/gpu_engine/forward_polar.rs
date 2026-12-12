@@ -446,10 +446,10 @@ impl GpuEngine {
 
         // Last-token slice buffer (packed f16, [embed_dim/2] u32s).
         let last_token_bytes = (self.embed_dim * 2) as u64;
-        let last_token_buf = lane_alloc(&self.gpu.transient_heap_c, last_token_bytes, "forward_polar_argmax.last_token_packed");
+        let last_token_buf = lane_alloc(&self.gpu.transient_heap_a, last_token_bytes, "forward_polar_argmax.last_token_packed");
         let logits_bytes = (lm_head.vocab_size * std::mem::size_of::<f32>()) as u64;
         let logits_buf = lane_alloc(&self.gpu.transient_heap_c, logits_bytes, "forward_polar_argmax.logits");
-        let token_id_buf = lane_alloc(&self.gpu.transient_heap_c, 4, "forward_polar_argmax.token_id");
+        let token_id_buf = lane_alloc(&self.gpu.transient_heap_b, 4, "forward_polar_argmax.token_id");
         let readback = ReadbackSpan::allocate(&self.gpu, &[4], "forward_polar_argmax.readback");
 
         let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

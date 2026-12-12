@@ -1022,14 +1022,19 @@ impl GpuEngine {
             );
         }
 
+        // Lanes: the LM-head dispatch reads last_token and writes logits;
+        // the argmax dispatch reads logits and writes token_id. Each pair
+        // MUST sit in different lanes: two slices of one heap backing
+        // buffer bound read-only + read-write in one dispatch is a wgpu
+        // validation error (conflicting usages). Hence A / C / B.
         // Last-token slice buffer (packed f16, [embed_dim/2] u32s).
         let last_token_bytes = (self.embed_dim * 2) as u64;
-        let last_token_buf = lane_alloc(&self.gpu.transient_heap_c, last_token_bytes, "forward_with_cache_argmax.last_token_packed");
+        let last_token_buf = lane_alloc(&self.gpu.transient_heap_a, last_token_bytes, "forward_with_cache_argmax.last_token_packed");
         // Vocab-sized f32 logits buffer.
         let logits_bytes = (lm_head.vocab_size * std::mem::size_of::<f32>()) as u64;
         let logits_buf = lane_alloc(&self.gpu.transient_heap_c, logits_bytes, "forward_with_cache_argmax.logits");
         // 4-byte argmax output + its readback region.
-        let token_id_buf = lane_alloc(&self.gpu.transient_heap_c, 4, "forward_with_cache_argmax.token_id");
+        let token_id_buf = lane_alloc(&self.gpu.transient_heap_b, 4, "forward_with_cache_argmax.token_id");
         let readback = ReadbackSpan::allocate(&self.gpu, &[4], "forward_with_cache_argmax.readback");
 
         let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
