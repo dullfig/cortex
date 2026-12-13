@@ -1048,114 +1048,114 @@ fn is_other(ch: char) -> bool {
 fn llama3_pre_tokenize(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
+    let is_nl = |c: char| c == '\r' || c == '\n';
+    let is_letter = |c: char| c.is_alphabetic();
+    let is_number = |c: char| c.is_numeric();
     let mut result = Vec::new();
     let mut i = 0;
 
+    // At each position, try the regex alternatives IN ORDER; the first that
+    // matches wins (that is how the regex engine splits).
     while i < n {
-        // 1. Case-insensitive contractions: 's|'t|'re|'ve|'m|'ll|'d
-        if (chars[i] == '\'' || chars[i] == '\u{2019}') && i + 1 < n {
-            if let Some(contraction) = try_contraction_ci(&chars, i) {
-                result.push(contraction.0);
-                i += contraction.1;
+        let c = chars[i];
+        let take = |result: &mut Vec<String>, from: usize, to: usize| {
+            result.push(chars[from..to].iter().collect::<String>());
+        };
+
+        // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if (c == '\'' || c == '\u{2019}') && i + 1 < n {
+            if let Some((word, len)) = try_contraction_ci(&chars, i) {
+                result.push(word);
+                i += len;
                 continue;
             }
         }
 
-        // 2. [^\r\n\p{L}\p{N}]?\p{L}+ — optional non-letter-digit-newline char + letters
-        if chars[i].is_alphabetic() {
-            let start = i;
-            while i < n && chars[i].is_alphabetic() {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            result.push(word);
-            continue;
-        }
-        if !chars[i].is_alphanumeric() && chars[i] != '\r' && chars[i] != '\n'
-            && !chars[i].is_whitespace()
-            && i + 1 < n && chars[i + 1].is_alphabetic()
-        {
-            let start = i;
-            i += 1; // skip the non-letter-digit prefix char
-            while i < n && chars[i].is_alphabetic() {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            result.push(word);
-            continue;
-        }
-
-        // 3. \p{N}{1,3} — digits in groups of 1-3
-        if chars[i].is_numeric() {
-            let start = i;
-            let mut count = 0;
-            while i < n && chars[i].is_numeric() && count < 3 {
-                i += 1;
-                count += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            result.push(word);
-            continue;
-        }
-
-        // 4. \s*[\r\n]+ — whitespace followed by newlines
-        if chars[i] == '\r' || chars[i] == '\n' {
-            let start = i;
-            while i < n && (chars[i] == '\r' || chars[i] == '\n') {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            result.push(word);
-            continue;
-        }
-        if chars[i].is_whitespace() {
-            // Look ahead: is there a \r\n coming?
-            let start = i;
-            let mut j = i;
-            while j < n && chars[j].is_whitespace() && chars[j] != '\r' && chars[j] != '\n' {
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+ (the optional prefix may be a SPACE
+        //    or punctuation: " capital", "(hello").
+        let letters_from = if is_letter(c) {
+            Some(i)
+        } else if !is_nl(c) && !is_number(c) && i + 1 < n && is_letter(chars[i + 1]) {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(mut j) = letters_from {
+            while j < n && is_letter(chars[j]) {
                 j += 1;
             }
-            if j < n && (chars[j] == '\r' || chars[j] == '\n') {
-                // \s*[\r\n]+
-                i = j;
-                while i < n && (chars[i] == '\r' || chars[i] == '\n') {
-                    i += 1;
-                }
-                let word: String = chars[start..i].iter().collect();
-                result.push(word);
+            take(&mut result, i, j);
+            i = j;
+            continue;
+        }
+
+        // 3. \p{N}{1,3}
+        if is_number(c) {
+            let mut j = i;
+            while j < n && j - i < 3 && is_number(chars[j]) {
+                j += 1;
+            }
+            take(&mut result, i, j);
+            i = j;
+            continue;
+        }
+
+        // 4. ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+        let other_from = if is_other(c) {
+            Some(i)
+        } else if c == ' ' && i + 1 < n && is_other(chars[i + 1]) {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(mut j) = other_from {
+            while j < n && is_other(chars[j]) {
+                j += 1;
+            }
+            while j < n && is_nl(chars[j]) {
+                j += 1;
+            }
+            take(&mut result, i, j);
+            i = j;
+            continue;
+        }
+
+        // Whitespace branches. `run_end` = end of the maximal whitespace run.
+        let mut run_end = i;
+        while run_end < n && chars[run_end].is_whitespace() {
+            run_end += 1;
+        }
+        if run_end > i {
+            // 5. \s*[\r\n]+ — up to the LAST newline inside the run.
+            if let Some(last_nl) = (i..run_end).rev().find(|&k| is_nl(chars[k])) {
+                take(&mut result, i, last_nl + 1);
+                i = last_nl + 1;
                 continue;
             }
-
-            // 6. \s+(?!\S)|\s+ — trailing whitespace or whitespace before more content
-            while i < n && chars[i].is_whitespace() && chars[i] != '\r' && chars[i] != '\n' {
-                i += 1;
+            // 6. \s+(?!\S) — at end of text take it all; before more text,
+            //    leave the last whitespace char for the next token.
+            if run_end == n {
+                take(&mut result, i, run_end);
+                i = run_end;
+                continue;
             }
-            // If followed by non-whitespace, this is the \s+ branch
-            let word: String = chars[start..i].iter().collect();
-            result.push(word);
+            if run_end - i >= 2 {
+                take(&mut result, i, run_end - 1);
+                i = run_end - 1;
+                continue;
+            }
+            // 7. \s+ — a single whitespace char before a non-space that no
+            //    branch above claimed (e.g. before a digit).
+            take(&mut result, i, run_end);
+            i = run_end;
             continue;
         }
 
-        // 5. " ?[^\s\p{L}\p{N}]+[\r\n]*" — optional space + non-alphanum-non-whitespace + optional newlines
-        if is_other(chars[i]) {
-            let start = i;
-            while i < n && is_other(chars[i]) {
-                i += 1;
-            }
-            // Consume trailing \r\n
-            while i < n && (chars[i] == '\r' || chars[i] == '\n') {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            result.push(word);
-            continue;
-        }
-
-        // Catch-all: single character
-        result.push(chars[i].to_string());
+        // Unreachable in practice (every char is letter, number, other or
+        // whitespace); keep the split lossless regardless.
+        take(&mut result, i, i + 1);
         i += 1;
     }
-
     result
 }
 
@@ -2102,8 +2102,38 @@ mod tests {
 
     #[test]
     fn llama3_pretokenize_simple() {
+        // `[^\r\n\p{L}\p{N}]?\p{L}+`: the optional prefix char may be a
+        // space, so a word keeps its leading space (" world" is token 1917
+        // in Llama 3; "Hello world" encodes as [9906, 1917]).
         let words = llama3_pre_tokenize("hello world");
-        assert_eq!(words, vec!["hello", " ", "world"]);
+        assert_eq!(words, vec!["hello", " world"]);
+    }
+
+    /// Exact splits from the Llama 3 regex, alternation order respected.
+    #[test]
+    fn llama3_pretokenize_matches_the_regex() {
+        let cases: &[(&str, &[&str])] = &[
+            ("The capital of France is", &["The", " capital", " of", " France", " is"]),
+            // \s+(?!\S) leaves the last space for the next word.
+            ("Hello  world", &["Hello", " ", " world"]),
+            // ` ?[^\s\p{L}\p{N}]+`: a space attaches to punctuation.
+            ("a .", &["a", " ."]),
+            ("hello, world!", &["hello", ",", " world", "!"]),
+            // Digits never take a space; groups of at most three.
+            ("x 1234567", &["x", " ", "123", "456", "7"]),
+            ("hi\n\nthere", &["hi", "\n\n", "there"]),
+            // \s*[\r\n]+ ends at the last newline of the whitespace run.
+            ("a  \n b", &["a", "  \n", " b"]),
+            // Trailing whitespace stays whole.
+            ("end  ", &["end", "  "]),
+            ("I'm", &["I", "'m"]),
+            // A punctuation prefix glues to the word.
+            ("(hello)", &["(hello", ")"]),
+            ("\n\nExplain it.", &["\n\n", "Explain", " it", "."]),
+        ];
+        for (text, want) in cases {
+            assert_eq!(llama3_pre_tokenize(text), *want, "text {text:?}");
+        }
     }
 
     #[test]
@@ -2137,11 +2167,19 @@ mod tests {
     }
 
     #[test]
-    fn llama3_pretokenize_whitespace_separate() {
-        // Unlike GPT-2, LLaMA3 does NOT attach leading space to words
+    fn llama3_pretokenize_attaches_leading_space() {
+        // Regression: an earlier version believed LLaMA3 does NOT attach a
+        // leading space to words and split every space off on its own, so
+        // Llama 3 saw text it was never trained on (garbage generations).
         let words = llama3_pre_tokenize("hello world");
         assert_eq!(words[0], "hello");
-        // Space should be separate from "world"
-        assert!(words.iter().any(|w| w == "world"), "got: {:?}", words);
+        assert!(words.iter().any(|w| w == " world"), "got: {:?}", words);
+    }
+
+    #[test]
+    fn llama3_pretokenize_is_lossless() {
+        for text in ["  a  b\r\n\tc 12 ,. x", "\u{00e9}t\u{00e9} \u{4e2d}\u{6587}!", "", "   ", "\n"] {
+            assert_eq!(llama3_pre_tokenize(text).concat(), text);
+        }
     }
 }

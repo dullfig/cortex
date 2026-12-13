@@ -241,39 +241,24 @@ impl CortexLocal {
         messages: &[ChatMessage],
         tools: Option<&[Tool]>,
     ) -> Vec<u32> {
-        // Review #2 (mirrors cortex-cloud): scaffolding is encoded with
-        // special-token parsing; every client-supplied string is encoded
-        // LITERALLY so a message cannot forge a control token. Segment
-        // boundaries match what the special-token scanner produced from
-        // the old single string, so benign input tokenizes identically.
+        // Mirrors cortex-cloud: the format (ChatML, Llama 3, ...) is detected
+        // from the tokenizer, and `cortex::ChatFormat::encode` keeps review
+        // #2 (client strings encoded literally, never as control tokens).
         let tk = &self.tokenizer;
-        let mut tokens: Vec<u32> = tk.encode("", tk.add_bos_default());
-        let special = |t: &mut Vec<u32>, s: &str| t.extend(tk.encode(s, false));
-        let literal = |t: &mut Vec<u32>, s: &str| t.extend(tk.encode_literal(s));
-
+        let mut owned: Vec<(String, String)> = Vec::with_capacity(messages.len() + 1);
         for msg in messages {
-            special(&mut tokens, "<|im_start|>");
-            let mut body = String::with_capacity(
-                msg.role.len() + 1 + msg.content.as_deref().map_or(0, str::len),
-            );
-            body.push_str(&msg.role);
-            body.push('\n');
-            if let Some(ref content) = msg.content {
-                body.push_str(content);
-            }
+            let mut content = msg.content.clone().unwrap_or_default();
             if msg.role == "tool" {
                 if let Some(ref id) = msg.tool_call_id {
-                    body.push_str(&format!("\n[tool_call_id: {id}]"));
+                    content.push_str(&format!("\n[tool_call_id: {id}]"));
                 }
             }
-            literal(&mut tokens, &body);
-            special(&mut tokens, "<|im_end|>\n");
+            owned.push((msg.role.clone(), content));
         }
 
         if let Some(tools) = tools {
             if !tools.is_empty() {
-                special(&mut tokens, "<|im_start|>");
-                let mut body = String::from("system\n");
+                let mut body = String::new();
                 body.push_str("You have access to the following tools. To call a tool, respond with a JSON object in this exact format:\n");
                 body.push_str("{\"tool_call\": {\"name\": \"<function_name>\", \"arguments\": {<args>}}}\n\n");
                 body.push_str("Available tools:\n");
@@ -283,14 +268,15 @@ impl CortexLocal {
                         body.push('\n');
                     }
                 }
-                literal(&mut tokens, &body);
-                special(&mut tokens, "<|im_end|>\n");
+                owned.push(("system".to_string(), body));
             }
         }
 
-        special(&mut tokens, "<|im_start|>assistant\n");
-
-        tokens
+        let turns: Vec<cortex::Turn<'_>> = owned
+            .iter()
+            .map(|(role, content)| cortex::Turn { role, content })
+            .collect();
+        cortex::ChatFormat::detect(tk).encode(tk, &turns)
     }
 
     fn build_response_message(

@@ -1181,6 +1181,45 @@
     }
 
     #[test]
+    fn greedy_argmax_with_cache_matches_full_forward() {
+        // The server's temperature-0 path (forward_with_cache_argmax). Its
+        // LM-head and argmax dispatches each read one scratch buffer and
+        // write another; those must not be slices of the same heap backing
+        // buffer, or wgpu rejects the dispatch (conflicting usages). It had
+        // no test, which is how a same-lane allocation shipped.
+        use crate::layers::gpu_kv_cache::GpuKvCache;
+
+        let Some(gpu) = GpuDevice::try_new() else { return };
+        let gpu = Arc::new(gpu);
+
+        let gpu_model = toy_float_multi_block_for_gpu(gpu.clone(), 2);
+        let attn0 = gpu_model.blocks()[0].attention();
+        let n_layers = gpu_model.n_layers();
+        let n_kv_heads = attn0.n_kv_heads();
+        let head_dim = attn0.head_dim();
+        let vocab_size = gpu_model.vocab_size();
+
+        let engine = GpuEngine::with_max_seq(gpu_model, gpu.clone(), 16);
+
+        let prompt = vec![1u32, 2, 3];
+        let ref_logits = engine.forward_full_gpu(&prompt, 0);
+        let last = &ref_logits[(prompt.len() - 1) * vocab_size..prompt.len() * vocab_size];
+        let expected = last
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap();
+
+        let mut cache = GpuKvCache::new(gpu, n_layers, n_kv_heads, head_dim, 16);
+        let got = engine
+            .forward_full_gpu_with_cache_inject_argmax_greedy(&prompt, &mut cache, &[])
+            .expect("toy model has a GPU lm_head");
+        assert_eq!(got, expected);
+        assert_eq!(cache.seq_len(), prompt.len());
+    }
+
+    #[test]
     fn forward_with_cache_decode_matches_full_forward() {
         // Validates the decode path: prefill [1,2,3] then decode [4,5]
         // through the cache should produce logits matching positions 3

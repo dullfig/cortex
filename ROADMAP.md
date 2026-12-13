@@ -71,6 +71,46 @@ stable, deployable state on 2026-06-13 (device-probe consumption followed
 TTFT cliff, no panics under normal load. The tensor-core decode win is the
 one unfinished piece of the original perf bar.
 
+## Stage F — Model families + developer surface (ACTIVE 2026-12-12)
+
+cortex has only ever been validated on Qwen 2.5. A first real client
+(MyERP's assistant, under CMMC) cannot use Qwen, so cortex must run other
+model families, proven end to end, not just accepted by the loader.
+
+1. **Llama 3.x (3B WORKS, 2026-12-12; 8B blocked on VRAM).**
+   Llama-3.2-3B-Instruct answers correctly end to end (chat, tool call,
+   greedy + sampled). What it took:
+   - chat format detected per model (`cortex/src/chat_format.rs`; ChatML
+     token-identical, Llama 3 headers, review-#2 forgery-safe);
+   - `rope_freqs.weight` frequency factors applied (validated as untrusted);
+   - interleaved (NORM) RoPE served by reordering Q/K rows per head at
+     load: the GPU shaders are halved-only and silently ignored the layout;
+   - the Llama 3 pre-tokenizer split every space off its word (" capital"
+     became " " + "capital"): rewritten to the regex, alternation order
+     exact. `ternary-rs` (Falcon3 shares this splitter) likely has it too;
+   - greedy decode (`temperature: 0`) failed wgpu validation on every
+     model on this GPU: two argmax scratch buffers shared a heap lane.
+   Still open:
+   - **8B needs ~16 GB**: weights are expanded to f16 on the GPU, so
+     Llama-3.1-8B does not fit a 12 GB card (OOM at layer 17/32). Fix =
+     quantized (Q4_K / Q8_0) GPU matmul, or a >=24 GB card. Also: weight
+     OOM panics instead of returning an error.
+   - an e2e check of logits vs a llama.cpp reference on the same prompt.
+2. **Shim-author guide + SDK (NEXT).** The shim contract (manifest fields,
+   ONNX input/output shapes, rule language, gate/steer/inject phases) is
+   not written down in this repo; a developer must read `shims.rs`. Ship
+   `SHIMS.md` + a `shim-sdk/` folder: collect training vectors via
+   `POST /v1/shims/embed`, train a small classifier, export ONNX, manifest
+   template, `PUT` + `POST /v1/shims/infer` to test; one worked example
+   (e.g. an "off-topic for ERP" gate). This is the shim-author API,
+   separate from the OpenAPI for talking to a running cortex.
+   *Later, only if a caller needs logic JSON rules cannot express:*
+   WASM/WIT shims for the decision layer (the shim decides, cortex executes
+   the GPU math; never per-token WASM in the forward pass).
+3. **More US-origin families (LATER, on demand):** IBM Granite 3.x
+   (embedding/residual/attention/logit multipliers), Microsoft Phi-4-mini
+   (fused QKV / gate-up split), Google Gemma (norm offset, GeGLU, softcaps).
+
 ## Stage M — Memory / retrieval (the real next code phase)
 
 Not in the old roadmap, but this is what "cortex resumes" actually means
