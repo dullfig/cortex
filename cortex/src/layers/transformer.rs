@@ -151,6 +151,21 @@ impl TransformerBlock {
     }
 
     /// Access the attention layer (for querying head config).
+    /// Pre-attention RMSNorm.
+    pub fn attn_norm(&self) -> &RmsNorm { &self.attn_norm }
+
+    /// Pre-FFN RMSNorm.
+    pub fn ffn_norm(&self) -> &RmsNorm { &self.ffn_norm }
+
+    /// Feed-forward network (dense SwiGLU or MoE).
+    pub fn ffn(&self) -> &dyn FeedForward { self.ffn.as_ref() }
+
+    /// Attention residual scale.
+    pub fn attn_residual_scale(&self) -> f32 { self.attn_residual_scale }
+
+    /// FFN residual scale.
+    pub fn ffn_residual_scale(&self) -> f32 { self.ffn_residual_scale }
+
     pub fn attention(&self) -> &MultiHeadAttention {
         &self.attention
     }
@@ -344,30 +359,16 @@ impl std::fmt::Debug for TransformerBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layers::bitlinear::BitLinear;
+    use crate::layers::floatlinear::FloatLinear;
     use crate::layers::linear::LinearLayer;
     use crate::layers::swiglu::SwiGLU;
-    use crate::tensor::{Ternary, TernaryTensor};
-
-    fn make_bitlinear(weights: &[i8], rows: usize, cols: usize, scale: f32) -> BitLinear {
-        let ternary: Vec<Ternary> = weights
-            .iter()
-            .map(|&v| match v {
-                -1 => Ternary::Neg,
-                0 => Ternary::Zero,
-                1 => Ternary::Pos,
-                _ => panic!("not ternary"),
-            })
-            .collect();
-        BitLinear::new(TernaryTensor::pack(&ternary, rows, cols), scale)
-    }
 
     fn make_identity_proj(out_dim: usize, in_dim: usize) -> Box<dyn LinearLayer> {
-        let mut weights = vec![0i8; out_dim * in_dim];
+        let mut weights = vec![0.0f32; out_dim * in_dim];
         for i in 0..out_dim.min(in_dim) {
-            weights[i * in_dim + i] = 1;
+            weights[i * in_dim + i] = 1.0;
         }
-        Box::new(make_bitlinear(&weights, out_dim, in_dim, 1.0))
+        Box::new(FloatLinear::new(weights, out_dim, in_dim))
     }
 
     fn make_test_block(embed_dim: usize, n_heads: usize, n_kv_heads: usize, intermediate: usize) -> TransformerBlock {
@@ -377,18 +378,18 @@ mod tests {
         // Attention projections
         let q_proj = make_identity_proj(embed_dim, embed_dim);
         let k_proj: Box<dyn LinearLayer> = {
-            let mut w = vec![0i8; kv_dim * embed_dim];
+            let mut w = vec![0.0f32; kv_dim * embed_dim];
             for i in 0..kv_dim.min(embed_dim) {
-                w[i * embed_dim + i] = 1;
+                w[i * embed_dim + i] = 1.0;
             }
-            Box::new(make_bitlinear(&w, kv_dim, embed_dim, 1.0))
+            Box::new(FloatLinear::new(w, kv_dim, embed_dim))
         };
         let v_proj: Box<dyn LinearLayer> = {
-            let mut w = vec![0i8; kv_dim * embed_dim];
+            let mut w = vec![0.0f32; kv_dim * embed_dim];
             for i in 0..kv_dim.min(embed_dim) {
-                w[i * embed_dim + i] = 1;
+                w[i * embed_dim + i] = 1.0;
             }
-            Box::new(make_bitlinear(&w, kv_dim, embed_dim, 1.0))
+            Box::new(FloatLinear::new(w, kv_dim, embed_dim))
         };
         let o_proj = make_identity_proj(embed_dim, embed_dim);
 

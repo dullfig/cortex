@@ -1,226 +1,227 @@
-# Cortex / Memex / RingHub Roadmap
+# Cortex Roadmap — Stages
 
-**Date**: 2026-04-12
-**Status**: Living document. Updated as decisions are made.
+**Date:** 2026-08-09 (defect line updated 2026-09-08)
+**Status:** Living document. Replaces the 2026-05-18 CubeCL-oriented roadmap
+(archived in git history) — the CubeCL migration it planned was **never
+taken**; the engine substrate was rebuilt with `vram-heap` + `device-probe`
+instead (see Stage E). BitNet references are gone (un-merged 2026-05-29 to
+`ternary-rs`).
 
-## The stack
+> **Standalone project (2026-11-16).** cortex is a top-level,
+> general-purpose inference engine with its own API, not a sub-project of
+> RingHub. RingHub/Bob (and memex) are possible future clients if they run
+> on a local model; today Bob runs on Haiku and nothing here is on its path.
 
-```
-RingHub (web platform, members, posts, events)
-     │
-     ▼
-Memex (orchestration: ingestion, shard management, position-to-source mapping)
-     │                              │
-     ▼                              ▼
-Librarian (cortex-server)     Bob (cortex-server)
-1B/7B model, 4090             32B model, A100/rented
---enable-cache --enable-retrieve    (stateless, default flags)
-Port 8081                     Port 8080
-```
+## How to use this doc
 
-## What's done
+**Stages are sequential capacity tiers.** Each stage exits when its target
+user-load is sustained at a defined quality bar.
 
-| Component | Status | Location |
-|---|---|---|
-| cortex inference engine | ✓ Complete | `cortex/` |
-| forward_traced (attention capture) | ✓ Complete | `cortex/src/layers/trace.rs` |
-| Pre-softmax Q·K^T capture | ✓ Complete | `cortex/src/layers/attention.rs` |
-| Q5_1 / Q4_1 dequantization | ✓ Complete | `cortex/src/ops/dequant.rs` |
-| cortex-cloud HTTP server | ✓ Complete | `cortex-cloud/src/main.rs` |
-| Cache pool + 4 endpoints | ✓ Complete | `cortex-cloud/src/main.rs` |
-| Multi-shard composition | ✓ Complete | `cortex-cloud/src/main.rs` |
-| Retrieval mode | ✓ Complete | `cortex-cloud/src/main.rs` |
-| Sink token padding | ✓ Complete | `cortex-cloud/src/main.rs` |
-| Startup flags (--enable-cache/retrieve) | ✓ Complete | `cortex-cloud/src/main.rs` |
-| cortex-local (in-process provider) | ✓ Complete | `cortex-local/` |
-| Boundary classifier (f1=0.824) | ✓ Validated | `pinky/concept-boundaries*` |
-| Morsel retrieval (3/3 connections) | ✓ Validated | `pinky/morsel-retrieval/` |
+**Concurrent work principle:** while Stage N is SHIPPING, Stage N+1 is
+PLANNING, Stage N+2 is RESEARCHING (read-only, delegable to a separate
+Claude session — different files, different concerns).
 
-## What's left — in dependency order
+See `STATUS.md` for the snapshot of what cortex provides today. The
+migration/phase history (vram-heap A–K, L chunker, M sizing, N refactor, O
+QJL-V, P retrieve diagnostics, Q deploy, device-probe) lives in the git log
+on `wgpu-29` and the `## Roadmap` checklist in `CLAUDE.md`.
 
-### Tier 0: The single-model experiment (could change everything)
+---
 
-- [ ] **Field-programmable LLM test.** Take a 7B base model, build
-  three NeuralKV databases targeting different layer ranges, inject
-  them via the existing FfnInjector hook, and test whether the output
-  is a functional domain-specific instruction-following assistant
-  without any fine-tuning.
+## Stage E — Engine substrate (DONE 2026-06-13, via vram-heap not CubeCL)
 
-  The three shims:
-  - **Early layers (0-8)**: domain facts (barbershop glossary, BHS
-    history, event data). Teaches the model *what exists*.
-  - **Middle layers (8-16)**: semantic associations (tag→afterglow→
-    convention, quartet→contest→coaching). Teaches the model *what
-    relates to what*.
-  - **Late layers (16-24)**: instruction-following behavior. Teaches
-    the model *how to behave* as a concierge.
+The old roadmap's Stage 0/1 planned to fix cortex's engine problems — chiefly
+the ~17s TTFT cliff — by migrating to CubeCL. That migration was **not
+taken.** The problems were solved a different way, and the engine reached a
+stable, deployable state on 2026-06-13 (device-probe consumption followed
+2026-06-25).
 
-  If this works, the entire deployment topology simplifies:
-  - No separate 32B instruct model (no A100 rental)
-  - One 7B base model on one 4090 serves both librarian and thinker
-  - Different behaviors via different NeuralKV shim configurations
-  - Domain expertise added by loading databases, not retraining
-  - Reprogrammable in the field: swap shims → different specialist
+**What shipped (all on `wgpu-29`):**
+- **vram-heap free-list substrate** (Phases A–I) — RAII + coalescing
+  allocator over pre-allocated heaps; 3-lane scheme for wgpu-29's
+  same-backing R+RW rule; static weights heap; per-cache heaps. **Killed the
+  TTFT cliff** (it was wgpu allocator churn, not GPU work — exactly what
+  CubeCL was going to fix; vram-heap was the answer instead). This is the
+  "mini-OS for GPU memory."
+- **ParamsBufferPool** ring bump + `stats()` (Phase J).
+- **Scaling-stage meters** (Phase K) — concurrent/pool/heap/GPU-busy +
+  VRAM-budget gauges in `/metrics`. These are the Stage 2 trigger (below).
+- **Device-aware heap sizing + binding-clamped chunker** (Phase M).
+- **Source refactor** (Phase N) — `gpu_engine/` module dir; cortex-cloud
+  split into modules.
+- **QJL-256 V-side residual correction** (Phase O) — closed the polar
+  attention-output cosine gap (was a future roadmap item; now done).
+- **Retrieve diagnostics** (Phase P.1–P.3) — per-head sweep, offset-zero
+  probe, by-shard holdout. Verdict: attention-score-readout retrieval is
+  **method-limited** (see Stage M below).
+- **Secure deploy path** (Phase Q) — Docker + Caddy TLS/auth; structurally
+  validated, GPU-in-container unverified on a real Linux box.
+- **device-probe boot integration** — device selection + VRAM budget +
+  measured f16/bandwidth from the `device-probe → vram-heap → cortex` stack.
 
-  This is an FPGA for LLMs: frozen weights (the fabric) +
-  loaded NeuralKV databases (the bitstream) = programmable behavior
-  on fixed hardware. Ringhub is the first configuration. The
-  platform is what scales.
+**Still open from the original Stage 1 *perf* goal (competitive single-stream):**
+- **Tensor-core / cooperative-matrix matmul** — the old M6 CUDA target
+  (~40–60 t/s decode). Matmul remains the bottleneck; device-probe now
+  *measures* f16 speedup so the future precision-kernel switch has its input.
+- ~~**C3 packed-perf restoration**~~ — done in 920e8be (2026-05-29, with the
+  BitNet un-merge): `hidden_buf` / `projected` are packed f16 again; the
+  review #27–#29 investigation confirmed every forward reads them packed.
 
-  **Effort**: ~1 evening for the experiment. The FfnInjector hook
-  already fires at exactly the position Gemini's analysis recommends
-  (post-FFN, pre-residual-add). The infrastructure is built.
+**Exit (met for stability; perf partial):** engine is stable, deployable, no
+TTFT cliff, no panics under normal load. The tensor-core decode win is the
+one unfinished piece of the original perf bar.
 
-  **If it works**: collapse the two-model stack to single-model,
-  eliminate A100 rental, and the roadmap below simplifies dramatically.
-  **If it doesn't**: keep the two-model stack as planned, no work wasted.
+## Stage F — Model families + developer surface (ACTIVE 2026-12-12)
 
-### Tier 0.5: Blocking decisions (Daniel)
+cortex has only ever been validated on Qwen 2.5. A first real client
+(MyERP's assistant, under CMMC) cannot use Qwen, so cortex must run other
+model families, proven end to end, not just accepted by the loader.
 
-- [ ] **Choose the librarian model**. Softmax Qwen 1.5B (available now,
-  sink padding handles the artifact) vs sigmoid-attention model (cleaner
-  retrieval, need to find GGUF, cortex needs ~20 lines of sigmoid
-  support). Everything downstream of this decision depends on it because
-  KV vectors are model-specific and re-ingestion is required on model
-  switch.
+1. **Llama 3.x (3B WORKS, 2026-12-12; 8B blocked on VRAM).**
+   Llama-3.2-3B-Instruct answers correctly end to end (chat, tool call,
+   greedy + sampled). What it took:
+   - chat format detected per model (`cortex/src/chat_format.rs`; ChatML
+     token-identical, Llama 3 headers, review-#2 forgery-safe);
+   - `rope_freqs.weight` frequency factors applied (validated as untrusted);
+   - interleaved (NORM) RoPE served by reordering Q/K rows per head at
+     load: the GPU shaders are halved-only and silently ignored the layout;
+   - the Llama 3 pre-tokenizer split every space off its word (" capital"
+     became " " + "capital"): rewritten to the regex, alternation order
+     exact. `ternary-rs` (Falcon3 shares this splitter) likely has it too;
+   - greedy decode (`temperature: 0`) failed wgpu validation on every
+     model on this GPU: two argmax scratch buffers shared a heap lane.
+   Still open:
+   - **8B needs ~16 GB**: weights are expanded to f16 on the GPU, so
+     Llama-3.1-8B does not fit a 12 GB card (OOM at layer 17/32). Fix =
+     quantized (Q4_K / Q8_0) GPU matmul, or a >=24 GB card. Also: weight
+     OOM panics instead of returning an error.
+   - an e2e check of logits vs a llama.cpp reference on the same prompt.
+2. **Shim-author guide + SDK (NEXT).** The shim contract (manifest fields,
+   ONNX input/output shapes, rule language, gate/steer/inject phases) is
+   not written down in this repo; a developer must read `shims.rs`. Ship
+   `SHIMS.md` + a `shim-sdk/` folder: collect training vectors via
+   `POST /v1/shims/embed`, train a small classifier, export ONNX, manifest
+   template, `PUT` + `POST /v1/shims/infer` to test; one worked example
+   (e.g. an "off-topic for ERP" gate). This is the shim-author API,
+   separate from the OpenAPI for talking to a running cortex.
+   *Later, only if a caller needs logic JSON rules cannot express:*
+   WASM/WIT shims for the decision layer (the shim decides, cortex executes
+   the GPU math; never per-token WASM in the forward pass).
+3. **More US-origin families (LATER, on demand):** IBM Granite 3.x
+   (embedding/residual/attention/logit multipliers), Microsoft Phi-4-mini
+   (fused QKV / gate-up split), Google Gemma (norm offset, GeGLU, softcaps).
 
-- [ ] **Buy or rent GPU**. 4090 ($1,600 buy) or A4000/A5000 ($87-160/mo
-  rent). The librarian needs a GPU for real-time retrieval; CPU at 5
-  tok/s is fine for development but not for production. This unblocks
-  all deployment work.
+## Stage M — Memory / retrieval (the real next code phase)
 
-### Tier 1: Cortex work (this Claude)
+Not in the old roadmap, but this is what "cortex resumes" actually means
+next — because the retrieve path's recall is **method-limited, not
+quantization-limited** (f32 control R@10 ≈ 0.10; retrieval-heads do **not**
+generalize on holdout, R@10 = 0.00, Phase P.3). Attention-score readout is a
+dead end for recall.
 
-- [ ] **Sigmoid attention support** (if sigmoid model chosen). Add
-  `sigmoid_inplace` alongside `softmax_inplace` in `attention.rs`,
-  gated by a model-config flag read from GGUF metadata. ~20 lines,
-  ~1 hour. Only needed if a sigmoid model is selected.
+**Direction (pins: `project_memex_architecture_direction`,
+`_retrieval_method_bottleneck`, `_retrieval_heads_overfit`):**
+- **Generation-as-index / synopsis-routing** — two-step retrieval (route on
+  synopsis, generate grounded from real chunk text), not attention readout.
+- **Memex foundation experiment** — synopsis/grep step-1 bake-off on the
+  52-query holdout + no-answer adversarial queries; validate generation-as-
+  index on Qwen-2.5-3B-Instruct before building machinery.
+- ~~**DEFECT to fix here:** large one-shot `cache/load` (~6K tokens) panics on
+  wgpu's 65535 workgroup-dim limit~~ **FIXED 2026-09-07, commit 5744f51**
+  (dispatch-dimension constraint in the prefill chunker; unchunked forwards
+  bounded → 400; heap-free-on-failure verified). See STATUS §4 and
+  `docs/adversarial-review-2026-09-02.md` (#4, plus #1/#2/#3/#5/#6/#11
+  closed in the same pass; the whole review closed 31/31 on 2026-09-11).
+- Move retrieval (bidirectional attention) + HierarchicalCache +
+  consolidation from engram; `project_qk()` on TransformerModel.
 
-- [ ] **Grammar-constrained tool calling** on the 32B Bob deployment.
-  Force valid JSON output when the model invokes tools. This is the
-  gate between "demo" and "deployable" for the concierge. Larger
-  effort — needs research into grammar-guided decoding techniques
-  compatible with cortex's sampler. ~2-3 evenings.
+## Stage 2 — Batched serving (PLANNING; start when Phase-K meters say so)
 
-### Tier 2: Memex (new project, needs a new Claude session)
+**Goal:** ~1000 concurrent users via continuous batching + multi-instance
+sharding. **Trigger:** watch the Phase-K gauges (`cortex_concurrent_requests`,
+GPU-busy %) — start when load approaches the single-instance ceiling, not
+before.
 
-- [ ] **Create C:\src\memex** project. Depends on cortex (inference
-  engine) and engram (memory engine). The orchestration layer that
-  makes the librarian useful.
+**Work items:**
+- Continuous-batching scheduler in cortex-cloud — pack N requests into one
+  forward pass, each at its own position in its own KV cache.
+- Variable-length attention (custom batch variant of the existing shaders).
+- Multi-instance: fleet of N processes, user_id consistent-hashed to one.
+- Load balancer in front (nginx or a tiny Rust router — TBD).
+- Auth + per-user rate limiting; multi-tenant isolation (per-tenant cache
+  keys + limits).
 
-- [ ] **Ingestion pipeline**. New content published on ringhub →
-  tokenize → forward pass through librarian model → cache/append to
-  the appropriate shard. Runs in background. Records position-to-source
-  mapping in sled.
+**Exit:** 1000 concurrent sustained across 2–4 instances, p99 TTFT <10s, p95
+decode >30 t/s.
 
-- [ ] **Shard management**. Create/manage shared shards (platform
-  knowledge, events, wiki) and per-user shards. Load/evict based on
-  usage. The lifecycle semantics from CACHE-LIFECYCLE.md.
+## Stage 3 — Cortex + Bob's host cache coordination (RESEARCHING)
 
-- [ ] **Query routing**. @Bob in a conversation → determine which
-  shards to compose (shared + participant caches) → call librarian
-  retrieval → fetch original text → call 32B Bob with retrieved context.
+Cortex stays hot-VRAM-only with a sane default LRU; Bob's host (not AgentOS; to be decided) owns warm/cold
+tiers + prefetch policy (it has the semantic knowledge cortex doesn't).
+Cortex = *mechanism*; Bob's host = *policy*. Makes cortex *smaller*, not bigger.
 
-- [ ] **Position-to-source sidecar**. The lookup table that maps
-  (shard, offset) → source-id. Binary search over sorted spans.
-  Memex owns this, cortex returns raw positions.
+**Cortex-side (small):**
+- Configurable per-instance cache budget; default LRU eviction on overflow.
+- **Eviction notification hook** so Bob's host's shadow doesn't drift.
+- Bulk inspect endpoint with access/timing metadata; eviction-under-pressure
+  tests.
 
-### Tier 3: Bootstrap corpus (Daniel + Memex)
+**Exit:** ~5000 concurrent across the fleet; Bob's host reawaken (`cache_load`
+→ prefill) <5s p95; cortex never OOMs (eviction before VRAM exhaustion).
 
-- [ ] **Curate barbershop knowledge**. The Harmonizer archives, BHS
-  glossary, coaching material, famous quartet history, contest results.
-  This is Daniel's domain expertise applied to content curation.
-  Bob's personality comes from what he's been fed.
+## Stage 4 — Production fleet (PARKED until Stage 3)
 
-- [ ] **Ingest bootstrap corpus** through the librarian model into
-  shared shards. First real test of the ingestion pipeline at scale.
+**Goal:** RingHub-scale (20k members → 1–3k concurrent peak).
+Multi-region deploy; zero-downtime config reload / blue-green; cache-pool
+backup/restore; on-call playbook + alerting beyond `/metrics`; capacity
+planning; per-tenant cost attribution.
 
-### Tier 4: AgentOS integration (agentos Claude)
+**Exit:** cortex runs as a real production service, not a research engine.
 
-- [ ] **Lifecycle manager** in AgentOS. Spawn, route to, and tear down
-  per-user Bob instances with the right context. This is the multi-user
-  gate. Daniel is working on this with agentos-Claude.
+## Stage 5+ — Exploratory (low-priority, anytime)
 
-- [ ] **models.yaml config** for cortex. Already defined by
-  agentos-Claude (see `cortex-cloud/models-example.yaml`). Wire it
-  into the AgentOS startup.
+Real possibilities, not commitments — pick up on slack or when a use case
+forces it.
 
-- [ ] **Tool definitions** for the concierge. search_events,
-  get_calendar, get_member_profile, etc. These are ringhub-specific
-  and live in AgentOS.
+- **RetrievalAttention / ANN-over-KV** (arXiv 2409.10516) — validate on
+  integration's stack first; 4-phase roadmap to a swappable
+  `AttentionBackend` (CPU index + GPU compute). Pin:
+  `project_retrieval_attention_modularization`.
+- **Device-probe-driven pipeline specialization** — tile/workgroup sizes as
+  wgpu pipeline-overridable constants from the `DeviceProfile` (a
+  37-pipeline `const`→`override` refactor); and a native-f16-arith matmul
+  variant gated on measured f16 speedup (cortex is f16-storage/f32-compute
+  today, so this is the tensor-core win from Stage E).
+- **Bit-packed 3-bit angle representation** for PolarQuant — ~12× vs ~7.5×.
+- **Tensor parallelism** — split one model across N GPUs; only if cortex
+  grows toward 70B+ on consumer hardware.
+- **Ternary / BitNet + FPGA** — moved out with the 2026-05-29 un-merge; lives
+  in `ternary-rs` now. The Zynqberry play is that repo's concern, not cortex's.
 
-### Tier 5: Deployment
+---
 
-- [ ] **Deploy librarian** on rented GPU (or local 4090). Run
-  cortex-server with `--enable-cache --enable-retrieve`. Load the
-  librarian model. Verify retrieval works at production latency.
+## What this roadmap deliberately does NOT include
 
-- [ ] **Deploy Bob** on rented A100 (or second GPU). Run cortex-server
-  with default flags (stateless). Load the 32B model. Verify generation
-  quality.
+- **High-throughput anonymous public serving** (vLLM-style). Different design
+  point. Cortex is optimized for stateful conversations with curated context
+  (Bob/Librarian shape); we scale horizontally through Stage 4 rather than
+  match continuous-batching+PagedAttention, which our shim/cache primitives
+  don't fit.
+- **PagedAttention** — wrong cost/benefit for our persistent-cache + reawaken
+  access pattern.
+- **Training** — cortex is inference-only. Training-adjacent shim work (e.g.
+  a "should-I-reply" classifier) happens outside cortex.
 
-- [ ] **End-to-end test**. Member posts on ringhub → ingested by memex
-  → @Bob in a conversation → librarian retrieves relevant content →
-  Bob responds with context. The first time the full stack works.
+---
 
-## What can happen in parallel
+## How a Claude session uses this doc
 
-```
-Daniel: curate bootstrap corpus ──────────────────────┐
-Daniel: research sigmoid models ─────────────────┐    │
-                                                 │    │
-cortex-Claude: sigmoid support (if chosen) ──────┤    │
-cortex-Claude: grammar-constrained decoding ─────┤    │
-                                                 │    │
-agentos-Claude: lifecycle manager ───────────────┤    │
-                                                 │    │
-memex-Claude (new session): ingestion pipeline ──┼────┘
-                            shard management     │
-                            query routing        │
-                            position-to-source   │
-                                                 │
-                           ALL CONVERGE HERE ────┘
-                                 │
-                           End-to-end test
-                                 │
-                              SHIP IT
-```
+> "I'm picking up cortex work for a session. Where do I start?"
 
-## Timeline estimate (evening-sized chunks)
-
-| Work | Evenings | Who |
-|---|---|---|
-| Sigmoid attention in cortex (if needed) | 1 | cortex-Claude |
-| Grammar-constrained tool calling | 2-3 | cortex-Claude |
-| Memex ingestion pipeline | 2-3 | memex-Claude |
-| Memex shard management | 1-2 | memex-Claude |
-| Memex query routing | 1-2 | memex-Claude |
-| Position-to-source sidecar | 1 | memex-Claude |
-| Bootstrap corpus curation | 3-5 | Daniel |
-| Bootstrap corpus ingestion | 1 | memex-Claude + Daniel |
-| AgentOS lifecycle manager | 2-3 | agentos-Claude |
-| AgentOS tool definitions | 1-2 | agentos-Claude |
-| Deploy + end-to-end test | 1-2 | all |
-| **Total** | **~15-25 evenings** | |
-
-At 4-5 evenings per week with parallel work across Claude instances:
-**~3-5 weeks to ship.** The critical path runs through memex (the new
-project that doesn't exist yet) and the bootstrap corpus (Daniel's
-curation work that no one else can do).
-
-## The decisions that shorten the timeline
-
-1. **Pick softmax Qwen 1.5B now** instead of waiting for sigmoid.
-   Saves ~1 week of research + validation. Accept re-ingestion later
-   if sigmoid is worth it. Cost of switching: ~1 hour of GPU time
-   for re-ingestion at launch scale.
-
-2. **Start memex tomorrow** rather than building more cortex features.
-   Cortex is feature-complete for v0. The bottleneck moved to memex
-   and AgentOS weeks ago and every cortex refinement since then
-   (while valuable) has been off the critical path.
-
-3. **Curate the bootstrap corpus in parallel** while memex is being
-   built. Daniel's domain expertise is the one resource that can't
-   be parallelized with Claude instances. Starting the curation now
-   means it's ready when the ingestion pipeline lands.
+1. Read `STATUS.md` for what cortex provides today (and the parked posture).
+2. The engine substrate (Stage E) is done; the live next-code-phase is
+   **Stage M** (memory/retrieval) — that's where net-new cortex work goes.
+3. Stages 2–4 are load-gated: don't start Stage 2 until the Phase-K meters
+   say the single-instance ceiling is near.
+4. For a parallel research session, pick a Stage 5+ item (e.g.
+   RetrievalAttention on integration's stack) and produce a structured report.

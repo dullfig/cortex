@@ -9,18 +9,35 @@ categories = ["science", "mathematics"]
 
 [features]
 default = ["gpu"]
-gpu = ["wgpu", "pollster", "bytemuck", "half"]
-memory = ["engram"]
+gpu = ["wgpu", "pollster", "bytemuck", "half", "vram-heap", "device-probe"]
+# memory = ["engram"]  # disabled until engram lands on this machine
 
 [dependencies]
 thiserror = "2"
 tracing = "0.1"
 rayon = "1"
-wgpu = { version = "24", optional = true }
+# wgpu upgraded 24 → 29. default-features = false drops the DX12 + GLES
+# backends (which pull a windows-rs version conflict in wgpu 29 on
+# Windows); cortex uses Vulkan on the dev box. DX12/GLES support is a
+# post-migration concern for AMD-on-Windows users.
+wgpu = { version = "29", default-features = false, features = ["vulkan", "wgsl"], optional = true }
 pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
 half = { version = "2", optional = true }
-engram = { path = "../../engram", default-features = false, optional = true }
+# Substrate-owned VRAM allocator. Bump-arena heaps over wgpu buffers
+# that cortex pre-allocates at startup and sub-allocates per call,
+# avoiding the per-dispatch device.create_buffer churn that hit
+# wgpu-29's allocator pressure ceiling. See C:\src\vram-heap\DESIGN.md
+# for the architectural commitment.
+vram-heap = { path = "../../vram-heap", optional = true }
+# GPU capability DETECTION (leaf of device-probe → vram-heap → cortex).
+# Enumerates adapters, profiles each (queried limits/features + measured
+# f16/bandwidth), selects the best for the workload, and hands cortex the
+# warm wgpu::Device + DeviceProfile (authoritative VRAM, software-fallback
+# refusal). See C:\src\device-probe\CLAUDE.md + HANDSHAKE.md.
+device-probe = { path = "../../device-probe", optional = true }
+# engram lives on the old machine; temporarily disabled until it's copied over or absorbed into cortex per the roadmap.
+# engram = { path = "../../engram", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3"

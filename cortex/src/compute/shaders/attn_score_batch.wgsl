@@ -1,5 +1,8 @@
 // Batch attention scores with causal mask.
-// Q: [n_tokens, n_heads * head_dim], K_cache: [max_seq, kv_dim]
+// Q: [n_tokens, n_heads * head_dim/2] u32 (packed f16, Phase C3)
+// K_cache: [max_seq, kv_dim/2] u32 (packed f16, Phase A — 2 K-values
+//          per u32). Semantic kv_dim/head_dim in Params is the f32
+//          count; shader does /2 internally for u32 indexing.
 // scores[tok, head, t] = Q[tok, head] · K[t, kv_h] * scale  (for t <= start_pos + tok)
 // One thread per (tok, head, t) triple.
 
@@ -16,24 +19,21 @@ struct Params {
     _p1: u32, _p2: u32, _p3: u32,
 }
 
-@group(0) @binding(0) var<storage, read> q: array<f32>;
-@group(0) @binding(1) var<storage, read> k_cache: array<f32>;
+@group(0) @binding(0) var<storage, read> q: array<u32>;  // packed f16 (C3)
+@group(0) @binding(1) var<storage, read> k_cache: array<u32>;
 @group(0) @binding(2) var<storage, read_write> scores: array<f32>;
 @group(0) @binding(3) var<uniform> params: Params;
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    // Decompose: idx = tok * (n_heads * max_seq_for_tok) + head * max_seq_for_tok + t
-    // But seq_len varies per token. Simpler: flat index over (tok, head, t_max)
+    // 2D dispatch: gid.x covers (head, t); gid.y is tok.
+    // 1D over n_tokens × n_heads × max_seq trips wgpu's 65535 per-dim
+    // workgroup limit at long-corpus scales (e.g. Qwen 3B + 2300 tokens).
+    let tok = gid.y;
     let max_total_seq = params.start_pos + params.n_tokens;
-    let per_head = max_total_seq;
-    let per_tok = params.n_heads * per_head;
-
-    let tok = idx / per_tok;
-    let rem = idx % per_tok;
-    let head = rem / per_head;
-    let t = rem % per_head;
+    let inner = gid.x;
+    let head = inner / max_total_seq;
+    let t = inner % max_total_seq;
 
     if (tok >= params.n_tokens || head >= params.n_heads) { return; }
 
@@ -46,13 +46,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let kv_h = head / params.heads_per_kv;
-    let q_dim = params.n_heads * params.head_dim;
-    let q_base = tok * q_dim + head * params.head_dim;
-    let k_base = t * params.kv_dim + kv_h * params.head_dim;
+    // Q and K cache both packed f16 (Phase C3 / A respectively): linear
+    // f32 index N → u32 index N/2.
+    let head_dim_half = params.head_dim / 2u;
+    let q_dim_half = params.n_heads * head_dim_half;
+    let q_u32_base = tok * q_dim_half + head * head_dim_half;
+    let kv_dim_half = params.kv_dim / 2u;
+    let k_u32_base = t * kv_dim_half + kv_h * head_dim_half;
 
     var dot: f32 = 0.0;
-    for (var d: u32 = 0u; d < params.head_dim; d++) {
-        dot += q[q_base + d] * k_cache[k_base + d];
+    for (var dp: u32 = 0u; dp < head_dim_half; dp = dp + 1u) {
+        let q_pair = unpack2x16float(q[q_u32_base + dp]);
+        let k_pair = unpack2x16float(k_cache[k_u32_base + dp]);
+        dot = dot + q_pair.x * k_pair.x + q_pair.y * k_pair.y;
     }
 
     scores[tok * params.n_heads * params.max_seq + head * params.max_seq + t] = dot * params.scale;

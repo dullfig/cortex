@@ -241,45 +241,42 @@ impl CortexLocal {
         messages: &[ChatMessage],
         tools: Option<&[Tool]>,
     ) -> Vec<u32> {
-        let mut prompt = String::new();
-
+        // Mirrors cortex-cloud: the format (ChatML, Llama 3, ...) is detected
+        // from the tokenizer, and `cortex::ChatFormat::encode` keeps review
+        // #2 (client strings encoded literally, never as control tokens).
+        let tk = &self.tokenizer;
+        let mut owned: Vec<(String, String)> = Vec::with_capacity(messages.len() + 1);
         for msg in messages {
-            prompt.push_str("<|im_start|>");
-            prompt.push_str(&msg.role);
-            prompt.push('\n');
-
-            if let Some(ref content) = msg.content {
-                prompt.push_str(content);
-            }
-
+            let mut content = msg.content.clone().unwrap_or_default();
             if msg.role == "tool" {
                 if let Some(ref id) = msg.tool_call_id {
-                    prompt.push_str(&format!("\n[tool_call_id: {id}]"));
+                    content.push_str(&format!("\n[tool_call_id: {id}]"));
                 }
             }
-
-            prompt.push_str("<|im_end|>\n");
+            owned.push((msg.role.clone(), content));
         }
 
         if let Some(tools) = tools {
             if !tools.is_empty() {
-                prompt.push_str("<|im_start|>system\n");
-                prompt.push_str("You have access to the following tools. To call a tool, respond with a JSON object in this exact format:\n");
-                prompt.push_str("{\"tool_call\": {\"name\": \"<function_name>\", \"arguments\": {<args>}}}\n\n");
-                prompt.push_str("Available tools:\n");
+                let mut body = String::new();
+                body.push_str("You have access to the following tools. To call a tool, respond with a JSON object in this exact format:\n");
+                body.push_str("{\"tool_call\": {\"name\": \"<function_name>\", \"arguments\": {<args>}}}\n\n");
+                body.push_str("Available tools:\n");
                 for tool in tools {
                     if let Ok(json) = serde_json::to_string_pretty(&tool.function) {
-                        prompt.push_str(&json);
-                        prompt.push('\n');
+                        body.push_str(&json);
+                        body.push('\n');
                     }
                 }
-                prompt.push_str("<|im_end|>\n");
+                owned.push(("system".to_string(), body));
             }
         }
 
-        prompt.push_str("<|im_start|>assistant\n");
-
-        self.tokenizer.encode(&prompt, self.tokenizer.add_bos_default())
+        let turns: Vec<cortex::Turn<'_>> = owned
+            .iter()
+            .map(|(role, content)| cortex::Turn { role, content })
+            .collect();
+        cortex::ChatFormat::detect(tk).encode(tk, &turns)
     }
 
     fn build_response_message(

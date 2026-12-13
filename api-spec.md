@@ -1,8 +1,7 @@
 # Cortex Inference Server — API Specification
 
 **Date:** 2026-04-05
-**Consumer:** AgentOS `agentos-llm` crate (OpenAI wire format client)
-**First deployment:** RunPod A100 via `agentos-cloud` provisioning
+**Consumer:** any OpenAI-compatible client (AgentOS was the first; it is a separate project)
 
 ## Overview
 
@@ -115,7 +114,7 @@ If `cache_id` is provided but not resident, cortex returns 404 with:
 ```json
 {"error": "cache_not_found", "cache_id": "user-alice"}
 ```
-The caller (Donna) should then `POST /v1/cache/load` to restore from its sled
+The caller (AgentOS) should then `POST /v1/cache/load` to restore from its sled
 backup, then retry the completion.
 
 The response includes new KV entries generated during this turn:
@@ -132,7 +131,7 @@ The response includes new KV entries generated during this turn:
 }
 ```
 
-Donna appends these to both cortex (via `/v1/cache/append`) and its local sled
+AgentOS appends these to both cortex (via `/v1/cache/append`) and its local sled
 store (for durability). If `new_cache_entries` is absent or empty, no new entries
 were generated (e.g., very short response).
 
@@ -143,6 +142,28 @@ were generated (e.g., very short response).
 - `tool_calls[].function.arguments` is a **JSON string**, not an object (OpenAI convention)
 - `finish_reason`: `"stop"` for normal completion, `"tool_calls"` when the model invokes tools, `"length"` if max_tokens hit
 - `id` can be any unique string, `"cortex-"` + uuid is fine
+
+**Error contract (adversarial-review hardening, 2026-09):** every error is
+`{"error": {"type": ..., "message": ...}}`; no request input reaches a
+panic. The types a client should handle:
+- `400 invalid_request` (`max_tokens` must be ≥ 1; malformed fields),
+  `400 context_length_exceeded` (prompt / query / composition does not fit
+  the window or the traced-forward bound; carries `prompt_tokens`,
+  `max_seq_len`), `400 input_too_long` (request text over
+  `max(64 KiB, 16 × max_seq_len)` bytes — checked before tokenization),
+  `400 invalid_token_id`, `400 shape_mismatch` (a shim's ONNX graph or
+  manifest does not fit the model — refused at `PUT /v1/shims/{id}`),
+  `413` (JSON body over 2 MiB).
+- `404 cache_not_found`, `409 cache_changed` / `cache_desynced` (the shard
+  changed under the request; reload it), `503 vram_exhausted` (free a
+  shard), `507 cache_pool_full` (`--max-cache-shards`).
+- `500 internal_generation_error`: the generation panicked; the server is
+  still up and the GPU is released. On a **stream** the same failure is an
+  SSE event whose data is `{"error": {"type": "internal_generation_error",
+  ...}}` and it is the LAST event — `data: [DONE]` follows a
+  `finish_reason` chunk only, never an error. A client that disconnects
+  mid-generation stops a stateless / streaming / shim request at its next
+  decode step; a cached (`cache_shards`) request runs to `max_tokens`.
 
 ### `GET /v1/models`
 
@@ -164,7 +185,7 @@ Optional but nice — lets the pipeline discover what's loaded.
 ### `POST /v1/cache/load`
 
 Full cache restore — called on cold start when a user's cache is not resident.
-Donna sends the compressed KV entries from its sled store; cortex loads them
+AgentOS sends the compressed KV entries from its sled store; cortex loads them
 into GPU memory so subsequent requests can use `cache_id`.
 
 **Request:**
@@ -228,11 +249,11 @@ Called after each inference turn to keep the cache current.
 **Notes:**
 - Tiny payload — only the new entries from the latest turn (~0.5-2MB).
 - Returns 404 if `cache_id` not resident (caller needs to do a full load first).
-- Donna also writes these same entries to its local sled store for durability.
+- AgentOS also writes these same entries to its local sled store for durability.
 
 ### `GET /v1/cache/{cache_id}`
 
-Check if a user's cache is resident and get stats. Used by Donna to decide
+Check if a user's cache is resident and get stats. Used by AgentOS to decide
 whether to do a full load or go straight to inference.
 
 **Response (resident):**
@@ -269,9 +290,9 @@ cortex needs to free memory for other users.
 ```
 
 **Notes:**
-- Donna should call this proactively when a user goes idle (e.g., 5 min timeout).
+- AgentOS should call this proactively when a user goes idle (e.g., 5 min timeout).
 - Cortex may also auto-evict LRU caches when GPU memory pressure is high.
-  In that case, subsequent requests with that `cache_id` get 404 and Donna
+  In that case, subsequent requests with that `cache_id` get 404 and AgentOS
   does a full load — graceful degradation.
 
 ### `GET /health`
@@ -351,30 +372,30 @@ The model doesn't need to "know" the tool call format — the grammar forces it.
 
 Cortex manages a **cache pool** — a collection of per-user KV caches resident
 in GPU memory. The protocol is designed so the A100 is semi-stateful (caches
-live on GPU for performance) but the source of truth is Donna's sled store.
+live on GPU for performance) but the source of truth is AgentOS's sled store.
 
 **Request flow (warm user — cache resident):**
 ```
-Donna: GET  /v1/cache/alice            → 200, resident
-Donna: POST /v1/chat/completions       → {cache_id: "alice", messages: [...]}
+AgentOS: GET  /v1/cache/alice            → 200, resident
+AgentOS: POST /v1/chat/completions       → {cache_id: "alice", messages: [...]}
 Cortex: runs inference with resident cache, returns response + new_cache_entries
-Donna: POST /v1/cache/append           → appends new entries to cortex
-Donna: kv_store.append("alice", ...)   → appends to local sled (durability)
+AgentOS: POST /v1/cache/append           → appends new entries to cortex
+AgentOS: kv_store.append("alice", ...)   → appends to local sled (durability)
 ```
 
 **Request flow (cold user — cache not resident):**
 ```
-Donna: GET  /v1/cache/alice            → 404
-Donna: loads entries from sled
-Donna: POST /v1/cache/load             → full restore (~42MB one-time)
-Donna: POST /v1/chat/completions       → {cache_id: "alice", messages: [...]}
+AgentOS: GET  /v1/cache/alice            → 404
+AgentOS: loads entries from sled
+AgentOS: POST /v1/cache/load             → full restore (~42MB one-time)
+AgentOS: POST /v1/chat/completions       → {cache_id: "alice", messages: [...]}
 ... (same as warm from here)
 ```
 
 **Idle eviction:**
 ```
-Donna: user idle 5 min
-Donna: DELETE /v1/cache/alice           → frees GPU memory
+AgentOS: user idle 5 min
+AgentOS: DELETE /v1/cache/alice           → frees GPU memory
 (sled still has everything — next message triggers cold load)
 ```
 
@@ -388,8 +409,8 @@ First message from each user → full load from sled → back to warm
 Key points:
 - Bulk transfer (full load) happens once per session, not per message
 - Per-turn transfer (append) is tiny: ~0.5-2MB of new entries
-- Cortex may auto-evict LRU caches under memory pressure — Donna handles 404 gracefully
-- Donna's sled store is the source of truth, cortex's GPU memory is a hot cache
+- Cortex may auto-evict LRU caches under memory pressure — AgentOS handles 404 gracefully
+- AgentOS's sled store is the source of truth, cortex's GPU memory is a hot cache
 - The `/health` endpoint reports cache pool stats for monitoring
 
 ### Docker image

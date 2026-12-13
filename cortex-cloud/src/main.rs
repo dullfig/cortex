@@ -14,20 +14,28 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures::stream::Stream;
 use clap::Parser;
-use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::info;
 
-use cortex::layers::model::TransformerModel;
-use cortex::layers::sampler::{Sampler, SamplerConfig};
-use cortex::layers::kv_cache::ModelKvCache;
-use cortex::{ForwardTrace, ModelConfig, Tokenizer};
+
+mod metrics;
+mod api;
+mod cache;
+mod chat;
+mod shims;
+mod state;
+
+use self::api::*;
+use self::cache::*;
+use self::chat::*;
+use self::shims::*;
+use self::state::*;
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -52,6 +60,12 @@ struct Cli {
     #[arg(long, default_value = "4096")]
     max_seq_len: usize,
 
+    /// Maximum number of resident cache shards. A cache/load beyond this
+    /// returns 507 unless it replaces an existing id. Bounds the VRAM the
+    /// cache pool can consume (each shard reserves a full max-seq-len cache).
+    #[arg(long, default_value = "32")]
+    max_cache_shards: usize,
+
     /// Enable cache endpoints (/v1/cache/*) and cache_shards support on
     /// /v1/chat/completions. Use this for the librarian deployment.
     /// When disabled (default), the server is a stateless generation
@@ -63,945 +77,145 @@ struct Cli {
     /// Implies --enable-cache since retrieval operates over cached shards.
     #[arg(long)]
     enable_retrieve: bool,
+
+    /// Enable PolarQuant-compressed KV cache for retrieval. When set,
+    /// every shard built via /v1/cache/load is compressed to polar
+    /// format on the GPU after the f32 prefill. Single-shard
+    /// /v1/retrieve queries then run against the polar cache via
+    /// `forward_full_gpu_polar_traced`. Multi-shard composition and
+    /// chat-mode generation continue to use the f32 cache for now.
+    /// Trades polar quantization noise (per-row cosine ~0.95+ at
+    /// realistic head_dim) for ~7x KV VRAM reduction.
+    #[arg(long)]
+    enable_polar_cache: bool,
+
+    /// Number of QJL (Quantized Johnson-Lindenstrauss) projections for
+    /// K-residual correction when a shard is loaded with `qjl: true`.
+    /// 32 is the standard tradeoff (matches CPU default); brings polar
+    /// attention output cosine from ~0.84 to ~0.95 vs f32 at ~32 KB
+    /// extra per layer at Qwen 3B / max_seq=4096. Max 32 in current
+    /// shader (single u32 sign word per entry).
+    #[arg(long, default_value_t = 32)]
+    qjl_projections: usize,
+
+    /// Seed base for per-layer QJL projection matrices. Layer i uses
+    /// `qjl_seed + i`. Kept separate from `--polar-rotation-seed`
+    /// because rotation matrices are square orthonormal and QJL
+    /// projections are rectangular Gaussian-normalized.
+    #[arg(long, default_value_t = 0xDEADBEEFCAFEF00Du64)]
+    qjl_seed: u64,
+
+    /// Enable shim registry endpoints (PUT/GET/DELETE /v1/shims/{id},
+    /// GET /v1/shims/, POST /v1/shims/infer). Shims are small ONNX
+    /// modules used as classifiers / gates / steers per the v1 shim API
+    /// (project_cortex_v1_shim_api.md). When disabled, the routes are
+    /// not mounted (404).
+    #[arg(long)]
+    enable_shims: bool,
+
+    /// Arm the review #24 e2e hooks: with `CORTEX_TEST_PANIC_AFTER_TOKENS=N`
+    /// in the environment every generation panics on purpose once N tokens
+    /// exist. Off by default; nothing a client sends can arm it. Never for
+    /// a production deployment.
+    #[arg(long)]
+    enable_test_hooks: bool,
 }
 
-// ---------------------------------------------------------------------------
-// Shared state
-// ---------------------------------------------------------------------------
 
-/// Number of dummy "sink" tokens prepended to every shard at load time.
-/// These absorb the position-0 attention sink artifact (see POSITION-
-/// addendum.md section 15 on the structural cause) so real content tokens
-/// aren't contaminated. Retrieval scoring skips the first SINK_TOKENS
-/// positions per shard.
-const SINK_TOKENS: usize = 4;
 
-/// Per-cache metadata stored alongside the KV cache in the pool.
-struct CacheEntry {
-    cache: ModelKvCache,
-    /// Token history that built this cache. Stored so shards can be composed
-    /// by replaying tokens in sequence (which gives correct RoPE positions).
-    tokens: Vec<u32>,
-    #[allow(dead_code)]
-    created_at: Instant,
-    last_used: Instant,
-}
 
-struct ServerState {
-    model: TransformerModel,
-    tokenizer: Tokenizer,
-    #[allow(dead_code)]
-    config: ModelConfig,
-    /// Pool of named KV caches. Only used when cache_enabled is true
-    /// (librarian deployment). When false (32B Bob deployment), the pool
-    /// is empty and cache_shards on requests are ignored.
-    cache_pool: Mutex<HashMap<String, CacheEntry>>,
-    model_name: String,
-    start_time: Instant,
-    max_seq_len: usize,
-    /// Whether cache endpoints and cache_shards are enabled.
-    cache_enabled: bool,
-    /// Whether retrieval mode is enabled.
-    retrieve_enabled: bool,
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 // ---------------------------------------------------------------------------
 // OpenAI wire types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct ChatRequest {
-    #[allow(dead_code)]
-    model: Option<String>,
-    messages: Vec<ChatMessage>,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: u32,
-    #[serde(default = "default_temperature")]
-    temperature: f32,
-    #[serde(default)]
-    tools: Option<Vec<Tool>>,
-    /// Ordered list of cache shard names to compose for this request.
-    /// Cortex looks up each shard in the pool, composes them in the given
-    /// order (with correct RoPE positions via sequential token replay),
-    /// and runs inference over the composed context.
-    ///
-    /// If any shard is not in the pool, cortex returns 404. Use
-    /// POST /v1/cache/load to create shards before referencing them.
-    /// If absent (or empty), the request runs stateless with a fresh
-    /// temporary cache.
-    #[serde(default)]
-    cache_shards: Option<Vec<String>>,
 
-    /// Backward-compatible single cache ID. If present and cache_shards
-    /// is absent, treated as a one-element shard list. Deprecated in
-    /// favor of cache_shards.
-    #[serde(default)]
-    cache_id: Option<String>,
 
-    /// Inference mode. "generate" (default) produces tokens. "retrieve"
-    /// computes attention from query positions over the cached corpus
-    /// and returns top-K positions with scores instead of generating.
-    #[serde(default)]
-    #[allow(dead_code)]
-    mode: Option<String>,
 
-    /// For mode: "retrieve" — number of top-scoring positions to return.
-    #[serde(default = "default_top_k")]
-    #[allow(dead_code)]
-    top_k: usize,
-}
 
-fn default_top_k() -> usize { 10 }
 
-fn default_max_tokens() -> u32 { 2048 }
-fn default_temperature() -> f32 { 0.7 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct ChatMessage {
-    role: String,
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<ToolCall>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_call_id: Option<String>,
-}
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct Tool {
-    #[serde(rename = "type")]
-    tool_type: String,
-    function: ToolFunction,
-}
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct ToolFunction {
-    name: String,
-    description: String,
-    parameters: serde_json::Value,
-}
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct ToolCall {
-    id: String,
-    #[serde(rename = "type")]
-    call_type: String,
-    function: ToolCallFunction,
-}
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct ToolCallFunction {
-    name: String,
-    arguments: String,
-}
 
-#[derive(Serialize)]
-struct ChatResponse {
-    id: String,
-    model: String,
-    choices: Vec<Choice>,
-    usage: Usage,
-}
 
-#[derive(Serialize)]
-struct Choice {
-    message: ChatMessage,
-    finish_reason: String,
-}
 
-#[derive(Serialize)]
-struct Usage {
-    prompt_tokens: u32,
-    completion_tokens: u32,
-}
 
-#[derive(Serialize)]
-struct ModelsResponse {
-    data: Vec<ModelEntry>,
-}
-
-#[derive(Serialize)]
-struct ModelEntry {
-    id: String,
-    object: String,
-    created: u64,
-    owned_by: String,
-}
-
-#[derive(Serialize)]
-struct HealthResponse {
-    status: String,
-    model: String,
-    uptime_secs: u64,
-    memory: HealthMemory,
-}
-
-#[derive(Serialize)]
-struct HealthMemory {
-    cache_pool_size: usize,
-    cache_pool_total_tokens: usize,
-    max_seq_len: usize,
-}
 
 // ---------------------------------------------------------------------------
 // Cache endpoint wire types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct CacheLoadRequest {
-    cache_id: String,
-    /// Token IDs to replay through the model to build the KV cache.
-    /// For a brand-new user this is empty []. For a returning user after
-    /// eviction, this is the full conversation history from sled.
-    #[serde(default)]
-    tokens: Vec<u32>,
-}
 
-#[derive(Debug, Deserialize)]
-struct CacheAppendRequest {
-    cache_id: String,
-    tokens: Vec<u32>,
-}
 
-#[derive(Serialize)]
-struct CacheInfoResponse {
-    cache_id: String,
-    seq_len: usize,
-    max_seq_len: usize,
-}
 
-#[derive(Serialize)]
-struct CacheLoadResponse {
-    cache_id: String,
-    seq_len: usize,
-    status: String,
-}
 
 // ---------------------------------------------------------------------------
 // Chat template — converts messages[] to a token sequence
 // ---------------------------------------------------------------------------
 
-/// Apply ChatML-style template (works for Qwen, many HF models).
-///
-/// ```text
-/// <|im_start|>system\n{content}<|im_end|>\n
-/// <|im_start|>user\n{content}<|im_end|>\n
-/// <|im_start|>assistant\n
-/// ```
-fn apply_chat_template(
-    messages: &[ChatMessage],
-    tools: Option<&[Tool]>,
-    tokenizer: &Tokenizer,
-) -> Vec<u32> {
-    let mut prompt = String::new();
 
-    for msg in messages {
-        prompt.push_str("<|im_start|>");
-        prompt.push_str(&msg.role);
-        prompt.push('\n');
 
-        if let Some(ref content) = msg.content {
-            prompt.push_str(content);
-        }
-
-        // For tool result messages, include the tool_call_id context
-        if msg.role == "tool" {
-            if let Some(ref id) = msg.tool_call_id {
-                prompt.push_str(&format!("\n[tool_call_id: {id}]"));
-            }
-        }
-
-        prompt.push_str("<|im_end|>\n");
-    }
-
-    // If tools are provided, inject their definitions into the prompt
-    // so the model knows what's available.
-    if let Some(tools) = tools {
-        if !tools.is_empty() {
-            prompt.push_str("<|im_start|>system\n");
-            prompt.push_str("You have access to the following tools. To call a tool, respond with a JSON object in this exact format:\n");
-            prompt.push_str("{\"tool_call\": {\"name\": \"<function_name>\", \"arguments\": {<args>}}}\n\n");
-            prompt.push_str("Available tools:\n");
-            for tool in tools {
-                if let Ok(json) = serde_json::to_string_pretty(&tool.function) {
-                    prompt.push_str(&json);
-                    prompt.push('\n');
-                }
-            }
-            prompt.push_str("<|im_end|>\n");
-        }
-    }
-
-    // Start the assistant turn
-    prompt.push_str("<|im_start|>assistant\n");
-
-    tokenizer.encode(&prompt, tokenizer.add_bos_default())
-}
-
-/// Try to parse tool calls from generated text.
-///
-/// Looks for `{"tool_call": {"name": "...", "arguments": {...}}}` patterns.
-fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
-    // Try to find a tool_call JSON object in the output
-    if let Some(start) = text.find("{\"tool_call\"") {
-        if let Some(obj) = extract_json_object(&text[start..]) {
-            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&obj) {
-                if let Some(tc) = parsed.get("tool_call") {
-                    let name = tc.get("name")?.as_str()?.to_string();
-                    let arguments = tc.get("arguments")
-                        .map(|a| serde_json::to_string(a).unwrap_or_default())
-                        .unwrap_or_default();
-                    return Some(vec![ToolCall {
-                        id: format!("call_{}", &uuid::Uuid::new_v4().to_string()[..8]),
-                        call_type: "function".to_string(),
-                        function: ToolCallFunction { name, arguments },
-                    }]);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Extract a balanced JSON object starting from the first `{`.
-fn extract_json_object(s: &str) -> Option<String> {
-    let start = s.find('{')?;
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escape = false;
-
-    for (i, ch) in s[start..].char_indices() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_string => escape = true,
-            '"' => in_string = !in_string,
-            '{' if !in_string => depth += 1,
-            '}' if !in_string => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(s[start..start + i + 1].to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
 
 // ---------------------------------------------------------------------------
 // Retrieval response types
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize)]
-struct RetrievalResponse {
-    spans: Vec<RetrievalSpan>,
-    query_tokens: u32,
-    corpus_tokens: u32,
-    layers_used: Vec<usize>,
-}
 
-#[derive(Serialize)]
-struct RetrievalSpan {
-    shard: String,
-    offset: usize,
-    score: f32,
-    token_text: String,
-}
 
-/// Maps a position in a composed token sequence back to its shard + offset.
-struct ShardMap {
-    /// Sorted by start position: (shard_name, start, end)
-    entries: Vec<(String, usize, usize)>,
-}
 
-impl ShardMap {
-    fn new() -> Self {
-        Self { entries: Vec::new() }
-    }
 
-    fn add(&mut self, shard_name: String, start: usize, end: usize) {
-        self.entries.push((shard_name, start, end));
-    }
-
-    /// Resolve an absolute position in the composed sequence to (shard_name, offset_within_shard).
-    fn resolve(&self, pos: usize) -> Option<(&str, usize)> {
-        for (name, start, end) in &self.entries {
-            if pos >= *start && pos < *end {
-                return Some((name, pos - start));
-            }
-        }
-        None
-    }
-
-    /// Total corpus positions (sum of all shard lengths).
-    fn corpus_len(&self) -> usize {
-        self.entries.last().map(|(_, _, end)| *end).unwrap_or(0)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Generate tokens with an existing KV cache. Prefills the prompt tokens
-/// into the cache, then samples autoregressively up to max_tokens.
-fn generate_with_cache(
-    model: &TransformerModel,
-    prompt_tokens: &[u32],
-    cache: &mut ModelKvCache,
-    sampler_config: SamplerConfig,
-    seed: u64,
-    eos: u32,
-    max_tokens: usize,
-) -> Vec<u32> {
-    let mut sampler = Sampler::new(sampler_config, seed);
 
-    let prefill_logits = model.forward_cached(prompt_tokens, cache);
-    let last_logits_start = (prompt_tokens.len() - 1) * model.vocab_size();
-    let last_logits = &prefill_logits[last_logits_start..last_logits_start + model.vocab_size()];
-    let mut next_token = sampler.sample(last_logits);
 
-    let mut out = Vec::new();
-    if next_token == eos {
-        return out;
-    }
-    out.push(next_token);
 
-    for _ in 1..max_tokens {
-        let logits = model.forward_cached(&[next_token], cache);
-        next_token = sampler.sample(&logits);
-        if next_token == eos {
-            break;
-        }
-        out.push(next_token);
-    }
-    out
-}
 
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
 
-async fn chat_completions(
-    State(state): State<Arc<ServerState>>,
-    Json(req): Json<ChatRequest>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let prompt_tokens = apply_chat_template(
-        &req.messages,
-        req.tools.as_deref(),
-        &state.tokenizer,
-    );
 
-    let prompt_len = prompt_tokens.len() as u32;
 
-    let sampler_config = if req.temperature <= 0.0 {
-        SamplerConfig::greedy()
-    } else {
-        SamplerConfig {
-            temperature: req.temperature,
-            top_k: 40,
-            top_p: 0.95,
-            ..Default::default()
-        }
-    };
 
-    let eos = state.tokenizer.eos_token_id();
-    let seed = rand_seed();
-    let max_tokens = req.max_tokens as usize;
 
-    // Resolve the shard list: cache_shards takes priority, then cache_id
-    // for backward compat, then empty (stateless).
-    let shards: Vec<String> = req
-        .cache_shards
-        .or_else(|| req.cache_id.map(|id| vec![id]))
-        .unwrap_or_default();
 
-    // Gate: if cache_shards provided but cache is not enabled, reject.
-    if !shards.is_empty() && !state.cache_enabled {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": {
-                    "type": "feature_disabled",
-                    "message": "cache_shards requires --enable-cache. This deployment is stateless only.",
-                }
-            })),
-        ));
-    }
 
-    // ---------------------------------------------------------------
-    // RETRIEVAL MODE: return top-K attention positions instead of
-    // generating tokens. Uses forward_traced over composed shard
-    // tokens + prompt tokens. Returns early with a RetrievalResponse.
-    // ---------------------------------------------------------------
-    let is_retrieve = req.mode.as_deref() == Some("retrieve");
+// Suppress unused-import warning for Stream when only used via concrete types.
+#[allow(dead_code)]
+fn _stream_marker(_: impl Stream) {}
 
-    if is_retrieve && !state.retrieve_enabled {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": {
-                    "type": "feature_disabled",
-                    "message": "mode 'retrieve' requires --enable-retrieve. This deployment is generation only.",
-                }
-            })),
-        ));
-    }
 
-    if is_retrieve {
-        if shards.is_empty() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": {
-                        "type": "invalid_request",
-                        "message": "mode 'retrieve' requires cache_shards to be set",
-                    }
-                })),
-            ));
-        }
 
-        let pool = state.cache_pool.lock().await;
-
-        // Verify all shards exist
-        for shard_name in &shards {
-            if !pool.contains_key(shard_name) {
-                return Err((
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({
-                        "error": {
-                            "type": "cache_not_found",
-                            "message": format!("shard '{}' not found", shard_name),
-                            "cache_id": shard_name,
-                        }
-                    })),
-                ));
-            }
-        }
-
-        // Build the full token sequence and track shard boundaries
-        let mut all_tokens: Vec<u32> = Vec::new();
-        let mut shard_map = ShardMap::new();
-
-        for shard_name in &shards {
-            let entry = pool.get(shard_name).unwrap();
-            let start = all_tokens.len();
-            all_tokens.extend_from_slice(&entry.tokens);
-            let end = all_tokens.len();
-            shard_map.add(shard_name.clone(), start, end);
-        }
-
-        let corpus_len = all_tokens.len();
-
-        // Append the prompt tokens (the query)
-        all_tokens.extend_from_slice(&prompt_tokens);
-
-        info!(
-            shards = ?shards,
-            corpus_tokens = corpus_len,
-            query_tokens = prompt_tokens.len(),
-            total_tokens = all_tokens.len(),
-            "retrieval mode: running forward_traced",
-        );
-
-        // Run forward_traced over the full sequence
-        let (trace, query_start, n_layers, n_heads) = tokio::task::block_in_place(|| {
-            let (_logits, trace) = state.model.forward_traced(&all_tokens);
-            let n_layers = trace.n_layers;
-            let n_heads = trace.n_heads;
-            (trace, corpus_len, n_layers, n_heads)
-        });
-
-        // Score each corpus position by mean pre-softmax attention from
-        // the last N query positions (same scoring as morsel-retrieve).
-        let query_window = 3.min(prompt_tokens.len());
-        let q_lo = (all_tokens.len()).saturating_sub(query_window);
-        let q_hi = all_tokens.len();
-
-        // Use all layers (the morsel-retrieve experiment showed all-layers
-        // averaged gives the best signal for cross-document retrieval).
-        let selected_layers: Vec<usize> = (0..n_layers).collect();
-
-        let mut scores = vec![f32::NEG_INFINITY; corpus_len];
-        for k in 0..corpus_len {
-            let mut total = 0.0f32;
-            let mut count = 0usize;
-            for &layer in &selected_layers {
-                for h in 0..n_heads {
-                    for q in q_lo..q_hi {
-                        let row = trace.pre_score_row(layer, h, q);
-                        if k < row.len() {
-                            total += row[k];
-                            count += 1;
-                        }
-                    }
-                }
-            }
-            if count > 0 {
-                scores[k] = total / count as f32;
-            }
-        }
-
-        // Rank and take top-K
-        let mut ranked: Vec<(usize, f32)> = scores
-            .iter()
-            .enumerate()
-            .filter(|(_, &s)| s.is_finite())
-            .map(|(i, &s)| (i, s))
-            .collect();
-        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-
-        let top_k = req.top_k.min(ranked.len());
-        let spans: Vec<RetrievalSpan> = ranked
-            .iter()
-            .filter_map(|&(pos, score)| {
-                let (shard_name, offset) = shard_map.resolve(pos)?;
-                // Skip sink tokens at the start of each shard
-                if offset < SINK_TOKENS {
-                    return None;
-                }
-                let token_text = state.tokenizer.decode(&[all_tokens[pos]])
-                    .replace('\n', "\\n");
-                Some(RetrievalSpan {
-                    shard: shard_name.to_string(),
-                    // Report offset relative to real content (after sinks)
-                    offset: offset - SINK_TOKENS,
-                    score,
-                    token_text,
-                })
-            })
-            .take(top_k)
-            .collect();
-
-        return Ok(Json(serde_json::to_value(RetrievalResponse {
-            spans,
-            query_tokens: prompt_tokens.len() as u32,
-            corpus_tokens: corpus_len as u32,
-            layers_used: selected_layers,
-        }).unwrap()));
-    }
-
-    // ---------------------------------------------------------------
-    // GENERATE MODE (default): produce tokens.
-    // ---------------------------------------------------------------
-    let (generated_tokens, completion_len) = if !shards.is_empty() {
-        let mut pool = state.cache_pool.lock().await;
-
-        // Verify all shards exist before doing any work.
-        for shard_name in &shards {
-            if !pool.contains_key(shard_name) {
-                return Err((
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({
-                        "error": {
-                            "type": "cache_not_found",
-                            "message": format!("shard '{}' not found in pool. Use POST /v1/cache/load to create it.", shard_name),
-                            "cache_id": shard_name,
-                        }
-                    })),
-                ));
-            }
-        }
-
-        if shards.len() == 1 {
-            // Single shard: use the existing cache directly (fast path,
-            // no copying or replaying). This is the common case.
-            let entry = pool.get_mut(&shards[0]).unwrap();
-            let generated = tokio::task::block_in_place(|| {
-                generate_with_cache(
-                    &state.model,
-                    &prompt_tokens,
-                    &mut entry.cache,
-                    sampler_config,
-                    seed,
-                    eos,
-                    max_tokens,
-                )
-            });
-            entry.tokens.extend_from_slice(&prompt_tokens);
-            entry.tokens.extend_from_slice(&generated);
-            entry.last_used = Instant::now();
-            let len = generated.len() as u32;
-            (generated, len)
-        } else {
-            // Multi-shard: compose by replaying all shards' tokens into
-            // a fresh temporary cache in the given order. This gives
-            // correct contiguous RoPE positions across shards.
-            let mut all_tokens: Vec<u32> = Vec::new();
-            for shard_name in &shards {
-                let entry = pool.get(shard_name).unwrap();
-                all_tokens.extend_from_slice(&entry.tokens);
-            }
-
-            let mut composed_cache = state.model.create_kv_cache(state.max_seq_len);
-            tokio::task::block_in_place(|| {
-                if !all_tokens.is_empty() {
-                    let _ = state.model.forward_cached(&all_tokens, &mut composed_cache);
-                }
-            });
-
-            // Now generate with the composed cache
-            let generated = tokio::task::block_in_place(|| {
-                generate_with_cache(
-                    &state.model,
-                    &prompt_tokens,
-                    &mut composed_cache,
-                    sampler_config,
-                    seed,
-                    eos,
-                    max_tokens,
-                )
-            });
-
-            // Update the LAST shard with the new tokens (the user's shard
-            // is conventionally the last in the list). The shared shards
-            // don't change.
-            if let Some(last_shard) = shards.last() {
-                if let Some(entry) = pool.get_mut(last_shard) {
-                    entry.tokens.extend_from_slice(&prompt_tokens);
-                    entry.tokens.extend_from_slice(&generated);
-                    entry.last_used = Instant::now();
-                }
-            }
-
-            // The composed cache is temporary and gets dropped.
-            let len = generated.len() as u32;
-            (generated, len)
-        }
-    } else {
-        // Stateless: create a temporary cache, generate, discard.
-        let output_tokens = tokio::task::block_in_place(|| {
-            state.model.generate(&prompt_tokens, max_tokens, sampler_config, seed, Some(eos))
-        });
-        let generated = output_tokens[prompt_tokens.len()..].to_vec();
-        let len = generated.len() as u32;
-        (generated, len)
-    };
-
-    let text = state.tokenizer.decode(&generated_tokens);
-
-    // Determine finish reason and check for tool calls
-    let finish_reason;
-    let mut response_msg = ChatMessage {
-        role: "assistant".to_string(),
-        content: None,
-        tool_calls: None,
-        tool_call_id: None,
-    };
-
-    if req.tools.is_some() {
-        if let Some(tool_calls) = parse_tool_calls(&text) {
-            finish_reason = "tool_calls".to_string();
-            response_msg.tool_calls = Some(tool_calls);
-        } else {
-            finish_reason = if completion_len >= req.max_tokens {
-                "length".to_string()
-            } else {
-                "stop".to_string()
-            };
-            response_msg.content = Some(text);
-        }
-    } else {
-        finish_reason = if completion_len >= req.max_tokens {
-            "length".to_string()
-        } else {
-            "stop".to_string()
-        };
-        response_msg.content = Some(text);
-    }
-
-    let response = ChatResponse {
-        id: format!("cortex-{}", &uuid::Uuid::new_v4().to_string()[..12]),
-        model: state.model_name.clone(),
-        choices: vec![Choice {
-            message: response_msg,
-            finish_reason,
-        }],
-        usage: Usage {
-            prompt_tokens: prompt_len,
-            completion_tokens: completion_len,
-        },
-    };
-
-    Ok(Json(serde_json::to_value(response).unwrap()))
-}
-
-// ---------------------------------------------------------------------------
-// Cache endpoints
-// ---------------------------------------------------------------------------
-
-/// POST /v1/cache/load — create or replace a cache by replaying tokens.
-///
-/// If tokens is empty, creates an empty cache (cold start for a new user).
-/// If tokens is non-empty, runs forward_cached to build the KV cache from
-/// the token history (reawaken after eviction).
-///
-/// "load replaces" — if the cache_id already exists, it's overwritten.
-async fn cache_load(
-    State(state): State<Arc<ServerState>>,
-    Json(req): Json<CacheLoadRequest>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let mut cache = state.model.create_kv_cache(state.max_seq_len);
-
-    // Prepend sink tokens (BOS repeated) to absorb position-0 attention
-    // sink artifact. Real content starts at position SINK_TOKENS.
-    let bos = state.tokenizer.bos_token_id();
-    let sink_tokens: Vec<u32> = vec![bos; SINK_TOKENS];
-    let mut all_tokens = sink_tokens;
-    all_tokens.extend_from_slice(&req.tokens);
-
-    if !all_tokens.is_empty() {
-        tokio::task::block_in_place(|| {
-            let _ = state.model.forward_cached(&all_tokens, &mut cache);
-        });
-    }
-
-    let seq_len = cache.seq_len();
-    let now = Instant::now();
-
-    let mut pool = state.cache_pool.lock().await;
-    pool.insert(
-        req.cache_id.clone(),
-        CacheEntry {
-            cache,
-            tokens: all_tokens,
-            created_at: now,
-            last_used: now,
-        },
-    );
-
-    info!(
-        cache_id = %req.cache_id,
-        seq_len = seq_len,
-        tokens_replayed = req.tokens.len(),
-        pool_size = pool.len(),
-        "cache loaded",
-    );
-
-    Ok((
-        StatusCode::CREATED,
-        Json(CacheLoadResponse {
-            cache_id: req.cache_id,
-            seq_len,
-            status: "loaded".to_string(),
-        }),
-    ))
-}
-
-/// POST /v1/cache/append — extend an existing cache with new tokens.
-///
-/// Runs forward_cached on the new tokens against the existing cache.
-/// "append extends" — the cache grows by the new tokens.
-async fn cache_append(
-    State(state): State<Arc<ServerState>>,
-    Json(req): Json<CacheAppendRequest>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let mut pool = state.cache_pool.lock().await;
-    let entry = pool.get_mut(&req.cache_id).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": {
-                    "type": "cache_not_found",
-                    "message": format!("cache_id '{}' not found", req.cache_id),
-                    "cache_id": req.cache_id,
-                }
-            })),
-        )
-    })?;
-
-    if !req.tokens.is_empty() {
-        tokio::task::block_in_place(|| {
-            let _ = state.model.forward_cached(&req.tokens, &mut entry.cache);
-        });
-        entry.tokens.extend_from_slice(&req.tokens);
-    }
-
-    entry.last_used = Instant::now();
-    let seq_len = entry.cache.seq_len();
-
-    info!(
-        cache_id = %req.cache_id,
-        seq_len = seq_len,
-        tokens_appended = req.tokens.len(),
-        "cache appended",
-    );
-
-    Ok(Json(CacheInfoResponse {
-        cache_id: req.cache_id,
-        seq_len,
-        max_seq_len: state.max_seq_len,
-    }))
-}
-
-/// GET /v1/cache/{id} — get cache info.
-async fn cache_get(
-    State(state): State<Arc<ServerState>>,
-    Path(cache_id): Path<String>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.cache_pool.lock().await;
-    let entry = pool.get(&cache_id).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": {
-                    "type": "cache_not_found",
-                    "message": format!("cache_id '{}' not found", cache_id),
-                    "cache_id": cache_id,
-                }
-            })),
-        )
-    })?;
-
-    Ok(Json(CacheInfoResponse {
-        cache_id,
-        seq_len: entry.cache.seq_len(),
-        max_seq_len: state.max_seq_len,
-    }))
-}
-
-/// DELETE /v1/cache/{id} — evict a cache from the pool.
-async fn cache_delete(
-    State(state): State<Arc<ServerState>>,
-    Path(cache_id): Path<String>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let mut pool = state.cache_pool.lock().await;
-    if pool.remove(&cache_id).is_some() {
-        info!(cache_id = %cache_id, pool_size = pool.len(), "cache evicted");
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": {
-                    "type": "cache_not_found",
-                    "message": format!("cache_id '{}' not found", cache_id),
-                    "cache_id": cache_id,
-                }
-            })),
-        ))
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Tokenize endpoint
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct TokenizeRequest {
-    text: String,
-    #[serde(default)]
-    add_bos: Option<bool>,
-}
 
-#[derive(Serialize)]
-struct TokenizeResponse {
-    tokens: Vec<u32>,
-    count: usize,
-}
 
 /// POST /v1/tokenize — convert text to token IDs using the loaded model's tokenizer.
 ///
@@ -1010,11 +224,31 @@ struct TokenizeResponse {
 async fn tokenize(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<TokenizeRequest>,
-) -> Json<TokenizeResponse> {
+) -> Result<Json<TokenizeResponse>, (StatusCode, Json<serde_json::Value>)> {
+    // Review #10: cap the text before encoding, and encode off the reactor
+    // thread — a large tokenize used to stall every other request.
+    crate::chat::check_input_bytes(req.text.len(), state.max_seq_len)?;
     let add_bos = req.add_bos.unwrap_or(state.tokenizer.add_bos_default());
-    let tokens = state.tokenizer.encode(&req.text, add_bos);
+    let tokens = tokio::task::block_in_place(|| state.tokenizer.encode(&req.text, add_bos));
     let count = tokens.len();
-    Json(TokenizeResponse { tokens, count })
+    Ok(Json(TokenizeResponse { tokens, count }))
+}
+
+
+
+/// POST /v1/detokenize — convert token IDs back to text.
+///
+/// Useful for resolving retrieval hits — given a hit at (offset, length),
+/// the caller can pull tokens[offset-k .. offset+length+k] from the original
+/// shard token list and POST them here to get a human-readable context window.
+async fn detokenize(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<DetokenizeRequest>,
+) -> Result<Json<DetokenizeResponse>, (axum::http::StatusCode, Json<serde_json::Value>)> {
+    // Review #11: an out-of-range id indexed the tokenizer tables directly.
+    crate::chat::check_token_ids(&req.tokens, state.engine.vocab_size())?;
+    let text = state.tokenizer.decode(&req.tokens);
+    Ok(Json(DetokenizeResponse { text }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,30 +268,51 @@ async fn list_models(
     })
 }
 
+/// Prometheus text-format metrics. Served at `GET /metrics`.
+/// Pulls counters/histograms from `state.metrics`. New metrics belong
+/// in `metrics.rs` — see the module doc for the no-phantom rule.
+async fn metrics_endpoint(
+    State(state): State<Arc<ServerState>>,
+) -> axum::response::Response {
+    let body = state.metrics.render_prometheus();
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        .body(body.into())
+        .expect("static response builder cannot fail")
+}
+
 async fn health(
     State(state): State<Arc<ServerState>>,
 ) -> Json<HealthResponse> {
-    let pool = state.cache_pool.lock().await;
-    let total_tokens: usize = pool.values().map(|e| e.cache.seq_len()).sum();
+    // Use try_lock so /health stays responsive even when cache_append /
+    // cache_load are holding the pool mutex during a long forward pass.
+    // Reporting "(busy)" is much better than letting health probes hang
+    // — orchestrators (memex, AgentOS) need timely liveness signals.
+    let (pool_size, total_tokens) = match state.cache_pool.try_lock() {
+        Ok(pool) => (
+            pool.len(),
+            pool.values().map(|e| {
+                // Polar-only shards report seq_len from polar; f32 shards from cache.
+                e.cache.as_ref().map(|c| c.seq_len())
+                    .or_else(|| e.polar.as_ref().map(|p| p.seq_len()))
+                    .unwrap_or(0)
+            }).sum(),
+        ),
+        Err(_) => (0, 0), // pool busy; report zeros rather than hang
+    };
     Json(HealthResponse {
         status: "ready".to_string(),
         model: state.model_name.clone(),
         uptime_secs: state.start_time.elapsed().as_secs(),
         memory: HealthMemory {
-            cache_pool_size: pool.len(),
+            cache_pool_size: pool_size,
             cache_pool_total_tokens: total_tokens,
             max_seq_len: state.max_seq_len,
         },
     })
 }
 
-/// Simple non-crypto RNG seed from system time.
-fn rand_seed() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
-}
 
 // ---------------------------------------------------------------------------
 // Main
@@ -1072,7 +327,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
+    // Review #24: every panic — worker, blocking or generation thread — is
+    // logged through tracing with its location before it unwinds, so a
+    // generation that dies is in the server log even when the HTTP layer
+    // turns it into a structured error. `RUST_BACKTRACE=1` adds the trace.
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_default();
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_string());
+        tracing::error!(
+            thread = thread.name().unwrap_or("?"),
+            location = %location,
+            backtrace = %std::backtrace::Backtrace::capture(),
+            "panicked: {payload}",
+        );
+    }));
+
     let cli = Cli::parse();
+
+    if cli.enable_test_hooks {
+        if let Some(n) = std::env::var("CORTEX_TEST_PANIC_AFTER_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            tracing::warn!(
+                panic_after_tokens = n,
+                "TEST HOOK ARMED: generations panic on purpose (review #24 e2e); never in production",
+            );
+            crate::chat::install_test_hooks(n);
+        }
+    }
 
     info!(model = %cli.model, "loading model");
     let loaded = cortex::load_model(&cli.model)?;
@@ -1087,25 +379,133 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cache_enabled = cli.enable_cache || cli.enable_retrieve;
     let retrieve_enabled = cli.enable_retrieve;
 
+    // Wrap the loaded model in a GpuEngine. Reuses the GpuDevice the loader
+    // built (the layers' resident weights are tied to it — building a second
+    // device produces cross-device buffer-binding errors, see #16).
+    let gpu = loaded.gpu.clone()
+        .ok_or_else(|| std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cortex-server requires a discrete GPU; none detected",
+        ))?;
+    let engine = cortex::layers::gpu_engine::GpuEngine::with_max_seq(
+        loaded.model, gpu, cli.max_seq_len,
+    );
+
+    // Polar caching only meaningful when retrieval is enabled. Refuse the
+    // confusing combination at startup rather than silently ignoring.
+    if cli.enable_polar_cache && !retrieve_enabled {
+        return Err("--enable-polar-cache requires --enable-retrieve".into());
+    }
+    let polar_cache_enabled = cli.enable_polar_cache;
+    // Fixed deterministic seed base for this server's polar caches. All
+    // shards loaded by this process share it (so future multi-shard polar
+    // composition can use a single rotation scheme). Different runs are
+    // free to pick different seeds; persistence across restarts is not
+    // a property anything in cortex-cloud relies on yet.
+    let polar_rotation_seed: u64 = 0x9E37_79B9_7F4A_7C15;
+
     let state = Arc::new(ServerState {
-        model: loaded.model,
+        engine,
         tokenizer: loaded.tokenizer,
         config: loaded.config,
         cache_pool: Mutex::new(HashMap::new()),
+        next_cache_version: std::sync::atomic::AtomicU64::new(0),
+        gpu_gate: GpuGate::new(),
+        composition: Mutex::new(None),
         model_name: model_name.clone(),
         start_time: Instant::now(),
         max_seq_len: cli.max_seq_len,
+        max_cache_shards: cli.max_cache_shards,
         cache_enabled,
         retrieve_enabled,
+        polar_cache_enabled,
+        polar_rotation_seed,
+        qjl_projections: cli.qjl_projections,
+        qjl_seed: cli.qjl_seed,
+        shims: Mutex::new(HashMap::new()),
+        shims_enabled: cli.enable_shims,
+        metrics: Arc::new(metrics::Metrics::new(
+            model_name.clone(),
+            env!("CARGO_PKG_VERSION").to_string(),
+        )),
     });
 
-    // Build router: always include completions, models, health.
+    // Phase K: periodic metrics sampler. Snapshots the read-only
+    // gauges (cache pool depth/tokens, vram-heap usage across all 5
+    // heaps, ParamsBufferPool cumulative acquire count) into the
+    // Metrics struct so `/metrics` exposes them. Push-style metrics
+    // (concurrent_requests, request histograms, token counters) go
+    // through RequestTimer / handler code paths and don't need the
+    // sampler.
+    //
+    // Interval tunable via CORTEX_METRICS_SAMPLE_INTERVAL_MS
+    // (default 1000 ms). The locked region under cache_pool is
+    // tiny: just `len()` and a sum of `tokens.len()` per entry,
+    // then release. vram-heap stats() each hold the heap's
+    // internal lock for microseconds; safe at 1 Hz.
+    let sampler_state = state.clone();
+    let sampler_interval_ms: u64 = std::env::var("CORTEX_METRICS_SAMPLE_INTERVAL_MS")
+        .ok().and_then(|s| s.parse().ok()).unwrap_or(1000);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(
+            std::time::Duration::from_millis(sampler_interval_ms),
+        );
+        // Skip the immediate first tick so we don't read empty
+        // state before the engine is warm.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+
+            // Cache pool: lock briefly, copy out size + token-sum,
+            // release.
+            let (pool_size, pool_tokens) = {
+                let pool = sampler_state.cache_pool.lock().await;
+                let size = pool.len() as u64;
+                let tokens: u64 = pool.values()
+                    .map(|e| e.tokens.len() as u64).sum();
+                (size, tokens)
+            };
+            sampler_state.metrics.record_cache_pool(pool_size, pool_tokens);
+            sampler_state.metrics.record_gpu_gate_waiting(sampler_state.gpu_gate.waiting());
+
+            // vram-heap usage across all 5 heaps.
+            let gpu = sampler_state.engine.gpu();
+            for (id, used_bytes) in gpu.vram_heap_usage() {
+                let label = match id {
+                    cortex::compute::wgpu_backend::VramHeapId::TransientA =>
+                        metrics::VramHeapLabel::TransientA,
+                    cortex::compute::wgpu_backend::VramHeapId::TransientB =>
+                        metrics::VramHeapLabel::TransientB,
+                    cortex::compute::wgpu_backend::VramHeapId::TransientC =>
+                        metrics::VramHeapLabel::TransientC,
+                    cortex::compute::wgpu_backend::VramHeapId::Weights =>
+                        metrics::VramHeapLabel::Weights,
+                    cortex::compute::wgpu_backend::VramHeapId::HostReadback =>
+                        metrics::VramHeapLabel::HostReadback,
+                };
+                sampler_state.metrics.record_vram_heap(label, used_bytes);
+            }
+
+            // ParamsBufferPool cumulative acquire count.
+            let p = gpu.params_pool.stats();
+            sampler_state.metrics.record_params_pool(p.total_acquired as u64);
+
+            // Device VRAM budget (Phase M): total + committed across all
+            // live DeviceLocal heaps (globals + per-cache).
+            let (budget_total, budget_committed) = gpu.vram_budget_snapshot();
+            sampler_state.metrics.record_vram_budget(budget_total, budget_committed);
+        }
+    });
+
+    // Build router: always include completions, models, health, metrics.
     // Cache and retrieve endpoints are conditional on startup flags.
     let mut app = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/tokenize", post(tokenize))
+        .route("/v1/detokenize", post(detokenize))
         .route("/v1/models", get(list_models))
-        .route("/health", get(health));
+        .route("/health", get(health))
+        .route("/metrics", get(metrics_endpoint));
 
     if cache_enabled {
         app = app
@@ -1114,7 +514,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/v1/cache/{id}", get(cache_get).delete(cache_delete));
     }
 
-    let app = app.with_state(state);
+    if cli.enable_shims {
+        app = app
+            .route("/v1/shims/", get(shims_list))
+            .route("/v1/shims/infer", post(shim_infer))
+            .route("/v1/shims/embed", post(shim_embed))
+            .route("/v1/shims/{id}", get(shim_get).put(shim_put).delete(shim_delete));
+    }
+
+    // Review #10: the body limit was axum's implicit 2 MiB `Json` default;
+    // make it explicit (and one place to tune) — every JSON body above it
+    // is a 413 before deserialization.
+    let app = app
+        .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
+        .with_state(state);
 
     let addr = format!("{}:{}", cli.bind, cli.port);
     info!(
@@ -1122,6 +535,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         model = %model_name,
         cache = cache_enabled,
         retrieve = retrieve_enabled,
+        polar = polar_cache_enabled,
+        shims = cli.enable_shims,
         "cortex-server ready",
     );
 
@@ -1129,4 +544,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// ort smoke
+// ---------------------------------------------------------------------------
+
+/// The `ort` crate is wired in for the v1 shim runtime
+/// (see `project_cortex_v1_shim_api.md`). #5 lands the registry +
+/// `/v1/shims/infer`; this file is the link surface.
+#[cfg(test)]
+mod ort_smoke {
+    /// Construct an ort `SessionBuilder` to confirm the crate is linked
+    /// and the ONNX runtime native library loads. We don't load a model
+    /// — that's #5. If this test fails to even start (DLL missing),
+    /// that's a build-environment problem, not a code problem.
+    #[test]
+    fn ort_session_builder_constructs() {
+        // Result<SessionBuilder, ort::Error>; either branch is fine for
+        // a link smoke. The point is symbols resolve and the ORT
+        // initializer runs.
+        let _ = ort::session::Session::builder();
+    }
 }

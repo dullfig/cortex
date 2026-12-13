@@ -73,11 +73,25 @@ pub struct Tokenizer {
     mode: BpeMode,
     /// Pre-tokenizer type (how text is split before BPE).
     pre_type: PreTokenizerType,
-    /// GPT-2 merge list: (left, right) → rank (lower = merge first).
-    merge_ranks: HashMap<(String, String), u32>,
+    /// GPT-2 merge list: `merge_key(left, right)` → rank (lower = merge
+    /// first). One `String` key so a lookup borrows a scratch buffer
+    /// instead of allocating a pair per adjacent symbol (review #10).
+    merge_ranks: HashMap<String, u32>,
     /// Whether to add BOS token by default (from `tokenizer.ggml.add_bos_token`).
     /// Default: true (LLaMA). Qwen2 sets this to false.
     add_bos_default: bool,
+    /// Control-type tokens (e.g. `<|im_start|>`, `<|im_end|>`, `<|endoftext|>`)
+    /// that must be preserved as single token IDs during encoding rather
+    /// than broken into BPE pieces. Populated from any vocab entry whose
+    /// `TokenType` is `Control`. Sorted by string length descending so
+    /// longest-match-wins behavior is natural during the encode pre-pass.
+    /// Empty strings filtered out.
+    ///
+    /// Without this pre-pass, `<|im_start|>` (id 151644 in Qwen 2.5) gets
+    /// tokenized as 7 separate characters via plain BPE — the model then
+    /// never sees a real chat-turn marker and produces gibberish for any
+    /// chat-template-formatted input.
+    special_tokens: Vec<(String, u32)>,
 }
 
 impl Tokenizer {
@@ -117,65 +131,105 @@ impl Tokenizer {
                 expected: "array",
             })?;
 
-        let vocab: Vec<String> = tokens_arr
-            .iter()
-            .map(|v| v.as_str().unwrap_or("").to_string())
-            .collect();
+        // Review #21: every array must describe the vocabulary exactly, and
+        // an element of the wrong type is an error, not a silent default
+        // (a U32-typed token_type array used to become all-Normal and drop
+        // every special token, including the ChatML markers).
+        let bad = |field: &'static str, message: String| GgufError::InvalidTokenizer { field, message };
+        let mut vocab: Vec<String> = Vec::with_capacity(tokens_arr.len());
+        for (i, v) in tokens_arr.iter().enumerate() {
+            let s = v
+                .as_str()
+                .ok_or_else(|| bad("tokenizer.ggml.tokens", format!("element {i} is not a string")))?;
+            vocab.push(s.to_string());
+        }
         let vocab_size = vocab.len();
 
-        // Extract scores (may be absent for GPT-2)
-        let scores: Vec<f32> =
-            if let Some(scores_meta) = gguf.get_metadata("tokenizer.ggml.scores") {
-                if let Some(arr) = scores_meta.as_array() {
-                    arr.iter().map(|v| v.as_f32().unwrap_or(0.0)).collect()
-                } else {
-                    vec![0.0; vocab_size]
+        // Scores: absent is a valid file shape (all zero); present must be
+        // a float array of exactly vocab_size.
+        let scores: Vec<f32> = match gguf.get_metadata("tokenizer.ggml.scores") {
+            None => vec![0.0; vocab_size],
+            Some(meta) => {
+                let arr = meta
+                    .as_array()
+                    .ok_or_else(|| bad("tokenizer.ggml.scores", "not an array".to_string()))?;
+                let mut out = Vec::with_capacity(arr.len());
+                for (i, v) in arr.iter().enumerate() {
+                    out.push(v.as_f32().ok_or_else(|| {
+                        bad("tokenizer.ggml.scores", format!("element {i} is not f32"))
+                    })?);
                 }
-            } else {
-                vec![0.0; vocab_size]
-            };
+                out
+            }
+        };
 
-        // Extract token types (optional)
-        let token_types: Vec<TokenType> =
-            if let Some(types_meta) = gguf.get_metadata("tokenizer.ggml.token_type") {
-                if let Some(arr) = types_meta.as_array() {
-                    arr.iter()
-                        .map(|v| TokenType::from_i32(v.as_i32().unwrap_or(1)))
-                        .collect()
-                } else {
-                    vec![TokenType::Normal; vocab_size]
-                }
-            } else {
+        // Token types: absent is a valid (if unusual) shape — all Normal,
+        // no special tokens; say so. Present must be an integer array of
+        // exactly vocab_size; any integer width is accepted.
+        let token_types: Vec<TokenType> = match gguf.get_metadata("tokenizer.ggml.token_type") {
+            None => {
+                tracing::warn!("tokenizer.ggml.token_type is absent: no special tokens (chat markers will be split by BPE)");
                 vec![TokenType::Normal; vocab_size]
-            };
+            }
+            Some(meta) => {
+                let arr = meta
+                    .as_array()
+                    .ok_or_else(|| bad("tokenizer.ggml.token_type", "not an array".to_string()))?;
+                let mut out = Vec::with_capacity(arr.len());
+                for (i, v) in arr.iter().enumerate() {
+                    let t = v.as_int().ok_or_else(|| {
+                        bad("tokenizer.ggml.token_type", format!("element {i} is not an integer"))
+                    })?;
+                    out.push(TokenType::from_i32(i32::try_from(t).unwrap_or(1)));
+                }
+                out
+            }
+        };
 
         // Extract merge list for GPT-2
         let merges: Vec<String> = if mode == BpeMode::Gpt2 {
-            if let Some(merges_meta) = gguf.get_metadata("tokenizer.ggml.merges") {
-                if let Some(arr) = merges_meta.as_array() {
-                    arr.iter()
-                        .map(|v| v.as_str().unwrap_or("").to_string())
-                        .collect()
-                } else {
-                    Vec::new()
+            match gguf.get_metadata("tokenizer.ggml.merges") {
+                None => Vec::new(),
+                Some(meta) => {
+                    let arr = meta
+                        .as_array()
+                        .ok_or_else(|| bad("tokenizer.ggml.merges", "not an array".to_string()))?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for (i, v) in arr.iter().enumerate() {
+                        out.push(v.as_str().ok_or_else(|| {
+                            bad("tokenizer.ggml.merges", format!("element {i} is not a string"))
+                        })?.to_string());
+                    }
+                    out
                 }
-            } else {
-                Vec::new()
             }
         } else {
             Vec::new()
         };
 
-        // Special tokens
-        let bos_token_id = gguf
-            .get_metadata("tokenizer.ggml.bos_token_id")
-            .and_then(|v| v.as_u32())
-            .unwrap_or(1);
-
-        let eos_token_id = gguf
-            .get_metadata("tokenizer.ggml.eos_token_id")
-            .and_then(|v| v.as_u32())
-            .unwrap_or(2);
+        // Special tokens. Read EOS first so the BOS fallback can use
+        // it as a sane sentinel for models that don't define a BOS
+        // (e.g. Qwen 2.5 — chat-only, no BOS metadata). Previous
+        // fallback to magic id=1 produced whatever vocab entry happened
+        // to land there: in Qwen that's `"` (double-quote), which got
+        // repeated SINK_TOKENS times at cache start and broke chat by
+        // making the model parse 4 quote characters before the real
+        // chat-template markers.
+        // Ids may be written with any integer width; a present key of a
+        // non-integer type is an error rather than a silent fallback.
+        let read_id = |key: &'static str| -> Result<Option<u32>, GgufError> {
+            match gguf.get_metadata(key) {
+                None => Ok(None),
+                Some(v) => {
+                    let n = v.as_int().ok_or_else(|| bad(key, "not an integer".to_string()))?;
+                    u32::try_from(n)
+                        .map(Some)
+                        .map_err(|_| bad(key, format!("{n} is not a valid token id")))
+                }
+            }
+        };
+        let eos_token_id = read_id("tokenizer.ggml.eos_token_id")?.unwrap_or(2);
+        let bos_token_id = read_id("tokenizer.ggml.bos_token_id")?.unwrap_or(eos_token_id);
 
         // Check if model explicitly disables BOS token
         let add_bos_default = gguf
@@ -242,6 +296,35 @@ impl Tokenizer {
         pre_type: PreTokenizerType,
         merges: &[String],
     ) -> Result<Self, GgufError> {
+        // Review #21: the three vectors must describe the same vocabulary
+        // and the ids must be in it. A short token_type array used to drop
+        // the trailing specials silently (for Qwen 2.5 that is exactly
+        // <|im_start|> / <|im_end|>, the last ids) and make `decode`
+        // index-panic on any high id; a short scores array panicked inside
+        // the merge loop; an out-of-vocab BOS asserted in the engine on
+        // the first request, since every prompt starts with it.
+        let bad = |field: &'static str, message: String| GgufError::InvalidTokenizer { field, message };
+        if vocab.is_empty() {
+            return Err(bad("tokenizer.ggml.tokens", "vocabulary is empty".to_string()));
+        }
+        if scores.len() != vocab.len() {
+            return Err(bad(
+                "tokenizer.ggml.scores",
+                format!("{} entries for a {}-token vocabulary", scores.len(), vocab.len()),
+            ));
+        }
+        if token_types.len() != vocab.len() {
+            return Err(bad(
+                "tokenizer.ggml.token_type",
+                format!("{} entries for a {}-token vocabulary", token_types.len(), vocab.len()),
+            ));
+        }
+        for (field, id) in [("tokenizer.ggml.bos_token_id", bos_token_id), ("tokenizer.ggml.eos_token_id", eos_token_id)] {
+            if id as usize >= vocab.len() {
+                return Err(bad(field, format!("{id} is outside the {}-token vocabulary", vocab.len())));
+            }
+        }
+
         // Build reverse lookup
         let mut token_to_id = HashMap::with_capacity(vocab.len());
         for (id, token) in vocab.iter().enumerate() {
@@ -272,13 +355,32 @@ impl Tokenizer {
             }
         }
 
-        // Build merge rank table for GPT-2
+        // Build merge rank table for GPT-2. A merge is exactly two
+        // non-empty pieces; a duplicate pair keeps its FIRST (best) rank —
+        // `insert` used to let a later duplicate overwrite it.
         let mut merge_ranks = HashMap::new();
         for (rank, merge_str) in merges.iter().enumerate() {
-            if let Some((left, right)) = merge_str.split_once(' ') {
-                merge_ranks.insert((left.to_string(), right.to_string()), rank as u32);
+            let mut parts = merge_str.split(' ');
+            if let (Some(left), Some(right), None) = (parts.next(), parts.next(), parts.next()) {
+                if !left.is_empty() && !right.is_empty() {
+                    merge_ranks
+                        .entry(merge_key(left, right))
+                        .or_insert(rank as u32);
+                }
             }
         }
+
+        // Collect control-type tokens for the encode pre-pass. Sorted
+        // by length descending so when find_next_special compares matches
+        // at the same starting position, the longest wins naturally.
+        let mut special_tokens: Vec<(String, u32)> = vocab.iter().enumerate()
+            .filter(|(id, s)| {
+                !s.is_empty()
+                    && token_types.get(*id).copied() == Some(TokenType::Control)
+            })
+            .map(|(id, s)| (s.clone(), id as u32))
+            .collect();
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
         Ok(Self {
             vocab,
@@ -292,6 +394,7 @@ impl Tokenizer {
             pre_type,
             merge_ranks,
             add_bos_default: true,
+            special_tokens,
         })
     }
 
@@ -307,20 +410,29 @@ impl Tokenizer {
     /// End-of-sequence token ID.
     pub fn eos_token_id(&self) -> u32 { self.eos_token_id }
 
-    /// Get token string by ID.
-    pub fn token(&self, id: u32) -> &str { &self.vocab[id as usize] }
+    /// Get token string by ID (empty for an id outside the vocabulary).
+    pub fn token(&self, id: u32) -> &str {
+        self.vocab.get(id as usize).map(String::as_str).unwrap_or("")
+    }
 
     /// Get token ID by string.
     pub fn token_id(&self, token: &str) -> Option<u32> {
         self.token_to_id.get(token).copied()
     }
 
-    /// Get token type.
+    /// Get token type (`Unknown` for an id outside the vocabulary).
     pub fn token_type(&self, id: u32) -> TokenType {
-        self.token_types[id as usize]
+        self.token_types.get(id as usize).copied().unwrap_or(TokenType::Unknown)
     }
 
     /// Encode text to token IDs.
+    ///
+    /// Pre-pass: any occurrence of a known Control-type token string
+    /// (e.g. `<|im_start|>`, `<|im_end|>`, `<|endoftext|>`) is emitted
+    /// as its single vocab ID rather than BPE-encoded into characters.
+    /// Standard behavior matching HuggingFace tokenizers, OpenAI
+    /// tiktoken, llama.cpp — required for chat templates to round-trip
+    /// to the IDs the model was trained on.
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
         let mut tokens = Vec::new();
         if add_bos {
@@ -330,12 +442,85 @@ impl Tokenizer {
             return tokens;
         }
 
-        match self.mode {
-            BpeMode::SentencePiece => self.encode_sentencepiece(text, &mut tokens),
-            BpeMode::Gpt2 => self.encode_gpt2(text, &mut tokens),
+        // Fast path: no special tokens in vocab (test fixtures, very old
+        // models). Skip the scan entirely.
+        if self.special_tokens.is_empty() {
+            self.encode_segment(text, &mut tokens);
+            return tokens;
         }
 
+        // Split on special-token occurrences: leftmost match first, longest
+        // on ties; BPE-encode the run before it; emit the special token as
+        // a single id; repeat on the tail. Review #10: each token's next
+        // occurrence is cached and re-searched only once the cursor has
+        // passed it, so a text with k occurrences costs O(S·n) instead of
+        // k searches of every token over the whole remainder (O(k·S·n)).
+        let mut next_pos: Vec<Option<usize>> = self
+            .special_tokens
+            .iter()
+            .map(|(s, _)| text.find(s.as_str()))
+            .collect();
+        let mut cursor = 0usize;
+        loop {
+            // `special_tokens` is sorted longest-first, so a strict `<`
+            // keeps the longest token among equal positions.
+            let mut best: Option<(usize, usize)> = None;
+            for (idx, pos) in next_pos.iter().enumerate() {
+                if let Some(pos) = *pos {
+                    if best.map_or(true, |(bp, _)| pos < bp) {
+                        best = Some((pos, idx));
+                    }
+                }
+            }
+            let Some((pos, idx)) = best else {
+                if cursor < text.len() {
+                    self.encode_segment(&text[cursor..], &mut tokens);
+                }
+                break;
+            };
+            if pos > cursor {
+                self.encode_segment(&text[cursor..pos], &mut tokens);
+            }
+            let (tok_str, tok_id) = &self.special_tokens[idx];
+            tokens.push(*tok_id);
+            cursor = pos + tok_str.len();
+            // Refresh only the cached matches the cursor has passed
+            // (including an overlapping match inside the token just consumed).
+            for (i, slot) in next_pos.iter_mut().enumerate() {
+                if let Some(p) = *slot {
+                    if p < cursor {
+                        *slot = text[cursor..]
+                            .find(self.special_tokens[i].0.as_str())
+                            .map(|r| r + cursor);
+                    }
+                }
+            }
+        }
         tokens
+    }
+
+    /// Encode `text` as LITERAL content: special-token strings inside it
+    /// are BPE-encoded like any other characters and are NEVER emitted as
+    /// control ids. Use this for untrusted / client-supplied text placed
+    /// inside a chat template, so a caller cannot forge a control token
+    /// (e.g. `<|im_start|>system`) by putting its text in a message.
+    /// No BOS is added. (Adversarial review 2026-09-02, #2.)
+    pub fn encode_literal(&self, text: &str) -> Vec<u32> {
+        let mut tokens = Vec::new();
+        if !text.is_empty() {
+            self.encode_segment(text, &mut tokens);
+        }
+        tokens
+    }
+
+    /// Dispatch a (non-special) text segment to the appropriate BPE
+    /// encoder. Shared between the top-level encode and the
+    /// inter-special-token segments.
+    fn encode_segment(&self, text: &str, tokens: &mut Vec<u32>) {
+        match self.mode {
+            BpeMode::SentencePiece => self.encode_sentencepiece(text, tokens),
+            BpeMode::Gpt2 => self.encode_gpt2(text, tokens),
+        }
     }
 
     /// Decode token IDs back to text.
@@ -354,33 +539,85 @@ impl Tokenizer {
         // Prepend space, replace all spaces with ▁
         let text = format!(" {}", text).replace(' ', "\u{2581}");
 
-        let mut symbols = self.sp_initial_tokenize(&text);
-        self.sp_bpe_merge(&mut symbols);
-        tokens.extend(symbols.iter().map(|s| s.token_id));
+        // Review #10: symbols are byte ranges into `text`; a character the
+        // vocabulary lacks becomes one unmergeable range per UTF-8 byte
+        // (its `<0xHH>` byte token). The old loop also tried to merge a
+        // byte token's `<0xHH>` *text* with its neighbour — a pair no real
+        // SentencePiece vocabulary contains, so none is lost.
+        let mut pieces: Vec<(usize, usize, u32, bool)> = Vec::with_capacity(text.len());
+        let mut off = 0usize;
+        for ch in text.chars() {
+            let len = ch.len_utf8();
+            if let Some(&id) = self.token_to_id.get(&text[off..off + len]) {
+                pieces.push((off, off + len, id, true));
+            } else {
+                for k in 0..len {
+                    let byte_id = self.byte_to_token[text.as_bytes()[off + k] as usize];
+                    if byte_id != u32::MAX {
+                        pieces.push((off + k, off + k + 1, byte_id, false));
+                    }
+                }
+            }
+            off += len;
+        }
+        let mut key = String::new();
+        let merged = bpe_merge_ranges(&text, &pieces, |left, right| {
+            key.clear();
+            key.push_str(left);
+            key.push_str(right);
+            let &id = self.token_to_id.get(key.as_str())?;
+            let score = self.scores[id as usize];
+            // A NaN score never won the old `score < best` comparison.
+            if score.is_nan() { None } else { Some((OrdF32(score), id)) }
+        });
+        tokens.extend(merged.iter().map(|&(_, _, id)| id));
     }
 
     fn decode_sentencepiece(&self, tokens: &[u32]) -> String {
         let mut text = String::new();
+        // Review #21: byte-fallback tokens are the UTF-8 bytes of a
+        // character the vocabulary lacks; they must be accumulated and
+        // decoded as UTF-8 (the GPT-2 path already does), not pushed as
+        // `u8 as char`, which is Latin-1 and turned "é" into "Ã©".
+        let mut pending: Vec<u8> = Vec::new();
+        let flush = |pending: &mut Vec<u8>, text: &mut String| {
+            if !pending.is_empty() {
+                text.push_str(&String::from_utf8_lossy(pending));
+                pending.clear();
+            }
+        };
 
         for &id in tokens {
             if id == self.bos_token_id || id == self.eos_token_id {
                 continue;
             }
-            let token_str = &self.vocab[id as usize];
-            let token_type = self.token_types[id as usize];
+            // An id outside the vocabulary (a corrupt client id, or a
+            // metadata array that lied) renders as U+FFFD — never an
+            // index panic on the decode path.
+            let (Some(token_str), Some(&token_type)) =
+                (self.vocab.get(id as usize), self.token_types.get(id as usize))
+            else {
+                flush(&mut pending, &mut text);
+                text.push('\u{FFFD}');
+                continue;
+            };
 
             match token_type {
                 TokenType::Byte => {
                     if let Some(byte_val) = parse_byte_token(token_str) {
-                        text.push(byte_val as char);
+                        pending.push(byte_val);
                     }
                 }
-                TokenType::Control => {}
+                TokenType::Control => {
+                    flush(&mut pending, &mut text);
+                }
                 _ => {
+                    flush(&mut pending, &mut text);
                     text.push_str(token_str);
                 }
             }
         }
+        flush(&mut pending, &mut text);
 
         text = text.replace('\u{2581}', " ");
         if text.starts_with(' ') {
@@ -389,60 +626,6 @@ impl Tokenizer {
         text
     }
 
-    fn sp_initial_tokenize(&self, text: &str) -> Vec<Symbol> {
-        let mut symbols = Vec::new();
-        for ch in text.chars() {
-            let ch_str = ch.to_string();
-            if let Some(&id) = self.token_to_id.get(&ch_str) {
-                symbols.push(Symbol { text: ch_str, token_id: id });
-            } else {
-                let mut buf = [0u8; 4];
-                let bytes = ch.encode_utf8(&mut buf);
-                for b in bytes.bytes() {
-                    let byte_id = self.byte_to_token[b as usize];
-                    if byte_id != u32::MAX {
-                        symbols.push(Symbol {
-                            text: format!("<0x{:02X}>", b),
-                            token_id: byte_id,
-                        });
-                    }
-                }
-            }
-        }
-        symbols
-    }
-
-    fn sp_bpe_merge(&self, symbols: &mut Vec<Symbol>) {
-        loop {
-            if symbols.len() < 2 {
-                break;
-            }
-
-            let mut best_score = f32::INFINITY;
-            let mut best_idx = usize::MAX;
-            let mut best_id = 0u32;
-
-            for i in 0..symbols.len() - 1 {
-                let merged = format!("{}{}", symbols[i].text, symbols[i + 1].text);
-                if let Some(&id) = self.token_to_id.get(&merged) {
-                    let score = self.scores[id as usize];
-                    if score < best_score {
-                        best_score = score;
-                        best_idx = i;
-                        best_id = id;
-                    }
-                }
-            }
-
-            if best_idx == usize::MAX {
-                break;
-            }
-
-            let merged_text = format!("{}{}", symbols[best_idx].text, symbols[best_idx + 1].text);
-            symbols[best_idx] = Symbol { text: merged_text, token_id: best_id };
-            symbols.remove(best_idx + 1);
-        }
-    }
 
     // -----------------------------------------------------------------------
     // GPT-2 BPE
@@ -455,18 +638,31 @@ impl Tokenizer {
             PreTokenizerType::Llama3 => llama3_pre_tokenize(text),
         };
 
+        let mut key = String::new();
         for word in &words {
-            // Convert each byte to its GPT-2 Unicode character
-            let chars: Vec<String> = word
-                .bytes()
-                .map(|b| gpt2_byte_to_char(b).to_string())
-                .collect();
+            // Convert each byte to its GPT-2 Unicode character; the word
+            // buffer is the merge arena (review #10: ranges, not strings).
+            let mapped: String = word.bytes().map(gpt2_byte_to_char).collect();
+            let mut pieces: Vec<(usize, usize, u32, bool)> = Vec::with_capacity(word.len());
+            let mut off = 0usize;
+            for ch in mapped.chars() {
+                let len = ch.len_utf8();
+                pieces.push((off, off + len, u32::MAX, true));
+                off += len;
+            }
 
-            // Apply BPE merges
-            let merged = self.gpt2_bpe_merge(chars);
+            // Apply BPE merges: lowest rank first, leftmost on ties.
+            let merged = bpe_merge_ranges(&mapped, &pieces, |left, right| {
+                key.clear();
+                key.push_str(left);
+                key.push('\0');
+                key.push_str(right);
+                self.merge_ranks.get(key.as_str()).map(|&rank| (rank, u32::MAX))
+            });
 
             // Look up each merged piece in vocabulary
-            for piece in &merged {
+            for &(start, end, _) in &merged {
+                let piece = &mapped[start..end];
                 if let Some(&id) = self.token_to_id.get(piece) {
                     tokens.push(id);
                 } else {
@@ -489,12 +685,17 @@ impl Tokenizer {
             if id == self.bos_token_id || id == self.eos_token_id {
                 continue;
             }
-            let token_type = self.token_types[id as usize];
+            // Review #21: never index the decode path with a client id.
+            let (Some(token_str), Some(&token_type)) =
+                (self.vocab.get(id as usize), self.token_types.get(id as usize))
+            else {
+                bytes.extend_from_slice("\u{FFFD}".as_bytes());
+                continue;
+            };
             if token_type == TokenType::Control {
                 continue;
             }
 
-            let token_str = &self.vocab[id as usize];
             // Map GPT-2 Unicode characters back to bytes
             for ch in token_str.chars() {
                 bytes.push(gpt2_char_to_byte(ch));
@@ -504,37 +705,131 @@ impl Tokenizer {
         String::from_utf8_lossy(&bytes).to_string()
     }
 
-    fn gpt2_bpe_merge(&self, mut symbols: Vec<String>) -> Vec<String> {
-        loop {
-            if symbols.len() < 2 {
-                break;
-            }
+}
 
-            // Find the pair with the lowest merge rank
-            let mut best_rank = u32::MAX;
-            let mut best_idx = usize::MAX;
+/// The `merge_ranks` key for an adjacent pair: `left`, NUL, `right`. NUL
+/// never occurs inside a merge entry, so the key is unambiguous.
+fn merge_key(left: &str, right: &str) -> String {
+    let mut key = String::with_capacity(left.len() + right.len() + 1);
+    key.push_str(left);
+    key.push('\0');
+    key.push_str(right);
+    key
+}
 
-            for i in 0..symbols.len() - 1 {
-                let pair = (symbols[i].clone(), symbols[i + 1].clone());
-                if let Some(&rank) = self.merge_ranks.get(&pair) {
-                    if rank < best_rank {
-                        best_rank = rank;
-                        best_idx = i;
-                    }
-                }
-            }
-
-            if best_idx == usize::MAX {
-                break;
-            }
-
-            let merged = format!("{}{}", symbols[best_idx], symbols[best_idx + 1]);
-            symbols[best_idx] = merged;
-            symbols.remove(best_idx + 1);
-        }
-
-        symbols
+/// A SentencePiece merge score with a total order (lower merges first).
+#[derive(Clone, Copy, PartialEq)]
+struct OrdF32(f32);
+impl Eq for OrdF32 {}
+impl PartialOrd for OrdF32 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
+}
+impl Ord for OrdF32 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// One symbol of a BPE merge pass: a byte range into the word buffer,
+/// linked to its live neighbours.
+#[derive(Clone, Copy)]
+struct BpeSym {
+    start: usize,
+    end: usize,
+    prev: usize,
+    next: usize,
+    alive: bool,
+    mergeable: bool,
+    token_id: u32,
+}
+
+/// Review #10: one BPE merge pass in `O(m log m)` — the shape of
+/// llama.cpp's `llm_bigram` queue. `pieces` are the initial symbols as
+/// `(start, end, token_id, mergeable)` byte ranges tiling `word` in order;
+/// `rank_of(left, right)` gives two adjacent pieces' merge priority (lower
+/// merges first) and the merged token id, or `None`. Every adjacent pair
+/// is a heap candidate keyed `(priority, left index)`; after a merge the
+/// two new neighbour pairs are pushed; a popped candidate whose sides have
+/// since changed (dead, re-linked or grown) is stale and skipped. That is
+/// the same choice the previous loop made by rescanning every pair each
+/// iteration — lowest priority, leftmost on ties — without its `O(m²)`
+/// scans and its allocation per pair (a 2 MB word was minutes of CPU per
+/// request). Unmergeable pieces (byte-fallback bytes) never enter a pair.
+/// Returns the surviving `(start, end, token_id)` ranges in order.
+fn bpe_merge_ranges<P: Ord + Copy>(
+    word: &str,
+    pieces: &[(usize, usize, u32, bool)],
+    mut rank_of: impl FnMut(&str, &str) -> Option<(P, u32)>,
+) -> Vec<(usize, usize, u32)> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let n = pieces.len();
+    let mut syms: Vec<BpeSym> = pieces
+        .iter()
+        .enumerate()
+        .map(|(i, &(start, end, token_id, mergeable))| BpeSym {
+            start,
+            end,
+            prev: if i == 0 { usize::MAX } else { i - 1 },
+            next: i + 1,
+            alive: true,
+            mergeable,
+            token_id,
+        })
+        .collect();
+    // (priority, left, right, left len, right len, merged id)
+    let mut heap: BinaryHeap<Reverse<(P, usize, usize, usize, usize, u32)>> = BinaryHeap::new();
+    let mut push = |heap: &mut BinaryHeap<Reverse<(P, usize, usize, usize, usize, u32)>>,
+                    syms: &[BpeSym],
+                    l: usize,
+                    r: usize| {
+        let (sl, sr) = (syms[l], syms[r]);
+        if !sl.mergeable || !sr.mergeable {
+            return;
+        }
+        if let Some((p, id)) = rank_of(&word[sl.start..sl.end], &word[sr.start..sr.end]) {
+            heap.push(Reverse((p, l, r, sl.end - sl.start, sr.end - sr.start, id)));
+        }
+    };
+    for i in 0..n.saturating_sub(1) {
+        push(&mut heap, &syms, i, i + 1);
+    }
+    while let Some(Reverse((_, l, r, left_len, right_len, id))) = heap.pop() {
+        let (sl, sr) = (syms[l], syms[r]);
+        if !sl.alive
+            || !sr.alive
+            || sl.next != r
+            || sl.end - sl.start != left_len
+            || sr.end - sr.start != right_len
+        {
+            continue; // stale: one side merged since this candidate was pushed
+        }
+        syms[l].end = sr.end;
+        syms[l].token_id = id;
+        syms[l].next = sr.next;
+        syms[r].alive = false;
+        if sr.next < n {
+            syms[sr.next].prev = l;
+        }
+        if sl.prev != usize::MAX {
+            push(&mut heap, &syms, sl.prev, l);
+        }
+        if syms[l].next < n {
+            push(&mut heap, &syms, l, syms[l].next);
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        let s = syms[i];
+        debug_assert!(s.alive);
+        out.push((s.start, s.end, s.token_id));
+        i = s.next;
+    }
+    out
 }
 
 impl std::fmt::Debug for Tokenizer {
@@ -548,13 +843,6 @@ impl std::fmt::Debug for Tokenizer {
             self.mode,
         )
     }
-}
-
-/// A symbol during BPE processing.
-#[derive(Debug, Clone)]
-struct Symbol {
-    text: String,
-    token_id: u32,
 }
 
 /// Parse a byte fallback token like "<0x41>" → Some(0x41).
@@ -760,114 +1048,114 @@ fn is_other(ch: char) -> bool {
 fn llama3_pre_tokenize(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
+    let is_nl = |c: char| c == '\r' || c == '\n';
+    let is_letter = |c: char| c.is_alphabetic();
+    let is_number = |c: char| c.is_numeric();
     let mut result = Vec::new();
     let mut i = 0;
 
+    // At each position, try the regex alternatives IN ORDER; the first that
+    // matches wins (that is how the regex engine splits).
     while i < n {
-        // 1. Case-insensitive contractions: 's|'t|'re|'ve|'m|'ll|'d
-        if (chars[i] == '\'' || chars[i] == '\u{2019}') && i + 1 < n {
-            if let Some(contraction) = try_contraction_ci(&chars, i) {
-                result.push(contraction.0);
-                i += contraction.1;
+        let c = chars[i];
+        let take = |result: &mut Vec<String>, from: usize, to: usize| {
+            result.push(chars[from..to].iter().collect::<String>());
+        };
+
+        // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if (c == '\'' || c == '\u{2019}') && i + 1 < n {
+            if let Some((word, len)) = try_contraction_ci(&chars, i) {
+                result.push(word);
+                i += len;
                 continue;
             }
         }
 
-        // 2. [^\r\n\p{L}\p{N}]?\p{L}+ — optional non-letter-digit-newline char + letters
-        if chars[i].is_alphabetic() {
-            let start = i;
-            while i < n && chars[i].is_alphabetic() {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            result.push(word);
-            continue;
-        }
-        if !chars[i].is_alphanumeric() && chars[i] != '\r' && chars[i] != '\n'
-            && !chars[i].is_whitespace()
-            && i + 1 < n && chars[i + 1].is_alphabetic()
-        {
-            let start = i;
-            i += 1; // skip the non-letter-digit prefix char
-            while i < n && chars[i].is_alphabetic() {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            result.push(word);
-            continue;
-        }
-
-        // 3. \p{N}{1,3} — digits in groups of 1-3
-        if chars[i].is_numeric() {
-            let start = i;
-            let mut count = 0;
-            while i < n && chars[i].is_numeric() && count < 3 {
-                i += 1;
-                count += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            result.push(word);
-            continue;
-        }
-
-        // 4. \s*[\r\n]+ — whitespace followed by newlines
-        if chars[i] == '\r' || chars[i] == '\n' {
-            let start = i;
-            while i < n && (chars[i] == '\r' || chars[i] == '\n') {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            result.push(word);
-            continue;
-        }
-        if chars[i].is_whitespace() {
-            // Look ahead: is there a \r\n coming?
-            let start = i;
-            let mut j = i;
-            while j < n && chars[j].is_whitespace() && chars[j] != '\r' && chars[j] != '\n' {
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+ (the optional prefix may be a SPACE
+        //    or punctuation: " capital", "(hello").
+        let letters_from = if is_letter(c) {
+            Some(i)
+        } else if !is_nl(c) && !is_number(c) && i + 1 < n && is_letter(chars[i + 1]) {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(mut j) = letters_from {
+            while j < n && is_letter(chars[j]) {
                 j += 1;
             }
-            if j < n && (chars[j] == '\r' || chars[j] == '\n') {
-                // \s*[\r\n]+
-                i = j;
-                while i < n && (chars[i] == '\r' || chars[i] == '\n') {
-                    i += 1;
-                }
-                let word: String = chars[start..i].iter().collect();
-                result.push(word);
+            take(&mut result, i, j);
+            i = j;
+            continue;
+        }
+
+        // 3. \p{N}{1,3}
+        if is_number(c) {
+            let mut j = i;
+            while j < n && j - i < 3 && is_number(chars[j]) {
+                j += 1;
+            }
+            take(&mut result, i, j);
+            i = j;
+            continue;
+        }
+
+        // 4. ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+        let other_from = if is_other(c) {
+            Some(i)
+        } else if c == ' ' && i + 1 < n && is_other(chars[i + 1]) {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(mut j) = other_from {
+            while j < n && is_other(chars[j]) {
+                j += 1;
+            }
+            while j < n && is_nl(chars[j]) {
+                j += 1;
+            }
+            take(&mut result, i, j);
+            i = j;
+            continue;
+        }
+
+        // Whitespace branches. `run_end` = end of the maximal whitespace run.
+        let mut run_end = i;
+        while run_end < n && chars[run_end].is_whitespace() {
+            run_end += 1;
+        }
+        if run_end > i {
+            // 5. \s*[\r\n]+ — up to the LAST newline inside the run.
+            if let Some(last_nl) = (i..run_end).rev().find(|&k| is_nl(chars[k])) {
+                take(&mut result, i, last_nl + 1);
+                i = last_nl + 1;
                 continue;
             }
-
-            // 6. \s+(?!\S)|\s+ — trailing whitespace or whitespace before more content
-            while i < n && chars[i].is_whitespace() && chars[i] != '\r' && chars[i] != '\n' {
-                i += 1;
+            // 6. \s+(?!\S) — at end of text take it all; before more text,
+            //    leave the last whitespace char for the next token.
+            if run_end == n {
+                take(&mut result, i, run_end);
+                i = run_end;
+                continue;
             }
-            // If followed by non-whitespace, this is the \s+ branch
-            let word: String = chars[start..i].iter().collect();
-            result.push(word);
+            if run_end - i >= 2 {
+                take(&mut result, i, run_end - 1);
+                i = run_end - 1;
+                continue;
+            }
+            // 7. \s+ — a single whitespace char before a non-space that no
+            //    branch above claimed (e.g. before a digit).
+            take(&mut result, i, run_end);
+            i = run_end;
             continue;
         }
 
-        // 5. " ?[^\s\p{L}\p{N}]+[\r\n]*" — optional space + non-alphanum-non-whitespace + optional newlines
-        if is_other(chars[i]) {
-            let start = i;
-            while i < n && is_other(chars[i]) {
-                i += 1;
-            }
-            // Consume trailing \r\n
-            while i < n && (chars[i] == '\r' || chars[i] == '\n') {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            result.push(word);
-            continue;
-        }
-
-        // Catch-all: single character
-        result.push(chars[i].to_string());
+        // Unreachable in practice (every char is letter, number, other or
+        // whitespace); keep the split lossless regardless.
+        take(&mut result, i, i + 1);
         i += 1;
     }
-
     result
 }
 
@@ -905,6 +1193,127 @@ fn try_contraction_ci(chars: &[char], i: usize) -> Option<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // =======================================================================
+    // Review #21: metadata validation, UTF-8 byte fallback, merges, decode
+    // =======================================================================
+
+    fn tiny_parts() -> (Vec<String>, Vec<f32>, Vec<TokenType>) {
+        let vocab: Vec<String> = ["<unk>", "<s>", "</s>", "a", "<|im_start|>"]
+            .iter().map(|s| s.to_string()).collect();
+        let scores = vec![0.0; vocab.len()];
+        let types = vec![
+            TokenType::Unknown, TokenType::Control, TokenType::Control,
+            TokenType::Normal, TokenType::Control,
+        ];
+        (vocab, scores, types)
+    }
+
+    fn field_of(r: Result<Tokenizer, GgufError>) -> &'static str {
+        match r {
+            Err(GgufError::InvalidTokenizer { field, .. }) => field,
+            Err(other) => panic!("expected InvalidTokenizer, got {other}"),
+            Ok(_) => panic!("expected InvalidTokenizer, got Ok"),
+        }
+    }
+
+    #[test]
+    fn short_token_type_array_is_rejected() {
+        // A short array used to silently drop the trailing specials — for
+        // Qwen 2.5 exactly <|im_start|> / <|im_end|> — and index-panic in
+        // decode.
+        let (vocab, scores, mut types) = tiny_parts();
+        types.pop();
+        assert_eq!(field_of(Tokenizer::from_parts(vocab, scores, types, 1, 2)), "tokenizer.ggml.token_type");
+    }
+
+    #[test]
+    fn short_scores_array_is_rejected() {
+        let (vocab, mut scores, types) = tiny_parts();
+        scores.pop();
+        assert_eq!(field_of(Tokenizer::from_parts(vocab, scores, types, 1, 2)), "tokenizer.ggml.scores");
+    }
+
+    #[test]
+    fn out_of_vocab_bos_or_eos_is_rejected() {
+        let (vocab, scores, types) = tiny_parts();
+        assert_eq!(field_of(Tokenizer::from_parts(vocab.clone(), scores.clone(), types.clone(), 9999, 2)), "tokenizer.ggml.bos_token_id");
+        assert_eq!(field_of(Tokenizer::from_parts(vocab, scores, types, 1, 5)), "tokenizer.ggml.eos_token_id");
+    }
+
+    #[test]
+    fn empty_vocab_is_rejected() {
+        assert_eq!(field_of(Tokenizer::from_parts(vec![], vec![], vec![], 0, 0)), "tokenizer.ggml.tokens");
+    }
+
+    #[test]
+    fn from_gguf_accepts_any_integer_width_for_token_types_and_ids() {
+        use crate::gguf::tests::GgufBuilder;
+        use crate::gguf::GgufFile;
+        // token_type as a U32 array and ids as U64 used to fall back
+        // silently (all Normal, eos = 2): the chat markers stopped being
+        // special and got BPE-split.
+        let mut b = GgufBuilder::new();
+        b.add_metadata_string("tokenizer.ggml.model", "llama");
+        b.add_metadata_array_string("tokenizer.ggml.tokens", &["<unk>", "<s>", "</s>", "a", "<|im_start|>"]);
+        b.add_metadata_array_u32("tokenizer.ggml.token_type", &[2, 3, 3, 1, 3]);
+        b.add_raw_metadata("tokenizer.ggml.eos_token_id", 10, 4u64.to_le_bytes().to_vec());
+        let gguf = GgufFile::open_reader(std::io::Cursor::new(b.build())).unwrap();
+        let tok = Tokenizer::from_gguf(&gguf).unwrap();
+        assert_eq!(tok.eos_token_id(), 4);
+        assert_eq!(tok.token_type(4), TokenType::Control);
+        assert_eq!(tok.encode("<|im_start|>", false), vec![4]);
+
+        // A present-but-short token_type array is an error, not a default.
+        let mut b = GgufBuilder::new();
+        b.add_metadata_string("tokenizer.ggml.model", "llama");
+        b.add_metadata_array_string("tokenizer.ggml.tokens", &["<unk>", "<s>", "</s>", "a", "<|im_start|>"]);
+        b.add_metadata_array_i32("tokenizer.ggml.token_type", &[2, 3, 3, 1]);
+        let gguf = GgufFile::open_reader(std::io::Cursor::new(b.build())).unwrap();
+        assert_eq!(field_of(Tokenizer::from_gguf(&gguf)), "tokenizer.ggml.token_type");
+    }
+
+    #[test]
+    fn sentencepiece_byte_fallback_decodes_utf8_not_latin1() {
+        // make_test_tokenizer: byte tokens <0xNN> live at id 3 + NN.
+        let tok = make_test_tokenizer();
+        let id = |b: u8| 3 + b as u32;
+        // "é" = C3 A9; "日本" = E6 97 A5 E6 9C AC. The old `u8 as char`
+        // path produced "Ã©".
+        assert_eq!(tok.decode(&[id(0xC3), id(0xA9)]), "é");
+        assert_eq!(tok.decode(&[id(0xE6), id(0x97), id(0xA5), id(0xE6), id(0x9C), id(0xAC)]), "日本");
+        // Bytes flush at a normal token boundary, and a lone lead byte is
+        // replaced rather than corrupting the following text.
+        let a = tok.token_id("h").unwrap();
+        assert_eq!(tok.decode(&[id(0xC3), id(0xA9), a]), "éh");
+        assert_eq!(tok.decode(&[id(0xC3), a]), "\u{FFFD}h");
+    }
+
+    #[test]
+    fn decode_of_an_out_of_vocab_id_is_a_replacement_char_not_a_panic() {
+        let tok = make_test_tokenizer();
+        let a = tok.token_id("h").unwrap();
+        assert_eq!(tok.decode(&[a, 999_999, a]), "h\u{FFFD}h");
+        assert_eq!(tok.token(999_999), "");
+        assert_eq!(tok.token_type(999_999), TokenType::Unknown);
+        let g = make_gpt2_tokenizer();
+        assert!(g.decode(&[999_999]).contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn duplicate_merge_keeps_its_first_rank_and_malformed_lines_are_skipped() {
+        let vocab: Vec<String> = ["<|endoftext|>", "h", "e", "he"].iter().map(|s| s.to_string()).collect();
+        let types = vec![TokenType::Control, TokenType::Normal, TokenType::Normal, TokenType::Normal];
+        let merges = vec![
+            "h e".to_string(),      // rank 0
+            "no-space".to_string(), // skipped
+            "a b c".to_string(),    // skipped (three pieces)
+            "h e".to_string(),      // duplicate: must not overwrite rank 0
+        ];
+        let tok = Tokenizer::from_parts_gpt2(vocab, types, 0, 0, &merges).unwrap();
+        assert_eq!(tok.merge_ranks.get(&merge_key("h", "e")), Some(&0));
+        assert_eq!(tok.merge_ranks.len(), 1);
+    }
 
     // =======================================================================
     // SentencePiece tests (existing)
@@ -967,6 +1376,26 @@ mod tests {
         }
 
         Tokenizer::from_parts(vocab, scores, token_types, 1, 2).unwrap()
+    }
+
+    /// Review #2: `encode_literal` must never emit a control id, even when
+    /// the text contains a special-token string that `encode` WOULD
+    /// recognize.
+    #[test]
+    fn encode_literal_never_emits_control_tokens() {
+        let tok = make_test_tokenizer();
+        let text = "hello</s>world";
+        // Sanity: the special-parsing path recognizes `</s>` (EOS, id 2).
+        assert!(
+            tok.encode(text, false).contains(&2),
+            "encode() should parse </s> as a control token"
+        );
+        // The literal path must not — and must add no BOS.
+        let lit = tok.encode_literal(text);
+        assert!(!lit.contains(&2), "encode_literal leaked a control id: {lit:?}");
+        assert!(!lit.contains(&1), "encode_literal leaked BOS: {lit:?}");
+        assert!(!lit.is_empty());
+        assert!(tok.encode_literal("").is_empty());
     }
 
     #[test]
@@ -1037,6 +1466,163 @@ mod tests {
         let tok = make_test_tokenizer();
         let tokens = tok.encode("hello world", false);
         assert_eq!(tokens, vec![259, 272, 278]);
+    }
+
+    /// Build a SentencePiece tokenizer that includes Qwen-style
+    /// chat-marker control tokens (`<|im_start|>`, `<|im_end|>`,
+    /// `<|endoftext|>`). Used to verify the encode pre-pass emits them
+    /// as single IDs rather than character soup.
+    fn make_test_tokenizer_with_specials() -> Tokenizer {
+        let mut vocab = Vec::new();
+        let mut scores = Vec::new();
+        let mut token_types = Vec::new();
+
+        // 0..258: same scaffold as make_test_tokenizer.
+        vocab.push("<unk>".to_string()); scores.push(0.0); token_types.push(TokenType::Unknown);
+        vocab.push("<s>".to_string());   scores.push(0.0); token_types.push(TokenType::Control);
+        vocab.push("</s>".to_string());  scores.push(0.0); token_types.push(TokenType::Control);
+        for b in 0..=255u8 {
+            vocab.push(format!("<0x{:02X}>", b));
+            scores.push(0.0);
+            token_types.push(TokenType::Byte);
+        }
+
+        // 259..278: "hello"/"world" merge ladder (same as base fixture).
+        let extra_tokens: Vec<(&str, f32)> = vec![
+            ("\u{2581}", 0.0), ("h", 0.0), ("e", 0.0), ("l", 0.0), ("o", 0.0),
+            ("w", 0.0), ("r", 0.0), ("d", 0.0),
+            ("he", 1.0), ("ll", 2.0), ("lo", 3.0),
+            ("hel", 4.0), ("hell", 5.0), ("hello", 6.0),
+            ("\u{2581}he", 7.0), ("wo", 8.0), ("wor", 9.0),
+            ("worl", 10.0), ("world", 11.0), ("\u{2581}world", 12.0),
+        ];
+        for (text, score) in extra_tokens {
+            vocab.push(text.to_string());
+            scores.push(score);
+            token_types.push(TokenType::Normal);
+        }
+
+        // 279, 280, 281: chat-marker control tokens.
+        vocab.push("<|im_start|>".to_string());   scores.push(0.0); token_types.push(TokenType::Control);
+        vocab.push("<|im_end|>".to_string());     scores.push(0.0); token_types.push(TokenType::Control);
+        vocab.push("<|endoftext|>".to_string());  scores.push(0.0); token_types.push(TokenType::Control);
+
+        Tokenizer::from_parts(vocab, scores, token_types, 1, 2).unwrap()
+    }
+
+    #[test]
+    fn special_token_at_start() {
+        let tok = make_test_tokenizer_with_specials();
+        let toks = tok.encode("<|im_start|>hello", false);
+        // Expect: [279 = <|im_start|>, ...hello-encoded tokens].
+        assert_eq!(toks[0], 279, "first token should be the special-token ID");
+        // The "hello" suffix should match what plain `encode("hello")` produces.
+        let hello_only = tok.encode("hello", false);
+        assert_eq!(&toks[1..], &hello_only[..]);
+    }
+
+    #[test]
+    fn special_token_at_end() {
+        let tok = make_test_tokenizer_with_specials();
+        let toks = tok.encode("hello<|im_end|>", false);
+        // Expect: [...hello-encoded..., 280 = <|im_end|>].
+        let hello_only = tok.encode("hello", false);
+        assert_eq!(&toks[..toks.len() - 1], &hello_only[..]);
+        assert_eq!(*toks.last().unwrap(), 280);
+    }
+
+    #[test]
+    fn special_token_in_middle() {
+        let tok = make_test_tokenizer_with_specials();
+        let toks = tok.encode("hello<|im_start|>world", false);
+        let hello_only = tok.encode("hello", false);
+        let world_only = tok.encode("world", false);
+        // [hello..., 279, world...]
+        assert_eq!(&toks[..hello_only.len()], &hello_only[..]);
+        assert_eq!(toks[hello_only.len()], 279);
+        assert_eq!(&toks[hello_only.len() + 1..], &world_only[..]);
+    }
+
+    #[test]
+    fn adjacent_special_tokens() {
+        let tok = make_test_tokenizer_with_specials();
+        let toks = tok.encode("<|im_start|><|im_end|>", false);
+        // Two specials back-to-back with nothing in between.
+        assert_eq!(toks, vec![279, 280]);
+    }
+
+    #[test]
+    fn three_special_tokens() {
+        let tok = make_test_tokenizer_with_specials();
+        let toks = tok.encode("<|im_start|>hello<|im_end|><|endoftext|>", false);
+        let hello_only = tok.encode("hello", false);
+        let mut expected = vec![279u32];
+        expected.extend_from_slice(&hello_only);
+        expected.push(280);
+        expected.push(281);
+        assert_eq!(toks, expected);
+    }
+
+    #[test]
+    fn no_special_tokens_unchanged() {
+        // Regression: plain BPE behavior must be identical to the
+        // base tokenizer fixture (which has no <|im_*|> tokens in vocab).
+        let plain = make_test_tokenizer();
+        let with_specials = make_test_tokenizer_with_specials();
+        let plain_out = plain.encode("hello world", false);
+        let specials_out = with_specials.encode("hello world", false);
+        assert_eq!(plain_out, specials_out,
+            "encode of text with no special tokens must match the no-specials fixture exactly");
+    }
+
+    #[test]
+    fn longest_special_wins_on_tie() {
+        // Make a fixture where two control tokens share a prefix; verify
+        // the longer one is preferred when both could match at the same
+        // starting position.
+        let mut vocab = Vec::new();
+        let mut scores = Vec::new();
+        let mut types = Vec::new();
+        vocab.push("<unk>".to_string());     scores.push(0.0); types.push(TokenType::Unknown);
+        vocab.push("<s>".to_string());       scores.push(0.0); types.push(TokenType::Control);
+        vocab.push("</s>".to_string());      scores.push(0.0); types.push(TokenType::Control);
+        for b in 0..=255u8 {
+            vocab.push(format!("<0x{:02X}>", b));
+            scores.push(0.0);
+            types.push(TokenType::Byte);
+        }
+        // 259, 260: short vs long with shared prefix.
+        vocab.push("<|x|>".to_string());        scores.push(0.0); types.push(TokenType::Control);
+        vocab.push("<|x|>extended".to_string());scores.push(0.0); types.push(TokenType::Control);
+        let tok = Tokenizer::from_parts(vocab, scores, types, 1, 2).unwrap();
+
+        // Text contains the LONGER token; the encoder must pick id 260
+        // (longer match) over id 259 (shorter prefix match).
+        let toks = tok.encode("<|x|>extended", false);
+        assert_eq!(toks, vec![260]);
+    }
+
+    #[test]
+    fn special_token_empty_string_ignored() {
+        // Empty-string control tokens (test-fixture pathology) must not
+        // crash the encoder — they'd otherwise match at every position
+        // and produce an infinite loop.
+        let mut vocab = Vec::new();
+        let mut scores = Vec::new();
+        let mut types = Vec::new();
+        vocab.push("<unk>".to_string()); scores.push(0.0); types.push(TokenType::Unknown);
+        vocab.push("<s>".to_string());   scores.push(0.0); types.push(TokenType::Control);
+        vocab.push("</s>".to_string());  scores.push(0.0); types.push(TokenType::Control);
+        for b in 0..=255u8 {
+            vocab.push(format!("<0x{:02X}>", b));
+            scores.push(0.0);
+            types.push(TokenType::Byte);
+        }
+        // 259: empty string with Control type (should be filtered out).
+        vocab.push("".to_string());      scores.push(0.0); types.push(TokenType::Control);
+        let tok = Tokenizer::from_parts(vocab, scores, types, 1, 2).unwrap();
+        // Should not hang or panic.
+        let _ = tok.encode("hello", false);
     }
 
     #[test]
@@ -1273,6 +1859,227 @@ mod tests {
         }
     }
 
+    // =======================================================================
+    // Review #10: the bigram-heap merge is the old rescan loop, faster
+    // =======================================================================
+
+    /// The pre-#10 GPT-2 merge loop, kept as the oracle: rescan every
+    /// adjacent pair, take the lowest rank (leftmost on ties), repeat.
+    fn reference_gpt2_merge(tok: &Tokenizer, mut symbols: Vec<String>) -> Vec<String> {
+        loop {
+            if symbols.len() < 2 {
+                break;
+            }
+            let mut best_rank = u32::MAX;
+            let mut best_idx = usize::MAX;
+            for i in 0..symbols.len() - 1 {
+                if let Some(&rank) = tok.merge_ranks.get(&merge_key(&symbols[i], &symbols[i + 1])) {
+                    if rank < best_rank {
+                        best_rank = rank;
+                        best_idx = i;
+                    }
+                }
+            }
+            if best_idx == usize::MAX {
+                break;
+            }
+            let merged = format!("{}{}", symbols[best_idx], symbols[best_idx + 1]);
+            symbols[best_idx] = merged;
+            symbols.remove(best_idx + 1);
+        }
+        symbols
+    }
+
+    fn reference_encode_gpt2(tok: &Tokenizer, text: &str) -> Vec<u32> {
+        let mut tokens = Vec::new();
+        for word in gpt2_pre_tokenize(text) {
+            let chars: Vec<String> = word.bytes().map(|b| gpt2_byte_to_char(b).to_string()).collect();
+            for piece in reference_gpt2_merge(tok, chars) {
+                if let Some(&id) = tok.token_to_id.get(&piece) {
+                    tokens.push(id);
+                } else {
+                    for b in piece.bytes() {
+                        let byte_id = tok.byte_to_token[b as usize];
+                        if byte_id != u32::MAX {
+                            tokens.push(byte_id);
+                        }
+                    }
+                }
+            }
+        }
+        tokens
+    }
+
+    /// The pre-#10 SentencePiece loop: rescan, lowest score first,
+    /// leftmost on ties, byte-fallback pieces carry their `<0xHH>` text.
+    fn reference_encode_sp(tok: &Tokenizer, text: &str) -> Vec<u32> {
+        let text = format!(" {}", text).replace(' ', "\u{2581}");
+        let mut symbols: Vec<(String, u32)> = Vec::new();
+        for ch in text.chars() {
+            let ch_str = ch.to_string();
+            if let Some(&id) = tok.token_to_id.get(&ch_str) {
+                symbols.push((ch_str, id));
+            } else {
+                let mut buf = [0u8; 4];
+                for b in ch.encode_utf8(&mut buf).bytes() {
+                    let byte_id = tok.byte_to_token[b as usize];
+                    if byte_id != u32::MAX {
+                        symbols.push((format!("<0x{:02X}>", b), byte_id));
+                    }
+                }
+            }
+        }
+        loop {
+            if symbols.len() < 2 {
+                break;
+            }
+            let mut best_score = f32::INFINITY;
+            let mut best_idx = usize::MAX;
+            let mut best_id = 0u32;
+            for i in 0..symbols.len() - 1 {
+                let merged = format!("{}{}", symbols[i].0, symbols[i + 1].0);
+                if let Some(&id) = tok.token_to_id.get(&merged) {
+                    let score = tok.scores[id as usize];
+                    if score < best_score {
+                        best_score = score;
+                        best_idx = i;
+                        best_id = id;
+                    }
+                }
+            }
+            if best_idx == usize::MAX {
+                break;
+            }
+            let merged_text = format!("{}{}", symbols[best_idx].0, symbols[best_idx + 1].0);
+            symbols[best_idx] = (merged_text, best_id);
+            symbols.remove(best_idx + 1);
+        }
+        symbols.iter().map(|s| s.1).collect()
+    }
+
+    /// Deterministic xorshift so the differential corpus is reproducible.
+    fn random_words(seed: u64, n: usize, alphabet: &[&str], max_len: usize) -> Vec<String> {
+        let mut x = seed | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        (0..n)
+            .map(|_| {
+                let len = 1 + (next() as usize) % max_len;
+                (0..len).map(|_| alphabet[(next() as usize) % alphabet.len()]).collect::<String>()
+            })
+            .collect()
+    }
+
+    /// A SentencePiece fixture with a real merge ladder: scores are
+    /// "lower merges first", with ties to exercise leftmost-wins.
+    fn make_sp_tokenizer() -> Tokenizer {
+        let pieces: &[(&str, f32, TokenType)] = &[
+            ("<unk>", 0.0, TokenType::Unknown),
+            ("<s>", 0.0, TokenType::Control),
+            ("</s>", 0.0, TokenType::Control),
+            ("\u{2581}", -1.0, TokenType::Normal),
+            ("h", -1.0, TokenType::Normal),
+            ("e", -1.0, TokenType::Normal),
+            ("l", -1.0, TokenType::Normal),
+            ("o", -1.0, TokenType::Normal),
+            ("w", -1.0, TokenType::Normal),
+            ("he", -10.0, TokenType::Normal),
+            ("ll", -10.0, TokenType::Normal),   // ties with "he": leftmost wins
+            ("lo", -9.0, TokenType::Normal),
+            ("hel", -8.0, TokenType::Normal),
+            ("hell", -7.0, TokenType::Normal),
+            ("hello", -6.0, TokenType::Normal),
+            ("\u{2581}h", -5.0, TokenType::Normal),
+            ("\u{2581}he", -4.5, TokenType::Normal),
+            ("\u{2581}hello", -4.0, TokenType::Normal),
+            ("ow", -3.0, TokenType::Normal),
+            ("low", -2.0, TokenType::Normal),
+            ("<0xC3>", 0.0, TokenType::Byte),
+            ("<0xA9>", 0.0, TokenType::Byte),
+        ];
+        let vocab = pieces.iter().map(|p| p.0.to_string()).collect();
+        let scores = pieces.iter().map(|p| p.1).collect();
+        let types = pieces.iter().map(|p| p.2).collect();
+        Tokenizer::from_parts(vocab, scores, types, 1, 2).unwrap()
+    }
+
+    #[test]
+    fn bigram_merge_matches_the_rescan_loop_gpt2() {
+        let tok = make_gpt2_tokenizer();
+        let words = random_words(0x5eed, 500, &["h", "e", "l", "o", " ", "w", "'s", "1", "."], 24);
+        for w in &words {
+            assert_eq!(tok.encode(w, false), reference_encode_gpt2(&tok, w), "word {w:?}");
+        }
+        for w in ["hello", "hell", "hello hello", "helloworld", "ll", "lo", "hellohello", "he ll o"] {
+            assert_eq!(tok.encode(w, false), reference_encode_gpt2(&tok, w), "word {w:?}");
+        }
+    }
+
+    #[test]
+    fn bigram_merge_matches_the_rescan_loop_sentencepiece() {
+        let tok = make_sp_tokenizer();
+        let words = random_words(0xbeef, 500, &["h", "e", "l", "o", "w", " ", "é"], 20);
+        for w in &words {
+            assert_eq!(tok.encode(w, false), reference_encode_sp(&tok, w), "word {w:?}");
+        }
+        for w in ["hello", "hello world", "low", "hellow", "héllo", "llll", "hehe"] {
+            assert_eq!(tok.encode(w, false), reference_encode_sp(&tok, w), "word {w:?}");
+        }
+    }
+
+    #[test]
+    fn bigram_merge_ties_break_leftmost() {
+        // "he" and "ll" share a score; in "hell" the leftmost pair merges
+        // first either way, but in "llhe" it is "ll" — the position, not
+        // the vocabulary order, decides.
+        let tok = make_sp_tokenizer();
+        assert_eq!(tok.encode("llhe", false), reference_encode_sp(&tok, "llhe"));
+        let gpt2 = make_gpt2_tokenizer();
+        assert_eq!(gpt2.encode("hell", false), vec![257, 258]);
+    }
+
+    #[test]
+    fn long_inputs_encode_in_bounded_time() {
+        // Review #10: an unbroken 512 KB word was O(m²) rescans with two
+        // allocations per pair — effectively never. Bound: seconds in debug.
+        let tok = make_gpt2_tokenizer();
+        let t = std::time::Instant::now();
+        let word_a = "a".repeat(512 * 1024);
+        assert_eq!(tok.encode(&word_a, false).len(), 512 * 1024);
+        // One 500 KB word of "hello"s: with this fixture "ll" (rank 1)
+        // outranks "hel" (rank 3), so each "hello" is [he, ll, o] — the
+        // same answer `gpt2_encode_hello` pins for a single word.
+        let word_hello = "hello".repeat(100 * 1024);
+        let toks = tok.encode(&word_hello, false);
+        assert_eq!(toks.len(), 3 * 100 * 1024);
+        let o_id = tok.token_id("o").unwrap();
+        assert!(toks.chunks_exact(3).all(|c| c == [257, 258, o_id]));
+        let alternating = "ab".repeat(256 * 1024);
+        assert_eq!(tok.encode(&alternating, false).len(), 512 * 1024);
+        let sp = make_sp_tokenizer();
+        let sp_toks = sp.encode(&"hello".repeat(100 * 1024), false);
+        assert!(sp_toks.len() <= 100 * 1024 + 1);
+        assert!(t.elapsed().as_secs() < 20, "long inputs took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn repeated_special_tokens_scan_in_linear_time() {
+        let (vocab, scores, types) = tiny_parts();
+        let tok = Tokenizer::from_parts(vocab, scores, types, 1, 2).unwrap();
+        let text = "<|im_start|>".repeat(17_000); // ~200 KB
+        let t = std::time::Instant::now();
+        let toks = tok.encode(&text, false);
+        assert_eq!(toks.len(), 17_000);
+        assert!(toks.iter().all(|&t| t == 4));
+        assert!(t.elapsed().as_secs() < 5, "special scan took {:?}", t.elapsed());
+        // Tie-breaking and the run between specials are unchanged.
+        assert_eq!(tok.encode("a<|im_start|>a", false), vec![3, 4, 3]);
+    }
+
     #[test]
     fn gpt2_merge_priority() {
         let tok = make_gpt2_tokenizer();
@@ -1295,8 +2102,38 @@ mod tests {
 
     #[test]
     fn llama3_pretokenize_simple() {
+        // `[^\r\n\p{L}\p{N}]?\p{L}+`: the optional prefix char may be a
+        // space, so a word keeps its leading space (" world" is token 1917
+        // in Llama 3; "Hello world" encodes as [9906, 1917]).
         let words = llama3_pre_tokenize("hello world");
-        assert_eq!(words, vec!["hello", " ", "world"]);
+        assert_eq!(words, vec!["hello", " world"]);
+    }
+
+    /// Exact splits from the Llama 3 regex, alternation order respected.
+    #[test]
+    fn llama3_pretokenize_matches_the_regex() {
+        let cases: &[(&str, &[&str])] = &[
+            ("The capital of France is", &["The", " capital", " of", " France", " is"]),
+            // \s+(?!\S) leaves the last space for the next word.
+            ("Hello  world", &["Hello", " ", " world"]),
+            // ` ?[^\s\p{L}\p{N}]+`: a space attaches to punctuation.
+            ("a .", &["a", " ."]),
+            ("hello, world!", &["hello", ",", " world", "!"]),
+            // Digits never take a space; groups of at most three.
+            ("x 1234567", &["x", " ", "123", "456", "7"]),
+            ("hi\n\nthere", &["hi", "\n\n", "there"]),
+            // \s*[\r\n]+ ends at the last newline of the whitespace run.
+            ("a  \n b", &["a", "  \n", " b"]),
+            // Trailing whitespace stays whole.
+            ("end  ", &["end", "  "]),
+            ("I'm", &["I", "'m"]),
+            // A punctuation prefix glues to the word.
+            ("(hello)", &["(hello", ")"]),
+            ("\n\nExplain it.", &["\n\n", "Explain", " it", "."]),
+        ];
+        for (text, want) in cases {
+            assert_eq!(llama3_pre_tokenize(text), *want, "text {text:?}");
+        }
     }
 
     #[test]
@@ -1330,11 +2167,19 @@ mod tests {
     }
 
     #[test]
-    fn llama3_pretokenize_whitespace_separate() {
-        // Unlike GPT-2, LLaMA3 does NOT attach leading space to words
+    fn llama3_pretokenize_attaches_leading_space() {
+        // Regression: an earlier version believed LLaMA3 does NOT attach a
+        // leading space to words and split every space off on its own, so
+        // Llama 3 saw text it was never trained on (garbage generations).
         let words = llama3_pre_tokenize("hello world");
         assert_eq!(words[0], "hello");
-        // Space should be separate from "world"
-        assert!(words.iter().any(|w| w == "world"), "got: {:?}", words);
+        assert!(words.iter().any(|w| w == " world"), "got: {:?}", words);
+    }
+
+    #[test]
+    fn llama3_pretokenize_is_lossless() {
+        for text in ["  a  b\r\n\tc 12 ,. x", "\u{00e9}t\u{00e9} \u{4e2d}\u{6587}!", "", "   ", "\n"] {
+            assert_eq!(llama3_pre_tokenize(text).concat(), text);
+        }
     }
 }

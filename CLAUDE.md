@@ -1,6 +1,12 @@
+> **If something has happened to Daniel:** read `C:\src\CARETAKER.md` — the project's caretaker-handoff document.
+>
+> **2026-05-29: BitNet un-merge.** The ternary/BitNet inference path moved out of cortex into the sibling `ternary-rs` crate. Cortex is now a float-only Qwen-class GPU transformer (Q4_K_M, F16, BF16, F32). Architectural rationale: `project_training_time_representation.md` (pinned in integration repo) — representation choices belong at training time, not runtime polymorphism. Pre-excision cortex is preserved at git tag `bitnet-archive-2026-05-29` (commit e1e2dc1); GPU port artifacts went to `ternary-rs/incoming-cortex-gpu/` for ternary-rs's Stage 1.
+>
+> **2026-11-16: standalone project.** cortex is a top-level, general-purpose inference engine with its own API (OpenAI wire via `cortex-server`, in-process via `cortex-local`). It lives at `C:\src\cortex` with its sibling crates `vram-heap` and `device-probe` beside it (the Cargo paths depend on that layout). It is not part of RingHub: RingHub/Bob (and memex) are possible future *clients*, should they run on a local model. AgentOS is a separate project. RingHub's pin bank is RingHub's record; cite it only where a specific RingHub decision bears on cortex.
+
 # cortex
 
-Universal local transformer engine with persistent memory. Runs any GGUF model — ternary, quantized, or float.
+Float transformer inference engine with persistent memory. Targets Qwen-class GGUF models on GPU via wgpu.
 
 ## Workspace
 
@@ -31,51 +37,57 @@ let provider = cortex_local::CortexLocal::load("model.gguf", 4096)?;
 let response = provider.complete(&request)?;
 ```
 
-AgentOS integration: add as `LlmClient::Local(CortexLocal)` variant in `agentos-llm`.
+(AgentOS is a separate project; that hookup is its business.)
 
 ## Lineage
 
-cortex absorbs and generalizes three projects:
-- **ternary-rs** → ternary kernels, BitLinear, GGUF loader, full transformer stack (DONE)
-- **engram** → compressed KV cache (PolarQuant), tiered memory, retrieval, consolidation (TODO)
-- **neuralkv-core** (GPU path) → WGPU shaders for matmul, attention, FFN (TODO)
+cortex absorbs and generalizes:
+- **engram** → compressed KV cache (PolarQuant + QJL CPU side, DONE);
+  tiered memory + bidirectional-attention retrieval + consolidation (TODO)
+- **neuralkv-core** (GPU path) → WGPU shaders for matmul, attention, FFN (DONE for matmul/attention/FFN)
+
+Ternary/BitNet inference: see `ternary-rs` (un-merged 2026-05-29).
 
 ## Architecture (cortex core)
 
-### Core (from ternary-rs)
-- **Tensor** (`cortex/src/tensor.rs`) — 2-bit packed ternary, 8-bit quantized activations, float tensors
-- **I2S Kernel** (`cortex/src/ops/matmul.rs`) — Ternary matvec via conditional add/sub/skip
-- **LUT Kernel** (`cortex/src/ops/lut.rs`) — Lookup table kernel, zero arithmetic in hot loop
-- **GGUF** (`cortex/src/gguf.rs`) — Parser for TQ1_0, TQ2_0, I2S, Q4_K, F16, F32, BF16
-- **Loader** (`cortex/src/loader.rs`) — `load_model()`: GGUF → auto-detect → right LinearLayer → go
+### Core
+- **Tensor** (`cortex/src/tensor.rs`) — `FloatTensor` (f32)
+- **GGUF** (`cortex/src/gguf.rs`) — Parser for Q4_K, Q5_K, Q6_K, F16, F32, BF16
+- **Loader** (`cortex/src/loader.rs`) — `load_model()`: GGUF → FloatLinear → go
 
 ### Layers
-- **LinearLayer trait** (`cortex/src/layers/linear.rs`) — the universal seam: BitLinear | FloatLinear | WgpuLinear
-- **BitLinear** (`cortex/src/layers/bitlinear.rs`) — ternary linear: quantize → ternary matmul → rescale
+- **LinearLayer trait** (`cortex/src/layers/linear.rs`) — single-impl seam (effectively `FloatLinear` only); kept for the trait shape pinkies depend on
 - **FloatLinear** (`cortex/src/layers/floatlinear.rs`) — dequantized float linear (Q4_K, F16, F32)
+- **GpuFloatLinear** (`cortex/src/layers/gpu_floatlinear.rs`) — GPU-resident f16-packed weights, GPU matmul
 - **Attention** (`cortex/src/layers/attention.rs`) — GQA with RoPE, causal mask, KV cache
-- **SwiGLU** (`cortex/src/layers/swiglu.rs`) — gated FFN (SiLU or ReLU²)
+- **SwiGLU** (`cortex/src/layers/swiglu.rs`) — gated FFN (SiLU)
 - **TransformerModel** (`cortex/src/layers/model.rs`) — full forward pass, generate, forward_cached
 - **Memory trait** (`cortex/src/layers/memory.rs`) — TransformerMemory: ingest, retrieve, consolidate
 
 ### Compute Backends
-- **Scalar** (`cortex/src/compute/scalar.rs`) — portable fallback
-- **AVX2** (`cortex/src/compute/avx2.rs`) — x86-64 SIMD
-- **WGPU** (`cortex/src/compute/wgpu_backend.rs`) — GPU via Vulkan/DX12/Metal
+- **WGPU** (`cortex/src/compute/wgpu_backend.rs`) — GPU via Vulkan/DX12/Metal (the only backend now; CPU scalar/AVX2 backends were ternary-only and left with the BitNet un-merge)
 
-### Memory (from engram, TODO)
-- **QuantizedKvCache** — PolarQuant 3-bit compressed KV storage (12x reduction)
+### TurboQuant KV compression (from engram)
+- **PolarQuant** (`cortex/src/ops/polar.rs`) — random orthogonal rotation +
+  3-bit polar angle quantization. Stage 1: ~7.5x reduction.
+- **QJL** (`cortex/src/ops/qjl.rs`) — 1-bit sign-of-projection residual
+  correction. Stage 2: refines attention dot products.
+- **QuantizedKvCache** (`cortex/src/layers/quantized_kv_cache.rs`) —
+  per-layer compressed cache: append, dot in compressed domain, dequant
+  on demand, lossless tier migration via `CompressedEntry`.
+
+### Memory (further engram ports, TODO)
 - **HierarchicalCache** — L1 working / L2 session / L3 archive
 - **Retrieval** — bidirectional attention (no causal mask), returns ranked spans
 - **Consolidation** — entropy-driven sleep: evict noise, migrate summaries L1→L2→L3
 
 ## Key Invariants
 
-- `LinearLayer` is the abstraction point: ternary or float, the transformer doesn't care
 - Memory uses the SAME model's Q/K projections — one embedding space
-- GGUF auto-detection: TQ1_0/TQ2_0 → BitLinear, Q4_K/F16/F32 → FloatLinear
-- All f32 at layer boundaries — no custom tensor framework lock-in
+- GGUF: Q4_K/Q5_K/Q6_K/F16/BF16/F32 → FloatLinear (dequantized at load)
+- All f32 at layer boundaries (activations may be packed-f16 internally for bandwidth)
 - Zero unsafe
+- **A model file is untrusted input.** `load_model` returns `Err` naming the field on any malformed GGUF (sizes checked against the file before allocation, checked size arithmetic, config validated before any tensor, every tensor shape checked against the config); it never aborts or panics on file contents. Review batch 4 (2026-09-10).
 
 ## Public API
 
@@ -93,22 +105,50 @@ let response = provider.complete(&request)?;
 
 ## Testing
 
-282 tests covering: ternary packing, matmul kernels, quantization, GGUF parsing,
-layer forward passes, attention, RoPE, SwiGLU, full model forward, sampler.
+Workspace tests cover: GGUF parsing, layer forward passes, attention,
+RoPE, SwiGLU, full model forward, sampler, retrieval (forward_traced +
+attention-score ranking), TurboQuant compression (PolarQuant + QJL +
+QuantizedKvCache + GPU score/value/derotate shaders + algorithm-quality
+cosine pinning + resident GpuPolarKvCache storage + resident dispatchers
+byte-equal to oneshot + GPU prefill compress shader + GPU-only f32→polar
+conversion + multi-token causal-masked batch shaders + polar trace
+forward through full model), hidden-state extraction hooks (per-block +
+final post-norm) for shim runtime, ort link smoke.
+
+For GPU-heavy tests, prefer `cargo test --workspace -- --test-threads=1`
+to avoid VRAM contention between concurrently-running GPU tests on a
+shared discrete GPU.
 
 Run all: `cargo test --workspace`
 
 ## Roadmap
 
-- [x] Full transformer forward pass (ternary + float)
+- [x] Full transformer forward pass (float)
 - [x] KV cache for autoregressive generation
 - [x] Token sampler (top-k, top-p, temperature)
 - [x] TransformerMemory trait definition
 - [x] cortex-cloud: OpenAI-compatible HTTP server
 - [x] cortex-local: in-process provider for AgentOS
-- [ ] Move QuantizedKvCache from engram into cortex
+- [x] Move QuantizedKvCache from engram into cortex (CPU side)
+- [x] GPU polar attention pipeline (compress / score / value / derotate)
+- [x] cortex-cloud retrieve cache_load → polar backend wiring
+      (`--enable-polar-cache`)
+- [x] Shim phase dispatch — gate / steer / inject (all three phases compose)
+- [x] `POST /v1/shims/embed` — text → pooled hidden-state vector
+- [x] f16-activations rollout (Phases A → C3): KV cache + hidden_buf
+      + per-block scratch packed f16
+- [x] BitNet un-merge: ternary path moved to ternary-rs (2026-05-29).
+      Tag: bitnet-archive-2026-05-29 (commit e1e2dc1).
+- [x] C3 packed perf for Qwen (hidden_buf + scratch.projected packed f16
+      again since 920e8be, 2026-05-29; the stale "reverted to f32" note
+      was removed 2026-09-11)
+- [ ] Polar variant `forward_block_gpu_polar_inner` C3 port (rotate_q /
+      derotate need packed variants; currently panic-guarded)
+- [ ] QJL correction on V dequant (currently K-only) to close the cosine-
+      similarity gap on attention output (PolarQuant alone hits ~0.84)
+- [ ] Bit-pack 3-bit angle representation (u8 → 3-bits, ~12x compression)
+- [ ] Wire QuantizedKvCache into cortex-cloud as the cache_pool backing store
 - [ ] Move retrieval (bidirectional attention) from engram into cortex
 - [ ] Move HierarchicalCache + consolidation from engram
-- [ ] WgpuLinear from neuralkv-core shaders
 - [ ] project_qk() method on TransformerModel for memory integration
-- [ ] Wire into AgentOS as `handler: cortex` organism listener
+- ~~Wire into AgentOS as `handler: cortex` organism listener~~ dropped 2026-11-11: AgentOS is not Bob's platform

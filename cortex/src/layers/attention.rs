@@ -122,6 +122,12 @@ impl MultiHeadAttention {
         }
     }
 
+    /// Scale this layer's RoPE frequencies by Llama 3.1+ `rope_freqs` factors.
+    /// See [`RoPE::apply_freq_factors`]; the loader validates `factors` first.
+    pub fn set_rope_freq_factors(&mut self, factors: &[f32]) {
+        self.rope.apply_freq_factors(factors);
+    }
+
     /// Set attention biases (Qwen2-style: Q, K, V projections have additive biases).
     pub fn set_biases(&mut self, q_bias: Vec<f32>, k_bias: Vec<f32>, v_bias: Vec<f32>) {
         assert_eq!(q_bias.len(), self.n_heads * self.head_dim, "q_bias size mismatch");
@@ -159,6 +165,23 @@ impl MultiHeadAttention {
     pub fn head_dim(&self) -> usize {
         self.head_dim
     }
+
+    /// Q projection (for GpuEngine to dispatch matvec against resident weights).
+    pub fn q_proj(&self) -> &dyn LinearLayer { self.q_proj.as_ref() }
+    pub fn k_proj(&self) -> &dyn LinearLayer { self.k_proj.as_ref() }
+    pub fn v_proj(&self) -> &dyn LinearLayer { self.v_proj.as_ref() }
+    pub fn o_proj(&self) -> &dyn LinearLayer { self.o_proj.as_ref() }
+
+    /// Rotary position embedding layer (shared by Q and K).
+    pub fn rope(&self) -> &RoPE { &self.rope }
+
+    /// Optional Q/K/V biases (Qwen2). None for most LLaMA-family models.
+    pub fn q_bias(&self) -> Option<&[f32]> { self.q_bias.as_deref() }
+    pub fn k_bias(&self) -> Option<&[f32]> { self.k_bias.as_deref() }
+    pub fn v_bias(&self) -> Option<&[f32]> { self.v_bias.as_deref() }
+
+    /// Optional sub-norm before O projection (BitNet b1.58).
+    pub fn o_sub_norm(&self) -> Option<&RmsNorm> { self.o_sub_norm.as_ref() }
 
     /// Number of Q heads per KV head group.
     fn heads_per_group(&self) -> usize {
@@ -616,30 +639,15 @@ fn softmax_inplace(values: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layers::bitlinear::BitLinear;
-    use crate::tensor::{Ternary, TernaryTensor};
+    use crate::layers::floatlinear::FloatLinear;
 
-    // Helper: create a BitLinear with specific ternary weights.
-    fn make_bitlinear(weights: &[i8], rows: usize, cols: usize, scale: f32) -> BitLinear {
-        let ternary: Vec<Ternary> = weights
-            .iter()
-            .map(|&v| match v {
-                -1 => Ternary::Neg,
-                0 => Ternary::Zero,
-                1 => Ternary::Pos,
-                _ => panic!("not ternary"),
-            })
-            .collect();
-        BitLinear::new(TernaryTensor::pack(&ternary, rows, cols), scale)
-    }
-
-    // Helper: identity-ish projection (diagonal of +1, rest 0).
+    // Helper: identity-ish projection (diagonal of +1.0, rest 0.0).
     fn make_identity_proj(dim: usize) -> Box<dyn LinearLayer> {
-        let mut weights = vec![0i8; dim * dim];
+        let mut weights = vec![0.0f32; dim * dim];
         for i in 0..dim {
-            weights[i * dim + i] = 1;
+            weights[i * dim + i] = 1.0;
         }
-        Box::new(make_bitlinear(&weights, dim, dim, 1.0))
+        Box::new(FloatLinear::new(weights, dim, dim))
     }
 
     // Helper: build a basic MHA for testing.
@@ -653,14 +661,14 @@ mod tests {
         let q_proj = make_identity_proj(embed_dim);
         // K, V: embed_dim → kv_dim (truncated identity)
         let k_weights = {
-            let mut w = vec![0i8; kv_dim * embed_dim];
+            let mut w = vec![0.0f32; kv_dim * embed_dim];
             for i in 0..kv_dim.min(embed_dim) {
-                w[i * embed_dim + i] = 1;
+                w[i * embed_dim + i] = 1.0;
             }
             w
         };
-        let k_proj: Box<dyn LinearLayer> = Box::new(make_bitlinear(&k_weights, kv_dim, embed_dim, 1.0));
-        let v_proj: Box<dyn LinearLayer> = Box::new(make_bitlinear(&k_weights, kv_dim, embed_dim, 1.0));
+        let k_proj: Box<dyn LinearLayer> = Box::new(FloatLinear::new(k_weights.clone(), kv_dim, embed_dim));
+        let v_proj: Box<dyn LinearLayer> = Box::new(FloatLinear::new(k_weights, kv_dim, embed_dim));
         // O: q_dim → embed_dim
         let o_proj = make_identity_proj(embed_dim);
 

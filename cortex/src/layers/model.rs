@@ -140,6 +140,10 @@ impl TransformerModel {
             }
             OutputProjection::TiedEmbedding => {}
         }
+        // Review #19: a final norm of the wrong length used to be accepted
+        // here and panic on the first forward. The loader rejects it with
+        // an Err first; this is the constructor invariant.
+        assert_eq!(final_norm.dim(), embed_dim, "final_norm length must match embed_dim");
 
         Self {
             embedding,
@@ -181,6 +185,80 @@ impl TransformerModel {
     /// Access the raw embedding table data (for diagnostics).
     pub fn embedding_data(&self) -> &[f32] {
         self.embedding.data()
+    }
+
+    /// Access the final RMSNorm (for GpuEngine to upload its weights).
+    pub fn final_norm(&self) -> &RmsNorm {
+        &self.final_norm
+    }
+
+    /// Access the transformer blocks (for GpuEngine to drive forward orchestration).
+    pub fn blocks(&self) -> &[TransformerBlock] {
+        &self.blocks
+    }
+
+    /// Access the output projection variant.
+    pub fn output_proj(&self) -> &OutputProjection {
+        &self.output_proj
+    }
+
+    /// Embedding lookup + all transformer blocks. Returns the per-token hidden
+    /// state immediately before the final RMSNorm. Used by `GpuEngine` to
+    /// hand off pre-norm activations into a GPU rmsnorm dispatch.
+    pub fn forward_pre_norm(&self, tokens: &[u32], start_pos: usize) -> Vec<f32> {
+        let seq_len = tokens.len();
+        assert!(seq_len > 0, "must have at least one token");
+
+        let mut hidden = Vec::with_capacity(seq_len * self.embed_dim);
+        let embed_data = self.embedding.data();
+        for &tok in tokens {
+            assert!(
+                (tok as usize) < self.vocab_size,
+                "token ID {tok} out of range (vocab_size={})",
+                self.vocab_size
+            );
+            let start = tok as usize * self.embed_dim;
+            hidden.extend_from_slice(&embed_data[start..start + self.embed_dim]);
+        }
+        for block in &self.blocks {
+            hidden = block.forward(&hidden, seq_len, start_pos);
+        }
+        hidden
+    }
+
+    /// Per-token final RMSNorm. Counterpart to `forward_pre_norm`'s output;
+    /// `pre_norm` is `[seq_len, embed_dim]`, result is the same shape.
+    pub fn apply_final_norm(&self, pre_norm: &[f32], seq_len: usize) -> Vec<f32> {
+        assert_eq!(pre_norm.len(), seq_len * self.embed_dim, "shape mismatch");
+        let mut normed = Vec::with_capacity(pre_norm.len());
+        for t in 0..seq_len {
+            let start = t * self.embed_dim;
+            normed.extend_from_slice(&self.final_norm.forward(&pre_norm[start..start + self.embed_dim]));
+        }
+        normed
+    }
+
+    /// Apply the output projection to already-normed hidden state, producing
+    /// `[seq_len, vocab_size]` logits.
+    pub fn finalize_logits(&self, normed: &[f32], seq_len: usize) -> Vec<f32> {
+        assert_eq!(normed.len(), seq_len * self.embed_dim, "shape mismatch");
+        let embed_data = self.embedding.data();
+        match &self.output_proj {
+            OutputProjection::Linear(proj) => {
+                let mut logits = Vec::with_capacity(seq_len * self.vocab_size);
+                for t in 0..seq_len {
+                    let start = t * self.embed_dim;
+                    logits.extend_from_slice(&proj.forward(&normed[start..start + self.embed_dim]));
+                }
+                logits
+            }
+            OutputProjection::Float(ref weight) => {
+                float_output_projection(normed, weight.data(), seq_len, self.vocab_size, self.embed_dim)
+            }
+            OutputProjection::TiedEmbedding => {
+                float_output_projection(normed, embed_data, seq_len, self.vocab_size, self.embed_dim)
+            }
+        }
     }
 
     /// Forward pass: token IDs → logits.
@@ -486,29 +564,15 @@ impl std::fmt::Debug for TransformerModel {
 mod tests {
     use super::*;
     use crate::layers::attention::MultiHeadAttention;
-    use crate::layers::bitlinear::BitLinear;
+    use crate::layers::floatlinear::FloatLinear;
     use crate::layers::swiglu::SwiGLU;
-    use crate::tensor::{Ternary, TernaryTensor};
-
-    fn make_bitlinear(weights: &[i8], rows: usize, cols: usize, scale: f32) -> BitLinear {
-        let ternary: Vec<Ternary> = weights
-            .iter()
-            .map(|&v| match v {
-                -1 => Ternary::Neg,
-                0 => Ternary::Zero,
-                1 => Ternary::Pos,
-                _ => panic!("not ternary"),
-            })
-            .collect();
-        BitLinear::new(TernaryTensor::pack(&ternary, rows, cols), scale)
-    }
 
     fn make_identity_proj(out_dim: usize, in_dim: usize) -> Box<dyn LinearLayer> {
-        let mut weights = vec![0i8; out_dim * in_dim];
+        let mut weights = vec![0.0f32; out_dim * in_dim];
         for i in 0..out_dim.min(in_dim) {
-            weights[i * in_dim + i] = 1;
+            weights[i * in_dim + i] = 1.0;
         }
-        Box::new(make_bitlinear(&weights, out_dim, in_dim, 1.0))
+        Box::new(FloatLinear::new(weights, out_dim, in_dim))
     }
 
     fn make_test_block(embed_dim: usize, n_heads: usize, n_kv_heads: usize, intermediate: usize) -> TransformerBlock {
@@ -517,14 +581,14 @@ mod tests {
 
         let q_proj = make_identity_proj(embed_dim, embed_dim);
         let k_weights = {
-            let mut w = vec![0i8; kv_dim * embed_dim];
+            let mut w = vec![0.0f32; kv_dim * embed_dim];
             for i in 0..kv_dim.min(embed_dim) {
-                w[i * embed_dim + i] = 1;
+                w[i * embed_dim + i] = 1.0;
             }
             w
         };
-        let k_proj: Box<dyn LinearLayer> = Box::new(make_bitlinear(&k_weights, kv_dim, embed_dim, 1.0));
-        let v_proj: Box<dyn LinearLayer> = Box::new(make_bitlinear(&k_weights.clone(), kv_dim, embed_dim, 1.0));
+        let k_proj: Box<dyn LinearLayer> = Box::new(FloatLinear::new(k_weights.clone(), kv_dim, embed_dim));
+        let v_proj: Box<dyn LinearLayer> = Box::new(FloatLinear::new(k_weights, kv_dim, embed_dim));
         let o_proj = make_identity_proj(embed_dim, embed_dim);
 
         let attention = MultiHeadAttention::new(
@@ -576,6 +640,15 @@ mod tests {
     }
 
     // -- Construction --
+
+    #[test]
+    #[should_panic(expected = "final_norm length must match embed_dim")]
+    fn short_final_norm_is_rejected_at_construction() {
+        let embedding = FloatTensor::new(vec![0.0; 64], vec![8, 8]);
+        let blocks = vec![make_test_block(8, 2, 2, 16)];
+        let final_norm = RmsNorm::new(vec![1.0; 7], 1e-5);
+        let _ = TransformerModel::new(embedding, blocks, final_norm, OutputProjection::TiedEmbedding);
+    }
 
     #[test]
     fn construction() {
