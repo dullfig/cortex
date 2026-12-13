@@ -1,0 +1,359 @@
+//! GPU-resident quantized weight formats (phase 1 of
+//! `docs/plan-quantized-gpu-weights.md`).
+//!
+//! A weight matrix is packed once at load into `u32` words that a WGSL
+//! kernel decodes in registers. Two formats:
+//!
+//! - **Q4K**: GGUF's Q4_K super-blocks kept as they are. A 144-byte block
+//!   is exactly 36 words, so blocks stay word-aligned; the kernel unpacks
+//!   the 6-bit sub-scales once per 32 weights. 4.5 bits per weight.
+//! - **G8**: 16 weights per group as signed 8-bit codes (4 words) plus an
+//!   `f32` scale (1 word): `w = scale * code`. 10 bits per weight. Q6_K
+//!   (per-16 scale `d * sc`, codes `q - 32`) and Q8_0 (per-32 scale `d`)
+//!   map onto it exactly.
+//!
+//! Both decode with the same arithmetic as [`crate::ops::dequant`], so the
+//! packed weights dequantize bit-identically to today's f32 load. Other
+//! GGUF types are not packed (the caller keeps the f16 path).
+//!
+//! Layout is row-major: each row's words are contiguous, rows back to back.
+//! GGUF guarantees a row is a whole number of blocks.
+
+use crate::gguf::{f16_to_f32, GgmlType};
+use crate::ops::dequant::{Q4_K_BLOCK_BYTES, Q4_K_BLOCK_SIZE, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_SIZE, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_SIZE};
+
+/// Words per Q4_K super-block (144 bytes).
+pub const Q4K_WORDS_PER_BLOCK: usize = Q4_K_BLOCK_BYTES / 4;
+/// Weights per G8 group.
+pub const G8_GROUP: usize = 16;
+/// Words per G8 group: 16 i8 codes (4 words) + one f32 scale.
+pub const G8_WORDS_PER_GROUP: usize = 5;
+
+/// How a packed matrix is laid out on the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuQuantFormat {
+    /// GGUF Q4_K super-blocks, unchanged.
+    Q4K,
+    /// 16 x i8 codes + f32 scale per group.
+    G8,
+}
+
+/// A weight matrix packed for the GPU.
+#[derive(Debug, Clone)]
+pub struct PackedWeights {
+    pub format: GpuQuantFormat,
+    /// Output features (matrix rows).
+    pub rows: usize,
+    /// Input features (row length in weights).
+    pub cols: usize,
+    /// Row-major packed words.
+    pub words: Vec<u32>,
+}
+
+/// Why a tensor could not be packed. `Unsupported` is the normal case for
+/// formats without a GPU kernel (the caller falls back to f16); the others
+/// mean the file disagrees with its own shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackError {
+    Unsupported(GgmlType),
+    /// The row length is not a whole number of blocks for this type.
+    RowNotWholeBlocks { cols: usize, block: usize },
+    /// The raw byte count does not match `rows x cols` for this type.
+    WrongLength { expected: usize, actual: usize },
+}
+
+impl PackedWeights {
+    /// Words per matrix row.
+    pub fn words_per_row(&self) -> usize {
+        self.words.len() / self.rows.max(1)
+    }
+
+    /// GPU bytes this matrix occupies.
+    pub fn bytes(&self) -> usize {
+        self.words.len() * 4
+    }
+}
+
+/// Packs a GGUF tensor's raw bytes for the GPU.
+///
+/// # Arguments
+/// * `ggml_type` - the tensor's GGUF type
+/// * `raw` - the tensor's bytes exactly as stored in the file
+/// * `rows`, `cols` - the matrix shape (`cols` = input features)
+///
+/// # Errors
+/// [`PackError::Unsupported`] for types without a GPU kernel;
+/// [`PackError::RowNotWholeBlocks`] / [`PackError::WrongLength`] when the
+/// bytes disagree with the shape (a malformed file: never a panic).
+pub fn pack(ggml_type: GgmlType, raw: &[u8], rows: usize, cols: usize) -> Result<PackedWeights, PackError> {
+    let (block, block_bytes) = match ggml_type {
+        GgmlType::Q4_K => (Q4_K_BLOCK_SIZE, Q4_K_BLOCK_BYTES),
+        GgmlType::Q6_K => (Q6_K_BLOCK_SIZE, Q6_K_BLOCK_BYTES),
+        GgmlType::Q8_0 => (Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES),
+        other => return Err(PackError::Unsupported(other)),
+    };
+    if cols == 0 || cols % block != 0 {
+        return Err(PackError::RowNotWholeBlocks { cols, block });
+    }
+    let expected = rows
+        .checked_mul(cols / block)
+        .and_then(|b| b.checked_mul(block_bytes))
+        .ok_or(PackError::WrongLength { expected: usize::MAX, actual: raw.len() })?;
+    if raw.len() != expected {
+        return Err(PackError::WrongLength { expected, actual: raw.len() });
+    }
+
+    let words = match ggml_type {
+        GgmlType::Q4_K => raw
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+        GgmlType::Q6_K => {
+            let mut w = Vec::with_capacity(rows * cols / G8_GROUP * G8_WORDS_PER_GROUP);
+            for blk in raw.chunks_exact(Q6_K_BLOCK_BYTES) {
+                let (codes, scales) = q6_k_codes(blk);
+                for g in 0..Q6_K_BLOCK_SIZE / G8_GROUP {
+                    push_g8_group(&mut w, &codes[g * G8_GROUP..(g + 1) * G8_GROUP], scales[g]);
+                }
+            }
+            w
+        }
+        GgmlType::Q8_0 => {
+            let mut w = Vec::with_capacity(rows * cols / G8_GROUP * G8_WORDS_PER_GROUP);
+            for blk in raw.chunks_exact(Q8_0_BLOCK_BYTES) {
+                let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let codes: Vec<i8> = blk[2..34].iter().map(|&b| b as i8).collect();
+                push_g8_group(&mut w, &codes[..16], scale);
+                push_g8_group(&mut w, &codes[16..], scale);
+            }
+            w
+        }
+        _ => unreachable!("filtered above"),
+    };
+    let format = if ggml_type == GgmlType::Q4_K { GpuQuantFormat::Q4K } else { GpuQuantFormat::G8 };
+    Ok(PackedWeights { format, rows, cols, words })
+}
+
+/// GPU bytes a tensor would take once packed, or `None` if its type is not
+/// packed (it stays f16: `2 * rows * cols`). For sizing before loading.
+pub fn packed_bytes(ggml_type: GgmlType, rows: usize, cols: usize) -> Option<usize> {
+    match ggml_type {
+        GgmlType::Q4_K => Some(rows * cols / Q4_K_BLOCK_SIZE * Q4_K_BLOCK_BYTES),
+        GgmlType::Q6_K | GgmlType::Q8_0 => Some(rows * cols / G8_GROUP * G8_WORDS_PER_GROUP * 4),
+        _ => None,
+    }
+}
+
+/// Codes `q - 32` (natural element order) and per-16 scales `d * sc` of one
+/// Q6_K super-block, with the same index arithmetic as `dequant_q6_k`.
+fn q6_k_codes(block: &[u8]) -> ([i8; 256], [f32; 16]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[208], block[209]]));
+    let mut codes = [0i8; 256];
+    for half in 0..2usize {
+        let ql = &block[half * 64..];
+        let qh = &block[128 + half * 32..];
+        let base = half * 128;
+        for l in 0..32usize {
+            codes[base + l] = (((ql[l] & 0x0F) | ((qh[l] & 3) << 4)) as i32 - 32) as i8;
+            codes[base + l + 32] = (((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32) as i8;
+            codes[base + l + 64] = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32) as i8;
+            codes[base + l + 96] = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32) as i8;
+        }
+    }
+    let mut scales = [0f32; 16];
+    for (g, s) in scales.iter_mut().enumerate() {
+        *s = d * block[192 + g] as i8 as f32;
+    }
+    (codes, scales)
+}
+
+fn push_g8_group(words: &mut Vec<u32>, codes: &[i8], scale: f32) {
+    for c in codes.chunks_exact(4) {
+        words.push(u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8]));
+    }
+    words.push(scale.to_bits());
+}
+
+/// CPU reference of the GPU decode: dequantizes packed words exactly as the
+/// WGSL kernels do (word-level reads, same arithmetic order). Used by the
+/// parity tests; not on any hot path.
+pub fn dequant_packed(p: &PackedWeights) -> Vec<f32> {
+    let mut out = Vec::with_capacity(p.rows * p.cols);
+    match p.format {
+        GpuQuantFormat::Q4K => {
+            for blk in p.words.chunks_exact(Q4K_WORDS_PER_BLOCK) {
+                let byte = |i: usize| (blk[i / 4] >> ((i % 4) * 8)) as u8;
+                let d = f16_to_f32((blk[0] & 0xFFFF) as u16);
+                let dmin = f16_to_f32((blk[0] >> 16) as u16);
+                let mut vals = [0f32; 256];
+                for sub in 0..8usize {
+                    // get_scale_min_k4 (llama.cpp), sub-scales at bytes 4..16.
+                    let (sc, m) = if sub < 4 {
+                        (byte(4 + sub) & 63, byte(4 + sub + 4) & 63)
+                    } else {
+                        (
+                            (byte(4 + sub + 4) & 0x0F) | ((byte(4 + sub - 4) >> 6) << 4),
+                            (byte(4 + sub + 4) >> 4) | ((byte(4 + sub) >> 6) << 4),
+                        )
+                    };
+                    let (dl, ml) = (d * sc as f32, dmin * m as f32);
+                    // Sub-block `sub` = chunk sub/2, low (even) or high (odd) nibbles.
+                    let chunk = sub / 2;
+                    let shift = if sub % 2 == 0 { 0 } else { 4 };
+                    for l in 0..32usize {
+                        let q = (byte(16 + chunk * 32 + l) >> shift) & 0x0F;
+                        vals[sub * 32 + l] = dl * q as f32 - ml;
+                    }
+                }
+                out.extend_from_slice(&vals);
+            }
+        }
+        GpuQuantFormat::G8 => {
+            for grp in p.words.chunks_exact(G8_WORDS_PER_GROUP) {
+                let scale = f32::from_bits(grp[4]);
+                for i in 0..G8_GROUP {
+                    let code = (grp[i / 4] >> ((i % 4) * 8)) as u8 as i8;
+                    out.push(code as f32 * scale);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::dequant::{dequant_q4_k, dequant_q6_k, dequant_q8_0};
+
+    /// Deterministic pseudo-random bytes.
+    fn bytes(n: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (s >> 33) as u8
+            })
+            .collect()
+    }
+
+    /// Overwrite the f16 at `at` with a finite, modest value (random bits
+    /// can be NaN/Inf, which no real file holds and which break equality).
+    fn set_f16(b: &mut [u8], at: usize, v: f32) {
+        // Truncating f32 -> f16 for normal, positive, modest values.
+        let x = v.to_bits();
+        let exp = ((x >> 23) & 0xFF) as i32 - 127 + 15;
+        assert!((1..31).contains(&exp), "test value out of f16 normal range");
+        let bits = ((exp as u32) << 10 | ((x >> 13) & 0x3FF)) as u16;
+        let h = bits.to_le_bytes();
+        b[at] = h[0];
+        b[at + 1] = h[1];
+    }
+
+    fn assert_bit_equal(a: &[f32], b: &[f32]) {
+        assert_eq!(a.len(), b.len());
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "element {i}: {x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn q4_k_packs_and_decodes_bit_identically() {
+        let (rows, cols) = (3, 512);
+        let mut raw = bytes(rows * cols / 256 * 144, 1);
+        for (i, blk) in raw.chunks_exact_mut(144).enumerate() {
+            set_f16(blk, 0, 0.01 + i as f32 * 0.003);
+            set_f16(blk, 2, 0.02 + i as f32 * 0.001);
+        }
+        let p = pack(GgmlType::Q4_K, &raw, rows, cols).unwrap();
+        assert_eq!(p.format, GpuQuantFormat::Q4K);
+        assert_eq!(p.bytes(), raw.len());
+        assert_eq!(packed_bytes(GgmlType::Q4_K, rows, cols), Some(p.bytes()));
+        assert_bit_equal(&dequant_packed(&p), &dequant_q4_k(&raw, rows * cols));
+    }
+
+    #[test]
+    fn q6_k_packs_to_g8_and_decodes_bit_identically() {
+        let (rows, cols) = (2, 512);
+        let mut raw = bytes(rows * cols / 256 * 210, 2);
+        for (i, blk) in raw.chunks_exact_mut(210).enumerate() {
+            set_f16(blk, 208, 0.004 + i as f32 * 0.001);
+        }
+        let p = pack(GgmlType::Q6_K, &raw, rows, cols).unwrap();
+        assert_eq!(p.format, GpuQuantFormat::G8);
+        assert_eq!(packed_bytes(GgmlType::Q6_K, rows, cols), Some(p.bytes()));
+        assert_bit_equal(&dequant_packed(&p), &dequant_q6_k(&raw, rows * cols));
+    }
+
+    #[test]
+    fn q8_0_packs_to_g8_and_decodes_bit_identically() {
+        let (rows, cols) = (4, 64);
+        let mut raw = bytes(rows * cols / 32 * 34, 3);
+        for (i, blk) in raw.chunks_exact_mut(34).enumerate() {
+            set_f16(blk, 0, 0.003 * (i + 1) as f32);
+        }
+        let p = pack(GgmlType::Q8_0, &raw, rows, cols).unwrap();
+        assert_bit_equal(&dequant_packed(&p), &dequant_q8_0(&raw, rows * cols));
+    }
+
+    #[test]
+    fn malformed_shapes_are_errors_not_panics() {
+        assert_eq!(pack(GgmlType::F16, &[], 1, 2).unwrap_err(), PackError::Unsupported(GgmlType::F16));
+        assert!(matches!(pack(GgmlType::Q4_K, &[0; 144], 1, 100), Err(PackError::RowNotWholeBlocks { .. })));
+        assert!(matches!(pack(GgmlType::Q4_K, &[0; 143], 1, 256), Err(PackError::WrongLength { .. })));
+        assert!(matches!(pack(GgmlType::Q6_K, &[0; 210], 2, 256), Err(PackError::WrongLength { .. })));
+        assert!(matches!(pack(GgmlType::Q8_0, &[0; 34], usize::MAX, 32), Err(PackError::WrongLength { .. })));
+    }
+
+    /// Sizing report (run with `--ignored --nocapture`): GPU weight bytes
+    /// per local model, f16 today vs packed. Matrices only (2-D tensors);
+    /// the CPU-side embedding copy is not counted.
+    #[test]
+    #[ignore]
+    fn report_packed_sizes_for_local_models() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../models");
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("gguf") {
+                continue;
+            }
+            let Ok(gguf) = crate::gguf::GgufFile::open(&path) else { continue };
+            let (mut f16, mut packed) = (0usize, 0usize);
+            for info in gguf.tensors().values() {
+                if info.shape.len() != 2 {
+                    continue;
+                }
+                let (r, c) = (info.shape[0], info.shape[1]);
+                f16 += 2 * r * c;
+                packed += packed_bytes(info.ggml_type, r, c).unwrap_or(2 * r * c);
+            }
+            println!(
+                "{:<45} f16 {:>6.2} GB   packed {:>6.2} GB",
+                path.file_name().unwrap().to_string_lossy(),
+                f16 as f64 / 1e9,
+                packed as f64 / 1e9
+            );
+        }
+    }
+
+    /// Real tensors: every Q4_K / Q6_K / Q8_0 matrix of a local GGUF packs and
+    /// decodes bit-identically to the loader's f32 dequant. Skips when the
+    /// model file is absent (CI); run locally with the models/ folder.
+    #[test]
+    fn real_model_tensors_decode_bit_identically() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../models/Llama-3.2-3B-Instruct-Q4_K_M.gguf");
+        let Ok(gguf) = crate::gguf::GgufFile::open(path) else { return };
+        let mut checked = 0;
+        for name in ["blk.0.attn_q.weight", "blk.0.attn_v.weight", "blk.0.ffn_down.weight", "blk.13.ffn_gate.weight"] {
+            let info = gguf.tensor_info(name).unwrap().clone();
+            let (rows, cols) = (info.shape[0], info.shape[1]);
+            let raw = gguf.read_tensor_data_pub(&info).unwrap();
+            let Ok(p) = pack(info.ggml_type, &raw, rows, cols) else { continue };
+            let reference = gguf.load_float(name).unwrap();
+            assert_bit_equal(&dequant_packed(&p), reference.data());
+            checked += 1;
+        }
+        assert!(checked >= 2, "expected Q4_K and Q6_K tensors in the test model");
+    }
+}
