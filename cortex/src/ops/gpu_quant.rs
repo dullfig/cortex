@@ -144,6 +144,111 @@ pub fn packed_bytes(ggml_type: GgmlType, rows: usize, cols: usize) -> Option<usi
     }
 }
 
+/// Storage format of a GPU-resident weight matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuWeightFormat {
+    /// f16 pairs, one `u32` per two weights (the original path).
+    F16,
+    /// See [`GpuQuantFormat::Q4K`].
+    Q4K,
+    /// See [`GpuQuantFormat::G8`].
+    G8,
+}
+
+impl From<GpuQuantFormat> for GpuWeightFormat {
+    fn from(f: GpuQuantFormat) -> Self {
+        match f {
+            GpuQuantFormat::Q4K => GpuWeightFormat::Q4K,
+            GpuQuantFormat::G8 => GpuWeightFormat::G8,
+        }
+    }
+}
+
+/// WGSL decode for one weight pair `(2p, 2p+1)` of `row`, per format. `BUF`
+/// is replaced by the storage buffer's name; `params.cols` must be in scope
+/// (every matmul shader has it). A pair never straddles a Q4_K sub-block
+/// (32) or a G8 group (16), because both are even-aligned.
+const Q4K_DECODE: &str = r#"
+fn wq_BUF(idx: u32) -> vec2<f32> {
+    let half_cols = params.cols / 2u;
+    let row = idx / half_cols;
+    let e0 = (idx % half_cols) * 2u;
+    let wpr = (params.cols / 256u) * 36u;
+    let base = row * wpr + (e0 / 256u) * 36u;
+    let within = e0 % 256u;
+    let sub = within / 32u;
+    let l = within % 32u;
+    let dm = unpack2x16float(BUF[base]);
+    var sc: u32;
+    var mn: u32;
+    if (sub < 4u) {
+        sc = extractBits(BUF[base + 1u], sub * 8u, 6u);
+        mn = extractBits(BUF[base + 2u], sub * 8u, 6u);
+    } else {
+        let s = sub - 4u;
+        let hi_byte = extractBits(BUF[base + 3u], s * 8u, 8u);
+        sc = (hi_byte & 15u) | (extractBits(BUF[base + 1u], s * 8u + 6u, 2u) << 4u);
+        mn = (hi_byte >> 4u) | (extractBits(BUF[base + 2u], s * 8u + 6u, 2u) << 4u);
+    }
+    let dl = dm.x * f32(sc);
+    let ml = dm.y * f32(mn);
+    let qb = 16u + (sub / 2u) * 32u + l;
+    let word = BUF[base + qb / 4u];
+    let shift = (qb % 4u) * 8u + (sub % 2u) * 4u;
+    let q0 = extractBits(word, shift, 4u);
+    let q1 = extractBits(word, shift + 8u, 4u);
+    return vec2<f32>(dl * f32(q0) - ml, dl * f32(q1) - ml);
+}
+"#;
+
+const G8_DECODE: &str = r#"
+fn wq_BUF(idx: u32) -> vec2<f32> {
+    let half_cols = params.cols / 2u;
+    let row = idx / half_cols;
+    let e0 = (idx % half_cols) * 2u;
+    let base = row * ((params.cols / 16u) * 5u) + (e0 / 16u) * 5u;
+    let i = e0 % 16u;
+    let word = BUF[base + i / 4u];
+    let scale = bitcast<f32>(BUF[base + 4u]);
+    let c0 = extractBits(bitcast<i32>(word), (i % 4u) * 8u, 8u);
+    let c1 = extractBits(bitcast<i32>(word), (i % 4u) * 8u + 8u, 8u);
+    return vec2<f32>(f32(c0) * scale, f32(c1) * scale);
+}
+"#;
+
+/// Builds the quantized variant of an f16 matmul shader: every
+/// `unpack2x16float(NAME[expr])` weight read on one of `buffers` becomes
+/// `wq_NAME(expr)`, and a decode function per buffer is appended. The
+/// index `expr` keeps its f16 meaning (`row * cols/2 + pair`); the decode
+/// maps it to the packed layout. `F16` returns the source unchanged.
+///
+/// # Panics
+/// When a named buffer has no weight read in `src`: a shader this
+/// transform does not understand must not compile silently wrong.
+pub fn quant_shader_variant(src: &str, buffers: &[&str], format: GpuWeightFormat) -> String {
+    let decode = match format {
+        GpuWeightFormat::F16 => return src.to_string(),
+        GpuWeightFormat::Q4K => Q4K_DECODE,
+        GpuWeightFormat::G8 => G8_DECODE,
+    };
+    let mut out = src.to_string();
+    for name in buffers {
+        let prefix = format!("unpack2x16float({name}[");
+        let mut replaced = 0;
+        while let Some(start) = out.find(&prefix) {
+            let idx_start = start + prefix.len();
+            let close = out[idx_start..].find("])").map(|c| idx_start + c)
+                .unwrap_or_else(|| panic!("unterminated weight read on {name}"));
+            let expr = out[idx_start..close].to_string();
+            out.replace_range(start..close + 2, &format!("wq_{name}({expr})"));
+            replaced += 1;
+        }
+        assert!(replaced > 0, "no weight reads on buffer {name}");
+        out.push_str(&decode.replace("BUF", name));
+    }
+    out
+}
+
 /// Codes `q - 32` (natural element order) and per-16 scales `d * sc` of one
 /// Q6_K super-block, with the same index arithmetic as `dequant_q6_k`.
 fn q6_k_codes(block: &[u8]) -> ([i8; 256], [f32; 16]) {

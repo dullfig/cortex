@@ -411,7 +411,7 @@ impl GpuEngine {
         };
         let params_buf = self.gpu.create_params_buffer(&params);
 
-        let pipeline = &self.gpu.pipelines.matmul_shared_pin_fout;
+        let pipeline = &self.gpu.pipelines.matmuls(float.format()).matmul_shared_pin_fout;
         let bind = self.gpu.make_bind_group_with(
             pipeline,
             vec![
@@ -452,7 +452,7 @@ impl GpuEngine {
         };
         let params_buf = self.gpu.create_params_buffer(&params);
 
-        let pipeline = &self.gpu.pipelines.matmul_shared;
+        let pipeline = &self.gpu.pipelines.matmuls(float.format()).matmul_shared;
         let bind = self.gpu.make_bind_group_with(
             pipeline,
             vec![
@@ -509,6 +509,7 @@ impl GpuEngine {
         };
         if gate_float.out_features() != up_float.out_features()
             || gate_float.in_features() != up_float.in_features()
+            || gate_float.format() != up_float.format()
         {
             return false;
         }
@@ -524,7 +525,7 @@ impl GpuEngine {
         };
         let params_buf = self.gpu.create_params_buffer(&params);
 
-        let pipeline = &self.gpu.pipelines.matmul_gate_up_shared;
+        let pipeline = &self.gpu.pipelines.matmuls(gate_float.format()).matmul_gate_up_shared;
         let bind = self.gpu.make_bind_group_with(
             pipeline,
             vec![
@@ -571,7 +572,7 @@ impl GpuEngine {
         };
         let params_buf = self.gpu.create_params_buffer(&params);
 
-        let pipeline = &self.gpu.pipelines.matmul_pin;
+        let pipeline = &self.gpu.pipelines.matmuls(float.format()).matmul_pin;
         let bind = self.gpu.make_bind_group_with(
             pipeline,
             vec![
@@ -614,7 +615,7 @@ impl GpuEngine {
         };
         let params_buf = self.gpu.create_params_buffer(&params);
 
-        let pipeline = &self.gpu.pipelines.matmul_shared_pin_pout;
+        let pipeline = &self.gpu.pipelines.matmuls(float.format()).matmul_shared_pin_pout;
         let bind = self.gpu.make_bind_group_with(
             pipeline,
             vec![
@@ -658,7 +659,7 @@ impl GpuEngine {
         };
         let params_buf = self.gpu.create_params_buffer(&params);
 
-        let pipeline = &self.gpu.pipelines.matmul_pin_pout;
+        let pipeline = &self.gpu.pipelines.matmuls(float.format()).matmul_pin_pout;
         let bind = self.gpu.make_bind_group_with(
             pipeline,
             vec![
@@ -752,7 +753,7 @@ impl GpuEngine {
         };
         let params_buf = self.gpu.create_params_buffer(&params);
 
-        let pipeline = &self.gpu.pipelines.matmul;
+        let pipeline = &self.gpu.pipelines.matmuls(float.format()).matmul;
         let bind = self.gpu.make_bind_group_with(
             pipeline,
             vec![
@@ -832,7 +833,7 @@ impl GpuEngine {
         });
 
         if n_tokens >= threshold {
-            let pipeline = &self.gpu.pipelines.matmul_shared_pin_pout;
+            let pipeline = &self.gpu.pipelines.matmuls(float.format()).matmul_shared_pin_pout;
             let bind = self.gpu.make_bind_group_with(
                 pipeline,
                 vec![
@@ -851,7 +852,7 @@ impl GpuEngine {
             pass.set_bind_group(0, &bind, &[]);
             pass.dispatch_workgroups(dx, dy, 1);
         } else {
-            let pipeline = &self.gpu.pipelines.matmul_pin_pout;
+            let pipeline = &self.gpu.pipelines.matmuls(float.format()).matmul_pin_pout;
             let bind = self.gpu.make_bind_group_with(
                 pipeline,
                 vec![
@@ -1044,7 +1045,7 @@ impl GpuEngine {
             _pad: 0,
         };
         let params_buf = self.gpu.create_params_buffer(&params);
-        let pipeline = &self.gpu.pipelines.matmul_pin;
+        let pipeline = &self.gpu.pipelines.matmuls(lm_head.format).matmul_pin;
         let bind = self.gpu.make_bind_group_with(
             pipeline,
             vec![
