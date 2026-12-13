@@ -16,6 +16,7 @@ probabilities within 0.05 absolute. Exit code 1 if any prompt fails.
 import argparse
 import json
 import math
+import os
 import subprocess
 import sys
 import urllib.request
@@ -75,6 +76,7 @@ def main():
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--path", default="cached", help="cortex forward: cached|full|cpu")
     a = ap.parse_args()
+    a.cortex_topk = os.path.abspath(a.cortex_topk)
 
     failures = 0
     for text in PROMPTS:

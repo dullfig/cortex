@@ -51,6 +51,8 @@ enum PreTokenizerType {
     Gpt2,
     /// LLaMA3/Falcon3 regex: case-insensitive contractions, 3-digit numbers.
     Llama3,
+    /// Qwen 2: the Llama 3 regex with single-digit numbers.
+    Qwen2,
 }
 
 /// A BPE tokenizer loaded from GGUF metadata.
@@ -117,6 +119,7 @@ impl Tokenizer {
             .unwrap_or("default");
         let pre_type = match pre_str {
             "llama3" | "falcon3" | "llama-v3" | "llama-bpe" => PreTokenizerType::Llama3,
+            "qwen2" => PreTokenizerType::Qwen2,
             _ => PreTokenizerType::Gpt2,
         };
 
@@ -636,6 +639,7 @@ impl Tokenizer {
         let words = match self.pre_type {
             PreTokenizerType::Gpt2 => gpt2_pre_tokenize(text),
             PreTokenizerType::Llama3 => llama3_pre_tokenize(text),
+            PreTokenizerType::Qwen2 => qwen2_pre_tokenize(text),
         };
 
         let mut key = String::new();
@@ -1046,6 +1050,18 @@ fn is_other(ch: char) -> bool {
 /// - Unicode letter class (`\p{L}`) instead of just ASCII alphabetic
 /// - Explicit `\r\n` handling in whitespace rules
 fn llama3_pre_tokenize(text: &str) -> Vec<String> {
+    llama3_family_pre_tokenize(text, 3)
+}
+
+/// Qwen 2 pre-tokenization: the Llama 3 regex with `\p{N}` (one digit per
+/// piece) in place of `\p{N}{1,3}`:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn qwen2_pre_tokenize(text: &str) -> Vec<String> {
+    llama3_family_pre_tokenize(text, 1)
+}
+
+/// The Llama 3 regex family; `max_digits` is the `\p{N}{1,max_digits}` bound.
+fn llama3_family_pre_tokenize(text: &str, max_digits: usize) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
     let is_nl = |c: char| c == '\r' || c == '\n';
@@ -1089,10 +1105,10 @@ fn llama3_pre_tokenize(text: &str) -> Vec<String> {
             continue;
         }
 
-        // 3. \p{N}{1,3}
+        // 3. \p{N}{1,max_digits}
         if is_number(c) {
             let mut j = i;
-            while j < n && j - i < 3 && is_number(chars[j]) {
+            while j < n && j - i < max_digits && is_number(chars[j]) {
                 j += 1;
             }
             take(&mut result, i, j);
@@ -2164,6 +2180,22 @@ mod tests {
         let words = llama3_pre_tokenize("hello\nworld");
         // Newline should be its own token
         assert!(words.contains(&"\n".to_string()), "got: {:?}", words);
+    }
+
+    /// Qwen 2 (`tokenizer.ggml.pre = "qwen2"`): the Llama 3 regex except
+    /// `\p{N}` takes ONE digit. Splits checked against llama.cpp b13171
+    /// tokenization of Qwen2.5 (e.g. "(n):" -> "(n" + "):", "?\n" one piece).
+    #[test]
+    fn qwen2_pretokenize_matches_the_regex() {
+        let cases: &[(&str, &[&str])] = &[
+            ("def fibonacci(n):", &["def", " fibonacci", "(n", "):"]),
+            ("17 times 23?\nA:", &["1", "7", " times", " ", "2", "3", "?\n", "A", ":"]),
+            ("x 1234", &["x", " ", "1", "2", "3", "4"]),
+            ("The capital of France is", &["The", " capital", " of", " France", " is"]),
+        ];
+        for (text, want) in cases {
+            assert_eq!(qwen2_pre_tokenize(text), *want, "text {text:?}");
+        }
     }
 
     #[test]
