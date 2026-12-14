@@ -15,6 +15,7 @@ use wgpu::util::DeviceExt;
 
 use crate::compute::wgpu_backend::GpuDevice;
 use crate::layers::linear::LinearLayer;
+use crate::ops::gpu_quant::{GpuWeightFormat, PackedWeights};
 use crate::tensor::FloatTensor;
 
 /// Params struct for the matvec shader (see `shaders/matvec.wgsl`).
@@ -36,6 +37,9 @@ pub struct GpuFloatLinear {
     /// Resident f16-packed weights (out_features × in_features / 2 u32s),
     /// sub-allocated on `gpu.weights_heap` via `allocate_static`.
     weight_buf: ::vram_heap::VramAllocation,
+    /// How `weight_buf` is laid out: f16 pairs, or a packed quantized format
+    /// (`ops::gpu_quant`). Every dispatcher picks its kernel by this.
+    format: GpuWeightFormat,
     rows: usize,
     cols: usize,
 }
@@ -61,7 +65,29 @@ impl GpuFloatLinear {
         ).expect("weights_heap capacity for GpuFloatLinear weights");
         weight_buf.write(&gpu.queue, bytes);
 
-        Self { gpu, weight_buf, rows, cols }
+        Self { gpu, weight_buf, format: GpuWeightFormat::F16, rows, cols }
+    }
+
+    /// Upload weights already packed for the GPU (`ops::gpu_quant::pack`),
+    /// resident for the layer's life. The kernels decode them in registers,
+    /// so the matrix stays 4.5 (Q4K) or 10 (G8) bits per weight on the GPU.
+    ///
+    /// # Panics
+    /// When `weights_heap` has no room (same as `from_float_tensor`).
+    pub fn from_packed(gpu: Arc<GpuDevice>, packed: PackedWeights) -> Self {
+        let bytes: &[u8] = bytemuck::cast_slice(&packed.words);
+        let weight_buf = gpu.weights_heap.allocate_static(
+            bytes.len() as u64,
+            ::vram_heap::STORAGE_BUFFER_OFFSET_ALIGNMENT_NVIDIA,
+            "gpu_floatlinear.weights.packed",
+        ).expect("weights_heap capacity for GpuFloatLinear packed weights");
+        weight_buf.write(&gpu.queue, bytes);
+        Self { gpu, weight_buf, format: packed.format.into(), rows: packed.rows, cols: packed.cols }
+    }
+
+    /// The weight storage format.
+    pub fn format(&self) -> GpuWeightFormat {
+        self.format
     }
 
     /// Bytes held in resident GPU memory by this layer's weights.
@@ -93,7 +119,7 @@ impl LinearLayer for GpuFloatLinear {
         let params = MatvecParams { rows: self.rows as u32, cols: self.cols as u32 };
         let params_buf = self.gpu.create_params_buffer(&params);
 
-        let pipeline = &self.gpu.pipelines.matvec;
+        let pipeline = &self.gpu.pipelines.matmuls(self.format).matvec;
         let bind_group = self.gpu.make_bind_group_with(
             pipeline,
             vec![
@@ -161,9 +187,10 @@ impl std::fmt::Debug for GpuFloatLinear {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "GpuFloatLinear({}→{}, resident={}B)",
+            "GpuFloatLinear({}→{}, {:?}, resident={}B)",
             self.cols,
             self.rows,
+            self.format,
             self.weight_buf.size(),
         )
     }
@@ -241,6 +268,35 @@ mod tests {
 
         assert_eq!(layer.resident_bytes(), resident_before);
         assert!(resident_before > 0);
+    }
+
+    /// Real Q4_K and Q6_K tensors: the packed layer (Q4K / G8 kernels) must
+    /// match the f16 layer on the same weights. Both decode the same values;
+    /// the f16 path rounds each weight to f16, so they agree to f16 noise.
+    /// Skips when the model file is absent.
+    #[test]
+    fn packed_matches_f16_on_real_tensors() {
+        let Some(gpu) = GpuDevice::try_new() else { return };
+        let gpu = Arc::new(gpu);
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../models/Llama-3.2-3B-Instruct-Q4_K_M.gguf");
+        let Ok(gguf) = crate::gguf::GgufFile::open(path) else { return };
+        for (name, want) in [("blk.0.attn_q.weight", GpuWeightFormat::Q4K), ("blk.0.attn_v.weight", GpuWeightFormat::G8)] {
+            let info = gguf.tensor_info(name).unwrap().clone();
+            let (rows, cols) = (info.shape[0], info.shape[1]);
+            let raw = gguf.read_tensor_data_pub(&info).unwrap();
+            let packed = crate::ops::gpu_quant::pack(info.ggml_type, &raw, rows, cols).unwrap();
+            let q = GpuFloatLinear::from_packed(gpu.clone(), packed);
+            assert_eq!(q.format(), want, "{name}");
+            let f = GpuFloatLinear::from_float_tensor(gpu.clone(), gguf.load_float(name).unwrap());
+            assert!(q.resident_bytes() * 3 < f.resident_bytes() * 2, "{name}: packed must be smaller");
+
+            let input: Vec<f32> = (0..cols).map(|i| ((i * 7919 % 1000) as f32 - 500.0) * 0.002).collect();
+            let (a, b) = (q.forward(&input), f.forward(&input));
+            let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+            for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                assert!((x - y).abs() <= 2e-3 * scale, "{name} row {i}: packed {x} vs f16 {y}");
+            }
+        }
     }
 
     #[test]

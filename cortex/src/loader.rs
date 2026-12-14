@@ -88,10 +88,14 @@ fn load_linear_layer(
         .tensor_info(name)
         .ok_or_else(|| GgufError::MissingMetadata(name.to_string()))?;
 
-    // Quantized or float → dequantize to f32
-    let tensor = gguf.load_float(name)?;
-    expect_shape(&tensor, name, &expected)?;
-    Ok(build_linear(tensor, ctx))
+    load_qk_layer(gguf, name, ctx, expected, None)
+}
+
+/// `CORTEX_GPU_WEIGHTS=quant` keeps Q4_K / Q6_K / Q8_0 weights packed on the
+/// GPU (`ops::gpu_quant`) instead of expanding them to f16. Off by default
+/// until the quantized path is validated end to end.
+fn gpu_quant_enabled() -> bool {
+    std::env::var("CORTEX_GPU_WEIGHTS").map(|v| v == "quant").unwrap_or(false)
 }
 
 /// A Q or K projection, with each head's output rows reordered by
@@ -104,6 +108,40 @@ fn load_qk_layer(
     expected: [usize; 2],
     head_order: Option<&[usize]>,
 ) -> Result<Box<dyn LinearLayer>, GgufError> {
+    #[cfg(feature = "gpu")]
+    if let (Some(gpu), true) = (ctx.gpu, gpu_quant_enabled()) {
+        let info = gguf
+            .tensor_info(name)
+            .ok_or_else(|| GgufError::MissingMetadata(name.to_string()))?
+            .clone();
+        if info.shape != expected {
+            return Err(GgufError::DimensionMismatch {
+                tensor: name.to_string(),
+                expected: expected.to_vec(),
+                actual: info.shape.clone(),
+            });
+        }
+        let raw = gguf.read_tensor_data_pub(&info)?;
+        match crate::ops::gpu_quant::pack(info.ggml_type, &raw, expected[0], expected[1]) {
+            Ok(mut packed) => {
+                if let Some(order) = head_order {
+                    let row_len = packed.words_per_row();
+                    reorder_head_rows(&mut packed.words, order, row_len);
+                }
+                return Ok(Box::new(crate::layers::gpu_floatlinear::GpuFloatLinear::from_packed(
+                    gpu.clone(), packed,
+                )));
+            }
+            Err(crate::ops::gpu_quant::PackError::Unsupported(_)) => {} // f16 below
+            Err(e) => {
+                return Err(GgufError::InvalidConfig {
+                    key: name.to_string(),
+                    value: format!("{e:?}"),
+                    reason: "quantized tensor bytes do not match its shape",
+                });
+            }
+        }
+    }
     let mut tensor = gguf.load_float(name)?;
     expect_shape(&tensor, name, &expected)?;
     if let Some(order) = head_order {
@@ -116,9 +154,9 @@ fn load_qk_layer(
 /// Reorders rows within each head-sized block: destination row `i` of a
 /// block takes source row `order[i]`. `row_len` is 1 for bias vectors.
 /// The caller has checked the data is `n_heads * order.len()` rows long.
-fn reorder_head_rows(data: &mut [f32], order: &[usize], row_len: usize) {
+fn reorder_head_rows<T: Copy + Default>(data: &mut [T], order: &[usize], row_len: usize) {
     let block = order.len() * row_len;
-    let mut src = vec![0.0f32; block];
+    let mut src = vec![T::default(); block];
     for head in data.chunks_exact_mut(block) {
         src.copy_from_slice(head);
         for (dst_row, &src_row) in order.iter().enumerate() {

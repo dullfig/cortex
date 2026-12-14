@@ -72,6 +72,8 @@ use crate::layers::transformer::FfnInjector;
 /// CPU path.
 pub(crate) struct LmHead {
     pub(crate) weight_buf: LmHeadWeights,
+    /// Layout of `weight_buf` (the shared output layer may be quantized).
+    pub(crate) format: crate::ops::gpu_quant::GpuWeightFormat,
     pub(crate) vocab_size: usize,
     pub(crate) embed_dim: usize,
 }
@@ -558,6 +560,7 @@ impl GpuEngine {
                                     offset: src.offset(),
                                     size: src.size(),
                                 },
+                                format: gpu_layer.format(),
                                 vocab_size,
                                 embed_dim,
                             }
@@ -569,7 +572,12 @@ impl GpuEngine {
                         bytemuck::cast_slice(&packed),
                         "gpu_engine.lm_head.float",
                     );
-                    Some(LmHead { weight_buf: LmHeadWeights::Owned(buf), vocab_size, embed_dim })
+                    Some(LmHead {
+                        weight_buf: LmHeadWeights::Owned(buf),
+                        format: crate::ops::gpu_quant::GpuWeightFormat::F16,
+                        vocab_size,
+                        embed_dim,
+                    })
                 }
                 crate::layers::model::OutputProjection::TiedEmbedding => {
                     let packed = GpuDevice::pack_f16(cpu.embedding_data());
@@ -577,7 +585,12 @@ impl GpuEngine {
                         bytemuck::cast_slice(&packed),
                         "gpu_engine.lm_head.tied",
                     );
-                    Some(LmHead { weight_buf: LmHeadWeights::Owned(buf), vocab_size, embed_dim })
+                    Some(LmHead {
+                        weight_buf: LmHeadWeights::Owned(buf),
+                        format: crate::ops::gpu_quant::GpuWeightFormat::F16,
+                        vocab_size,
+                        embed_dim,
+                    })
                 }
             }
         } else {

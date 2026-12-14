@@ -67,6 +67,24 @@ unchanged: inputs and outputs keep their current packed-f16 / f32 layouts.
 4. **Flip the default** to quantized after reference 8/8 + bench; validate 8B;
    update STATUS/ROADMAP.
 
+## Progress
+
+- **Phase 1 (PR #5):** formats + bit-exact CPU reference. Done.
+- **Phase 2 (this PR) = old phases 2 + 3:** every matmul kernel (decode,
+  prefill, fused gate/up, LM head, matvec) gets a Q4K and a G8 variant,
+  generated from its f16 source by swapping the weight read for a decode
+  function (`quant_shader_variant`). Loader packs behind
+  `CORTEX_GPU_WEIGHTS=quant`. Results:
+  - llama.cpp reference 8/8 on Llama-3.2-3B, Qwen2.5-3B, Qwen2.5-0.5B and
+    **Llama-3.1-8B**, which now runs on the 12 GB laptop.
+  - Decode: 3B 38.6 tok/s (f16: 40.5); 8B 20.6 tok/s. **Memory win, no speed
+    win yet**: the per-pair decode recomputes Q4_K sub-scales with a div/mod
+    per weight pair, so decode is now ALU-bound, not bandwidth-bound.
+- **Phase 3 (next): fast decode kernel.** Each thread decodes whole 32-weight
+  sub-blocks (scale once, then streams the codes), no div/mod. Target: decode
+  bandwidth-bound again, i.e. well above the f16 path.
+- **Phase 4:** flip the default to quantized; STATUS/ROADMAP.
+
 ## Not in scope
 
 - Tensor-core / cooperative-matrix matmul (separate perf item).

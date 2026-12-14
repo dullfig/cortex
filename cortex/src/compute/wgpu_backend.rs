@@ -185,8 +185,28 @@ pub struct AttnValueBatchParams {
 // Pipelines — all compiled compute pipelines
 // ---------------------------------------------------------------------------
 
+/// The matmul pipelines for one weight format. Every kernel that reads a
+/// `GpuFloatLinear`'s weights has a variant per format (see
+/// `ops::gpu_quant::quant_shader_variant`); dispatchers pick the set with
+/// [`Pipelines::matmuls`] from the layer's format.
+#[derive(Clone)]
+pub struct MatmulSet {
+    pub matvec: wgpu::ComputePipeline,
+    pub matmul: wgpu::ComputePipeline,
+    pub matmul_shared: wgpu::ComputePipeline,
+    pub matmul_shared_pin_fout: wgpu::ComputePipeline,
+    pub matmul_pin: wgpu::ComputePipeline,
+    pub matmul_pin_pout: wgpu::ComputePipeline,
+    pub matmul_shared_pin_pout: wgpu::ComputePipeline,
+    pub matmul_gate_up_shared: wgpu::ComputePipeline,
+}
+
 /// All compiled compute pipelines for GPU inference.
 pub struct Pipelines {
+    /// Matmul kernels per weight format (F16 shares the fields below).
+    pub f16_set: MatmulSet,
+    pub q4k_set: MatmulSet,
+    pub g8_set: MatmulSet,
     // Single-token (decode). Only matvec + the polar oneshots survive —
     // others are dispatched only via *_batch variants in production.
     pub matvec: wgpu::ComputePipeline,
@@ -291,6 +311,16 @@ pub struct Pipelines {
 }
 
 impl Pipelines {
+    /// The matmul kernels for a weight format.
+    pub fn matmuls(&self, format: crate::ops::gpu_quant::GpuWeightFormat) -> &MatmulSet {
+        use crate::ops::gpu_quant::GpuWeightFormat;
+        match format {
+            GpuWeightFormat::F16 => &self.f16_set,
+            GpuWeightFormat::Q4K => &self.q4k_set,
+            GpuWeightFormat::G8 => &self.g8_set,
+        }
+    }
+
     /// Compile all compute pipelines from embedded shader sources.
     pub fn compile(device: &wgpu::Device) -> Self {
         let make = |src: &str, label: &str| -> wgpu::ComputePipeline {
@@ -323,9 +353,42 @@ impl Pipelines {
             })
         };
 
+        use crate::ops::gpu_quant::{quant_shader_variant, GpuWeightFormat};
+        let build_set = |fmt: GpuWeightFormat| -> MatmulSet {
+            let tag = match fmt {
+                GpuWeightFormat::F16 => "",
+                GpuWeightFormat::Q4K => ".q4k",
+                GpuWeightFormat::G8 => ".g8",
+            };
+            let w = &["weights"];
+            let v = |src: &str, bufs: &[&str], label: &str| {
+                make(&quant_shader_variant(src, bufs, fmt), &format!("{label}{tag}"))
+            };
+            MatmulSet {
+                matvec: v(include_str!("shaders/matvec.wgsl"), w, "matvec"),
+                matmul: v(include_str!("shaders/matmul.wgsl"), w, "matmul"),
+                matmul_shared: v(include_str!("shaders/matmul_shared.wgsl"), w, "matmul_shared"),
+                matmul_shared_pin_fout: v(include_str!("shaders/matmul_shared_pin_fout.wgsl"), w, "matmul_shared_pin_fout"),
+                matmul_pin: v(include_str!("shaders/matmul_pin.wgsl"), w, "matmul_pin"),
+                matmul_pin_pout: v(include_str!("shaders/matmul_pin_pout.wgsl"), w, "matmul_pin_pout"),
+                matmul_shared_pin_pout: v(include_str!("shaders/matmul_shared_pin_pout.wgsl"), w, "matmul_shared_pin_pout"),
+                matmul_gate_up_shared: v(
+                    include_str!("shaders/matmul_gate_up_shared.wgsl"),
+                    &["gate_weights", "up_weights"],
+                    "matmul_gate_up_shared",
+                ),
+            }
+        };
+        let f16_set = build_set(GpuWeightFormat::F16);
+        let q4k_set = build_set(GpuWeightFormat::Q4K);
+        let g8_set = build_set(GpuWeightFormat::G8);
+
         Self {
+            f16_set: f16_set.clone(),
+            q4k_set,
+            g8_set,
             // Single-token
-            matvec: make(include_str!("shaders/matvec.wgsl"), "matvec"),
+            matvec: f16_set.matvec.clone(),
             attn_score_polar: make(include_str!("shaders/attn_score_polar.wgsl"), "attn_score_polar"),
             attn_value_polar: make(include_str!("shaders/attn_value_polar.wgsl"), "attn_value_polar"),
             derotate: make(include_str!("shaders/derotate.wgsl"), "derotate"),
@@ -336,17 +399,17 @@ impl Pipelines {
             attn_score_polar_batch: make(include_str!("shaders/attn_score_polar_batch.wgsl"), "attn_score_polar_batch"),
             attn_value_polar_batch: make(include_str!("shaders/attn_value_polar_batch.wgsl"), "attn_value_polar_batch"),
             // Batch
-            matmul: make(include_str!("shaders/matmul.wgsl"), "matmul"),
-            matmul_shared: make(include_str!("shaders/matmul_shared.wgsl"), "matmul_shared"),
-            matmul_shared_pin_fout: make(include_str!("shaders/matmul_shared_pin_fout.wgsl"), "matmul_shared_pin_fout"),
-            matmul_pin: make(include_str!("shaders/matmul_pin.wgsl"), "matmul_pin"),
-            matmul_pin_pout: make(include_str!("shaders/matmul_pin_pout.wgsl"), "matmul_pin_pout"),
+            matmul: f16_set.matmul.clone(),
+            matmul_shared: f16_set.matmul_shared.clone(),
+            matmul_shared_pin_fout: f16_set.matmul_shared_pin_fout.clone(),
+            matmul_pin: f16_set.matmul_pin.clone(),
+            matmul_pin_pout: f16_set.matmul_pin_pout.clone(),
             silu_mul_batch_packed: make(include_str!("shaders/silu_mul_batch_packed.wgsl"), "silu_mul_batch_packed"),
-            matmul_shared_pin_pout: make(include_str!("shaders/matmul_shared_pin_pout.wgsl"), "matmul_shared_pin_pout"),
+            matmul_shared_pin_pout: f16_set.matmul_shared_pin_pout.clone(),
             rope_batch_packed: make(include_str!("shaders/rope_batch_packed.wgsl"), "rope_batch_packed"),
             bias_add_batch_packed: make(include_str!("shaders/bias_add_batch_packed.wgsl"), "bias_add_batch_packed"),
             add_inplace_batch_packed: make(include_str!("shaders/add_inplace_batch_packed.wgsl"), "add_inplace_batch_packed"),
-            matmul_gate_up_shared: make(include_str!("shaders/matmul_gate_up_shared.wgsl"), "matmul_gate_up_shared"),
+            matmul_gate_up_shared: f16_set.matmul_gate_up_shared.clone(),
             rmsnorm_batch: make(include_str!("shaders/rmsnorm_batch.wgsl"), "rmsnorm_batch"),
             rmsnorm_batch_packed_to_f32: make(include_str!("shaders/rmsnorm_batch_packed_to_f32.wgsl"), "rmsnorm_batch_packed_to_f32"),
             rmsnorm_batch_packed_to_packed: make(include_str!("shaders/rmsnorm_batch_packed_to_packed.wgsl"), "rmsnorm_batch_packed_to_packed"),
