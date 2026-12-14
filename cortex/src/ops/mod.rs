@@ -11,5 +11,6 @@
 //!   adds ~32 bits per (position, head) to refine attention dot products.
 
 pub mod dequant;
+pub mod gpu_quant;
 pub mod polar;
 pub mod qjl;
