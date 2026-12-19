@@ -364,13 +364,25 @@ impl Pipelines {
             let v = |src: &str, bufs: &[&str], label: &str| {
                 make(&quant_shader_variant(src, bufs, fmt), &format!("{label}{tag}"))
             };
+            // Phase 3: the decode kernels (n_tokens < 16) on packed weights
+            // are hand-written, not generated: they multiply raw codes and
+            // apply each block's scale once (see matmul_pin_q4k.wgsl).
+            let fast_decode = match fmt {
+                GpuWeightFormat::F16 => None,
+                GpuWeightFormat::Q4K => Some(include_str!("shaders/matmul_pin_q4k.wgsl")),
+                GpuWeightFormat::G8 => Some(include_str!("shaders/matmul_pin_g8.wgsl")),
+            };
+            let pin = |label: &str, entry: &str, generated: &str| match fast_decode {
+                Some(fast) => make_with_entry(fast, &format!("{label}{tag}.fast"), entry),
+                None => v(generated, w, label),
+            };
             MatmulSet {
                 matvec: v(include_str!("shaders/matvec.wgsl"), w, "matvec"),
                 matmul: v(include_str!("shaders/matmul.wgsl"), w, "matmul"),
                 matmul_shared: v(include_str!("shaders/matmul_shared.wgsl"), w, "matmul_shared"),
                 matmul_shared_pin_fout: v(include_str!("shaders/matmul_shared_pin_fout.wgsl"), w, "matmul_shared_pin_fout"),
-                matmul_pin: v(include_str!("shaders/matmul_pin.wgsl"), w, "matmul_pin"),
-                matmul_pin_pout: v(include_str!("shaders/matmul_pin_pout.wgsl"), w, "matmul_pin_pout"),
+                matmul_pin: pin("matmul_pin", "main_fout", include_str!("shaders/matmul_pin.wgsl")),
+                matmul_pin_pout: pin("matmul_pin_pout", "main_pout", include_str!("shaders/matmul_pin_pout.wgsl")),
                 matmul_shared_pin_pout: v(include_str!("shaders/matmul_shared_pin_pout.wgsl"), w, "matmul_shared_pin_pout"),
                 matmul_gate_up_shared: v(
                     include_str!("shaders/matmul_gate_up_shared.wgsl"),

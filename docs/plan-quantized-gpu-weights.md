@@ -80,9 +80,24 @@ unchanged: inputs and outputs keep their current packed-f16 / f32 layouts.
   - Decode: 3B 38.6 tok/s (f16: 40.5); 8B 20.6 tok/s. **Memory win, no speed
     win yet**: the per-pair decode recomputes Q4_K sub-scales with a div/mod
     per weight pair, so decode is now ALU-bound, not bandwidth-bound.
-- **Phase 3 (next): fast decode kernel.** Each thread decodes whole 32-weight
-  sub-blocks (scale once, then streams the codes), no div/mod. Target: decode
-  bandwidth-bound again, i.e. well above the f16 path.
+- **Phase 3: fast decode kernels** (`matmul_pin_q4k.wgsl`, `matmul_pin_g8.wgsl`).
+  Hand-written for the decode slots (`matmul_pin`, `matmul_pin_pout`): the
+  weights are never rebuilt. Per block, `sum(w*x) = scale*sum(code*x) -
+  min*sum(x)`, so threads multiply raw codes and apply each block's scale
+  once; shifts and masks, no div/mod. Results: llama.cpp reference 8/8 on all
+  four models; decode tok/s (50 / 500-word prompt):
+
+  | Model | f16 | phase 2 | **phase 3** |
+  |---|---|---|---|
+  | Llama-3.2-3B | 40.5 / 32.9 | 38.6 / 31.8 | **49.6 / 39.1** |
+  | Llama-3.1-8B | does not fit | 20.6 / 18.2 | **27.7 / 23.4** |
+
+  Still well short of the bandwidth bound (3B reads 2.35 GB/token, ~170
+  tok/s at the laptop's ~400 GB/s): per-token fixed costs (dispatch count,
+  params buffers, readback, attention) now dominate. That is an engine-wide
+  perf item, not a weights one. Time to first token is unchanged by this
+  work (prompt kernels are the step-2 generated ones) and noisy on the 8B
+  near the VRAM limit (6.3–10.4 s for a 500-word prompt).
 - **Phase 4:** flip the default to quantized; STATUS/ROADMAP.
 
 ## Not in scope
