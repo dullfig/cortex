@@ -91,11 +91,13 @@ fn load_linear_layer(
     load_qk_layer(gguf, name, ctx, expected, None)
 }
 
-/// `CORTEX_GPU_WEIGHTS=quant` keeps Q4_K / Q6_K / Q8_0 weights packed on the
-/// GPU (`ops::gpu_quant`) instead of expanding them to f16. Off by default
-/// until the quantized path is validated end to end.
+/// Q4_K / Q6_K / Q8_0 weights stay packed on the GPU (`ops::gpu_quant`):
+/// ~1/3 the memory of f16 and faster decode, validated against llama.cpp
+/// on four models (docs/plan-quantized-gpu-weights.md). Default since
+/// 2026-12-19; `CORTEX_GPU_WEIGHTS=f16` restores the f16 expansion (for
+/// A/B checks or a GPU where the packed kernels misbehave).
 fn gpu_quant_enabled() -> bool {
-    std::env::var("CORTEX_GPU_WEIGHTS").map(|v| v == "quant").unwrap_or(false)
+    !matches!(std::env::var("CORTEX_GPU_WEIGHTS").as_deref(), Ok("f16"))
 }
 
 /// A Q or K projection, with each head's output rows reordered by

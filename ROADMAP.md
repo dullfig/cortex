@@ -77,7 +77,7 @@ cortex has only ever been validated on Qwen 2.5. A first real client
 (MyERP's assistant, under CMMC) cannot use Qwen, so cortex must run other
 model families, proven end to end, not just accepted by the loader.
 
-1. **Llama 3.x (3B WORKS, 2026-12-12; 8B blocked on VRAM).**
+1. **Llama 3.x (DONE: 3B and 8B work, 2026-12-19).**
    Llama-3.2-3B-Instruct answers correctly end to end (chat, tool call,
    greedy + sampled). What it took:
    - chat format detected per model (`cortex/src/chat_format.rs`; ChatML
@@ -91,11 +91,12 @@ model families, proven end to end, not just accepted by the loader.
    - greedy decode (`temperature: 0`) failed wgpu validation on every
      model on this GPU: two argmax scratch buffers shared a heap lane.
    Still open:
-   - **8B needs ~16 GB**: weights are expanded to f16 on the GPU, so
-     Llama-3.1-8B does not fit a 12 GB card (OOM at layer 17/32). Fix =
-     quantized (Q4_K / Q8_0) GPU matmul, or a >=24 GB card. Also: weight
-     OOM panics instead of returning an error.
-   - an e2e check of logits vs a llama.cpp reference on the same prompt.
+   - ~~8B needs ~16 GB~~ **DONE 2026-12-19**: weights stay quantized on the
+     GPU (#5-#8); Llama-3.1-8B runs on a 12 GB card at ~28 tok/s. Still
+     open: weight OOM panics instead of returning an error.
+   - ~~logits vs a llama.cpp reference~~ **DONE** (#2, #4): 8/8 on four models.
+   - Next perf item: per-token fixed costs (dispatch count, params buffers,
+     readback, attention) now bound decode, not weight bandwidth.
 2. **Shim-author guide + SDK (NEXT).** The shim contract (manifest fields,
    ONNX input/output shapes, rule language, gate/steer/inject phases) is
    not written down in this repo; a developer must read `shims.rs`. Ship
