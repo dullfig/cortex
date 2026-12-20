@@ -883,6 +883,41 @@ impl Matcher {
         }
         p
     }
+
+    /// Where the output currently is, as an RFC 6901 JSON Pointer
+    /// (`/operations/2/seq`): the same location as [`Matcher::path`], in
+    /// the form callers can resolve against the parsed output. `~` and `/`
+    /// in property names are escaped as `~0` and `~1`. A free-form
+    /// object's key is not tracked and shows as the segment `*`. The
+    /// document root is the empty pointer.
+    pub fn pointer(&self) -> String {
+        let mut p = String::new();
+        let Some(s) = self.alts.first() else { return p };
+        for f in &s.frames {
+            match f {
+                Frame::Obj { kind: ObjKind::Schema { node, chosen, .. }, ph } => {
+                    if matches!(ph, ObjPh::AfterKey | ObjPh::Value | ObjPh::AfterValue) {
+                        let tail = &schema_props(node)[*chosen].key_tail;
+                        let key = String::from_utf8_lossy(&tail[..tail.len() - 1]);
+                        p.push('/');
+                        p.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                    }
+                }
+                Frame::Obj { kind: ObjKind::Free { .. }, ph } => {
+                    if matches!(ph, ObjPh::AfterKey | ObjPh::Value | ObjPh::AfterValue) {
+                        p.push_str("/*");
+                    }
+                }
+                Frame::Arr { count, ph, .. } => {
+                    if matches!(ph, ArrPh::Item) {
+                        p.push_str(&format!("/{count}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        p
+    }
 }
 
 impl Matcher {

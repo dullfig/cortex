@@ -38,6 +38,8 @@ pub trait Constraint: Clone + Send {
     fn completion_len(&self) -> usize;
     /// Where the output is, as a JSON path (for confidence reports).
     fn path(&self) -> String;
+    /// The same location as an RFC 6901 JSON Pointer (`/quantity`).
+    fn pointer(&self) -> String;
     /// Inside a value (vs choosing structure); see `Matcher::writing_value`.
     fn writing_value(&self) -> bool;
     /// `Some(room)` when any plain text (no `"`, `\`, control bytes) of up
@@ -66,6 +68,9 @@ impl Constraint for Matcher {
     }
     fn path(&self) -> String {
         Matcher::path(self)
+    }
+    fn pointer(&self) -> String {
+        Matcher::pointer(self)
     }
     fn writing_value(&self) -> bool {
         Matcher::writing_value(self)
@@ -292,6 +297,48 @@ pub struct Guide<C: Constraint> {
     /// the schema forbids (e.g. "unknown" where a number belongs), so the
     /// value there was forced: a field to review.
     confidence: std::collections::BTreeMap<String, f32>,
+    /// Per JSON Pointer of a leaf value: the lowest probability the model
+    /// itself gave (full vocabulary, temperature 1) to a token actually
+    /// written in that value: method [`VALUE_CONFIDENCE_METHOD`]. Low = the
+    /// model was unsure of what was written, whether because the schema
+    /// forced it or because it was torn between allowed choices.
+    values: std::collections::BTreeMap<String, f32>,
+    /// The step being decided while writing a value: where, and the
+    /// model's raw distribution, so `accept` can score the chosen token.
+    pending: Option<PendingValue>,
+}
+
+/// Name of the per-value confidence method, reported with the scores so
+/// callers can calibrate thresholds per method.
+pub const VALUE_CONFIDENCE_METHOD: &str = "min_token_prob";
+
+/// The model's raw distribution at one step inside a value.
+struct PendingValue {
+    pointer: String,
+    /// Unmasked logits, as the model produced them.
+    logits: Vec<f32>,
+    max: f32,
+    /// Sum of `exp(logit - max)` over every finite logit.
+    sum: f64,
+}
+
+impl PendingValue {
+    fn capture(pointer: String, logits: &[f32]) -> Option<Self> {
+        let max = logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+        if !max.is_finite() {
+            return None;
+        }
+        let sum: f64 = logits.iter().filter(|l| l.is_finite()).map(|&l| ((l - max) as f64).exp()).sum();
+        (sum > 0.0).then(|| Self { pointer, logits: logits.to_vec(), max, sum })
+    }
+
+    /// The model's probability of `token` at this step (0 if unknown).
+    fn prob(&self, token: u32) -> f32 {
+        match self.logits.get(token as usize) {
+            Some(&l) if l.is_finite() => (((l - self.max) as f64).exp() / self.sum) as f32,
+            _ => 0.0,
+        }
+    }
 }
 
 /// A path where the constraint overrode the model.
@@ -329,7 +376,16 @@ impl Guide<Matcher> {
         if max_tokens < needed {
             return Err(GuideError::BudgetTooSmall { max_tokens, needed });
         }
-        Ok(Self { index, state, remaining: max_tokens, endgame, forced: 0, confidence: Default::default() })
+        Ok(Self {
+            index,
+            state,
+            remaining: max_tokens,
+            endgame,
+            forced: 0,
+            confidence: Default::default(),
+            values: Default::default(),
+            pending: None,
+        })
     }
 }
 
@@ -337,6 +393,12 @@ impl<C: Constraint> Guide<C> {
     /// Masks `logits` in place: disallowed tokens become `-inf`.
     pub fn mask_logits(&mut self, logits: &mut [f32]) -> Step {
         let eos = self.index.eos as usize;
+        self.pending = None;
+        // Inside a value: keep the model's own distribution (before any
+        // masking, forced or free) so the chosen token can be scored.
+        if !self.state.is_closed() && self.state.writing_value() {
+            self.pending = PendingValue::capture(self.state.pointer(), logits);
+        }
         // Closed: only end of sequence.
         if self.state.is_closed() {
             for (i, l) in logits.iter_mut().enumerate() {
@@ -437,7 +499,23 @@ impl<C: Constraint> Guide<C> {
             .into_iter()
             .map(|l| serde_json::json!({ "path": l.path, "allowed_mass": l.allowed_mass }))
             .collect();
-        serde_json::json!({ "structured": { "low_confidence": low, "forced_tokens": self.forced } })
+        let values: serde_json::Map<String, serde_json::Value> =
+            self.values.iter().map(|(p, &c)| (p.clone(), serde_json::json!(c))).collect();
+        let overall = self.values.values().copied().reduce(f32::min);
+        serde_json::json!({ "structured": {
+            "low_confidence": low,
+            "forced_tokens": self.forced,
+            "confidence": values,
+            "confidence_method": VALUE_CONFIDENCE_METHOD,
+            "overall_confidence": overall,
+        } })
+    }
+
+    /// Per leaf value, keyed by JSON Pointer: the lowest probability the
+    /// model gave to a token written in that value (method
+    /// [`VALUE_CONFIDENCE_METHOD`]). Every value written is present.
+    pub fn value_confidence(&self) -> &std::collections::BTreeMap<String, f32> {
+        &self.values
     }
 
     /// Paths where the model put less than `threshold` of its probability
@@ -463,6 +541,21 @@ impl<C: Constraint> Guide<C> {
             self.forced += 1;
         }
         self.remaining = self.remaining.saturating_sub(1);
+        if let Some(p) = self.pending.take() {
+            // Score the token only if it starts inside the value: a token
+            // that ends a number (`,` or `}` after `50`) is structure.
+            let in_value = self
+                .index
+                .token_bytes(token)
+                .and_then(|b| b.first())
+                .and_then(|&b| self.state.advance(&[b]))
+                .is_some_and(|s| s.writing_value());
+            if in_value {
+                let prob = p.prob(token);
+                let e = self.values.entry(p.pointer).or_insert(1.0);
+                *e = e.min(prob);
+            }
+        }
         if token == self.index.eos {
             return if self.state.is_complete() { Ok(true) } else { Err("EOS before the output was complete") };
         }
