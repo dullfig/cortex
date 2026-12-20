@@ -640,9 +640,10 @@ pub struct GpuDevice {
     /// allocation: GpuFloatLinear weights, GpuBlock norm + bias
     /// weights, RoPE cos/sin tables, LM head weights, final norm
     /// weight. All allocations made via `allocate_static` so heap
-    /// drop emits no leak warning at process exit. Default capacity
-    /// 7 GB (covers Qwen 3B's ~6 GB at packed f16 with slack);
-    /// tunable via CORTEX_VRAM_HEAP_WEIGHTS_MB.
+    /// drop emits no leak warning at process exit. Capacity: the
+    /// loader's estimate of the model's GPU weights plus slack
+    /// (`weights_heap_mb`); without a model, the smaller of 7 GB and
+    /// half the budget. CORTEX_VRAM_HEAP_WEIGHTS_MB overrides.
     pub weights_heap: Arc<::vram_heap::VramHeap>,
     /// Host-visible readback heap. Use for staging buffers that
     /// receive `copy_buffer_to_buffer` destinations and then get
@@ -688,6 +689,19 @@ impl VramHeapId {
     }
 }
 
+/// Weights-heap size in MB. With the model's GPU weight bytes known: those
+/// plus 3% and 128 MB of slack (alignment padding, small buffers the
+/// estimate rounds). Without: the smaller of 7 GB (the old fixed size,
+/// enough for Qwen 3B in f16) and half the VRAM budget, so device-only
+/// callers (tests) still start on an 8 GB card.
+pub(crate) fn weights_heap_mb(weights_bytes: Option<u64>, total_mb: u64) -> u64 {
+    const MB: u64 = 1024 * 1024;
+    match weights_bytes {
+        Some(b) => (b + b * 3 / 100).div_ceil(MB) + 128,
+        None => 7168.min(total_mb / 2).max(128),
+    }
+}
+
 impl GpuDevice {
     /// Try to create a GPU device with all pipelines compiled.
     /// Returns `None` if no usable adapter is found.
@@ -704,6 +718,15 @@ impl GpuDevice {
     /// on that warm device. Set `CORTEX_PROBE_NO_MEASURE=1` to skip the
     /// few-seconds measure pass on ephemeral cold starts.
     pub fn try_new() -> Option<Self> {
+        Self::try_new_for_weights(None)
+    }
+
+    /// [`Self::try_new`], with the weights heap sized for a model whose
+    /// GPU-resident weights take `weights_bytes` (see
+    /// `loader::estimate_gpu_weight_bytes`). `None` keeps the default:
+    /// the smaller of 7 GB and half the VRAM budget.
+    /// `CORTEX_VRAM_HEAP_WEIGHTS_MB` overrides both.
+    pub fn try_new_for_weights(weights_bytes: Option<u64>) -> Option<Self> {
         let hint = device_probe::WorkloadHint::BandwidthBound;
         let sel = if std::env::var("CORTEX_PROBE_NO_MEASURE").as_deref() == Ok("1") {
             device_probe::select_best(hint)
@@ -717,7 +740,7 @@ impl GpuDevice {
                 return None;
             }
         };
-        Self::from_selection(sel)
+        Self::from_selection_for_weights(sel, weights_bytes)
     }
 
     /// Build a `GpuDevice` on a device-probe [`device_probe::Selection`] —
@@ -726,6 +749,12 @@ impl GpuDevice {
     /// (fed by the profile's authoritative `vram_total_bytes`), the five
     /// vram-heaps, the compiled pipelines, and the params pool.
     pub fn from_selection(sel: device_probe::Selection) -> Option<Self> {
+        Self::from_selection_for_weights(sel, None)
+    }
+
+    /// [`Self::from_selection`], with the weights heap sized for
+    /// `weights_bytes` of GPU-resident weights (`None`: the default).
+    pub fn from_selection_for_weights(sel: device_probe::Selection, weights_bytes: Option<u64>) -> Option<Self> {
         let device_probe::Selection { profile, device, queue } = sel;
 
         // Log the WHOLE profile at startup (device-probe CLAUDE.md
@@ -823,16 +852,20 @@ impl GpuDevice {
         // per-cache heaps (gpu_kv / polar_kv) that come and go with
         // the cache pool.
         //
-        // Phase G note (weights): sized for Qwen 3B-class models
-        // (~6 GB at packed f16) with ~1 GB slack; model size isn't
-        // known at device init, so this stays env-driven rather than
-        // derived. Set CORTEX_VRAM_HEAP_WEIGHTS_MB smaller for
-        // TinyLlama-class models or bigger for 7B+.
+        // Weights heap: sized from the model when the loader passes its
+        // estimate (`loader::estimate_gpu_weight_bytes`); otherwise the
+        // smaller of 7 GB and half the budget. CORTEX_VRAM_HEAP_WEIGHTS_MB
+        // overrides either.
+        //
+        // Sized from the model when the loader knows it: a fixed 7 GB
+        // ran an 8 GB card out of memory at startup (the desktop already
+        // held ~0.9 GB), whatever model was loaded.
+        let total_mb = vram_budget.total() / (1024 * 1024);
         let heap_weights_mb: u64 = std::env::var("CORTEX_VRAM_HEAP_WEIGHTS_MB")
-            .ok().and_then(|s| s.parse().ok()).unwrap_or(7168);
+            .ok().and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| weights_heap_mb(weights_bytes, total_mb));
         let heap_readback_mb: u64 = std::env::var("CORTEX_VRAM_HEAP_READBACK_MB")
             .ok().and_then(|s| s.parse().ok()).unwrap_or(256);
-        let total_mb = vram_budget.total() / (1024 * 1024);
         let headroom_mb = total_mb.saturating_sub(heap_weights_mb);
         let derived = |frac_of: u64, floor: u64, cap: u64| frac_of.clamp(floor, cap);
         let heap_a_mb: u64 = std::env::var("CORTEX_VRAM_HEAP_A_MB")
@@ -1150,6 +1183,34 @@ mod tests {
     #[test]
     fn gpu_device_creation() {
         let Some(_gpu) = GpuDevice::try_new() else { return };
+    }
+
+    #[test]
+    fn weights_heap_follows_the_model_or_the_card() {
+        const MB: u64 = 1024 * 1024;
+        // Known model: its bytes + 3% + 128 MB.
+        assert_eq!(weights_heap_mb(Some(1000 * MB), 8192), 1030 + 128);
+        // Unknown: half the card, capped at the old 7 GB.
+        assert_eq!(weights_heap_mb(None, 8192), 4096);
+        assert_eq!(weights_heap_mb(None, 24576), 7168);
+        assert_eq!(weights_heap_mb(None, 100), 128);
+    }
+
+    /// The estimate must cover what a real model actually puts in the
+    /// weights heap (loader layers + the engine's norms, head and RoPE
+    /// tables), without wasting much. Needs `models/` and a GPU.
+    #[test]
+    fn weight_estimate_covers_a_real_model() {
+        let path = format!("{}/../models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf", env!("CARGO_MANIFEST_DIR"));
+        let Ok(gguf) = crate::gguf::GgufFile::open(&path) else { return };
+        let estimate = crate::loader::estimate_gpu_weight_bytes(&gguf);
+        let Ok(loaded) = crate::loader::load_model(&path) else { panic!("load failed") };
+        let Some(gpu) = loaded.gpu.clone() else { return };
+        let _engine = crate::layers::gpu_engine::GpuEngine::with_max_seq(loaded.model, gpu.clone(), 32768);
+        let used = gpu.weights_heap.stats().used_size;
+        eprintln!("weights heap: estimate {} MB, used {} MB", estimate >> 20, used >> 20);
+        assert!(estimate >= used, "estimate {estimate} < used {used}");
+        assert!(estimate <= used + used / 5 + 160 * 1024 * 1024, "estimate {estimate} far above used {used}");
     }
 
     #[test]

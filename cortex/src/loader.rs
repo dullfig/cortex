@@ -183,6 +183,52 @@ fn build_linear(tensor: crate::tensor::FloatTensor, ctx: &LoadCtx) -> Box<dyn Li
     Box::new(FloatLinear::from_float_tensor(tensor))
 }
 
+/// Room for the RoPE cos/sin tables in the weights heap. They are sized
+/// by the serving context (`GpuEngine::with_max_seq`), not by the file;
+/// this covers 128K positions at head_dim 256.
+const ROPE_TABLES_ALLOWANCE: u64 = 128 * 1024 * 1024;
+
+/// Bytes the model's weights will take in the GPU weights heap, from the
+/// GGUF's tensor directory alone (nothing is read or allocated):
+/// - 2-D block matrices: packed size when they stay quantized on the GPU
+///   (Q4_K, Q6_K, Q8_0, unless `CORTEX_GPU_WEIGHTS=f16`), else f16;
+/// - the output head, `output.weight` or the tied embedding: f16;
+/// - 1-D tensors in the blocks and the final norm (norms, biases): f32;
+/// - a fixed allowance for the RoPE tables.
+///
+/// The token embedding stays on the CPU unless tied. Over-counting is
+/// harmless (a little unused VRAM); under-counting fails the load.
+pub fn estimate_gpu_weight_bytes(gguf: &GgufFile) -> u64 {
+    let quant = gpu_quant_enabled();
+    let mut total = ROPE_TABLES_ALLOWANCE;
+    let mut head_seen = false;
+    for (name, info) in gguf.tensors() {
+        let n = info.n_elements;
+        let bytes = if name == "output.weight" {
+            head_seen = true;
+            n * 2
+        } else if name == "output_norm.weight" || (name.starts_with("blk.") && info.shape.len() < 2) {
+            n * 4
+        } else if name.starts_with("blk.") && info.shape.len() == 2 {
+            let packed = if quant {
+                crate::ops::gpu_quant::packed_bytes(info.ggml_type, info.shape[0], info.shape[1])
+            } else {
+                None
+            };
+            packed.map_or(n * 2, |b| b as u64)
+        } else {
+            0
+        };
+        total = total.saturating_add(bytes);
+    }
+    if !head_seen {
+        if let Some(e) = gguf.tensor_info("token_embd.weight") {
+            total = total.saturating_add(e.n_elements * 2);
+        }
+    }
+    total
+}
+
 /// Review #18: the RoPE layout is a property of the architecture — what
 /// llama.cpp calls `LLAMA_ROPE_TYPE_NORM` (adjacent pairs, "interleaved")
 /// versus `LLAMA_ROPE_TYPE_NEOX` (first half / second half, "halved") —
@@ -262,9 +308,14 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
     let gguf = GgufFile::open(path)?;
 
     // If a discrete GPU is present, stand up a shared GpuDevice so
-    // float weights can be uploaded once and stay resident.
+    // float weights can be uploaded once and stay resident, with its
+    // weights heap sized for this model.
     #[cfg(feature = "gpu")]
-    let gpu = compute::detect_gpu_device();
+    let gpu = {
+        let weights = estimate_gpu_weight_bytes(&gguf);
+        info!(weights_mb = weights / (1024 * 1024), "estimated GPU-resident weight size");
+        compute::detect_gpu_device_for_weights(Some(weights))
+    };
     #[cfg(feature = "gpu")]
     if gpu.is_some() {
         eprintln!("  [boot] Resident-weights runtime: enabled (GpuFloatLinear)");

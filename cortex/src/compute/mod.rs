@@ -15,6 +15,13 @@ pub mod wgpu_backend;
 /// One `Arc<GpuDevice>` is shared across all GPU-resident layers in a model.
 #[cfg(feature = "gpu")]
 pub fn detect_gpu_device() -> Option<std::sync::Arc<wgpu_backend::GpuDevice>> {
+    detect_gpu_device_for_weights(None)
+}
+
+/// [`detect_gpu_device`], with the weights heap sized for a model whose
+/// GPU-resident weights take `weights_bytes` (`None`: the default size).
+#[cfg(feature = "gpu")]
+pub fn detect_gpu_device_for_weights(weights_bytes: Option<u64>) -> Option<std::sync::Arc<wgpu_backend::GpuDevice>> {
     let has_discrete = device::HardwareInfo::detect()
         .gpus
         .iter()
@@ -23,7 +30,7 @@ pub fn detect_gpu_device() -> Option<std::sync::Arc<wgpu_backend::GpuDevice>> {
         tracing::info!("no discrete GPU; cortex requires a discrete GPU adapter");
         return None;
     }
-    wgpu_backend::GpuDevice::try_new().map(std::sync::Arc::new)
+    wgpu_backend::GpuDevice::try_new_for_weights(weights_bytes).map(std::sync::Arc::new)
 }
 
 #[cfg(not(feature = "gpu"))]
