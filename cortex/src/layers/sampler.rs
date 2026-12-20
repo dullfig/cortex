@@ -131,10 +131,12 @@ impl Sampler {
         // 1. Apply temperature
         let mut scaled: Vec<f32> = logits.iter().map(|&l| l / self.config.temperature).collect();
 
-        // Review #3: non-finite logits (NaN/inf from bad weights or an
-        // upstream overflow) must never reach softmax/sort. Degrade to
-        // argmax, which is NaN-safe.
-        if scaled.iter().any(|v| !v.is_finite()) {
+        // Review #3: NaN / +inf logits (bad weights or an upstream
+        // overflow) must never reach softmax/sort. Degrade to argmax, which
+        // is NaN-safe. -inf is NOT corruption: it is how a mask (structured
+        // output) excludes a token, and softmax gives it probability 0. Only
+        // degrade if nothing finite is left to sample from.
+        if scaled.iter().any(|v| v.is_nan() || *v == f32::INFINITY) || !scaled.iter().any(|v| v.is_finite()) {
             let token = argmax(logits) as u32;
             self.record_token(token);
             return token;
@@ -344,6 +346,31 @@ mod review3_tests {
 
     fn cfg(temperature: f32) -> SamplerConfig {
         SamplerConfig { temperature, top_k: 40, top_p: 0.95, ..Default::default() }
+    }
+
+    /// Structured output masks forbidden tokens with -inf. That is an
+    /// exclusion (probability 0), not corruption: sampling must stay random
+    /// among the allowed tokens. (A blanket "any non-finite -> argmax" made
+    /// every constrained generation greedy.)
+    #[test]
+    fn neg_infinity_masks_exclude_but_keep_sampling() {
+        let mut logits = vec![f32::NEG_INFINITY; 1000];
+        for t in [3usize, 500, 777] {
+            logits[t] = 1.0;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut s = Sampler::new(cfg(1.0), 7);
+        for _ in 0..200 {
+            let t = s.sample(&logits) as usize;
+            assert!([3, 500, 777].contains(&t), "sampled a masked token {t}");
+            seen.insert(t);
+        }
+        assert_eq!(seen.len(), 3, "sampling among allowed tokens must stay random");
+        // NaN / +inf are still corruption: argmax fallback.
+        let mut bad = vec![0.0f32; 4];
+        bad[1] = f32::NAN;
+        bad[2] = 5.0;
+        assert_eq!(Sampler::new(cfg(1.0), 1).sample(&bad), 2);
     }
 
     #[test]

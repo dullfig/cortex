@@ -20,6 +20,8 @@ use super::schema::{Node, Prop};
 pub const MAX_WS_RUN: u16 = 32;
 /// Longest number, in characters.
 pub const MAX_NUMBER_LEN: u16 = 32;
+/// Most digits in an integer (18 always fits an i64).
+pub const MAX_INTEGER_DIGITS: u16 = 18;
 /// Upper bound on alternative stacks kept at once.
 pub const MAX_ALTERNATIVES: usize = 64;
 
@@ -28,6 +30,36 @@ enum Esc {
     None,
     Backslash,
     Hex(u8),
+}
+
+/// Strict UTF-8 inside strings (RFC 3629): continuation bytes still
+/// needed, and the allowed range of the next one (overlongs, surrogates and
+/// code points above U+10FFFF are rejected, as Rust's `str::from_utf8` does).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Utf8 {
+    need: u8,
+    lo: u8,
+    hi: u8,
+}
+
+impl Utf8 {
+    const NONE: Utf8 = Utf8 { need: 0, lo: 0x80, hi: 0xBF };
+
+    /// The state after a lead byte >= 0x80, or `None` if it cannot start a
+    /// character.
+    fn lead(b: u8) -> Option<Utf8> {
+        let (need, lo, hi) = match b {
+            0xC2..=0xDF => (1, 0x80, 0xBF),
+            0xE0 => (2, 0xA0, 0xBF),
+            0xE1..=0xEC | 0xEE..=0xEF => (2, 0x80, 0xBF),
+            0xED => (2, 0x80, 0x9F),
+            0xF0 => (3, 0x90, 0xBF),
+            0xF1..=0xF3 => (3, 0x80, 0xBF),
+            0xF4 => (3, 0x80, 0x8F),
+            _ => return None,
+        };
+        Some(Utf8 { need, lo, hi })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -110,9 +142,10 @@ enum ArrPh {
 enum Frame {
     /// A value is expected next.
     Value(Arc<Node>),
-    Str { max: Option<usize>, count: usize, esc: Esc },
+    Str { max: Option<usize>, count: usize, esc: Esc, utf8: Utf8 },
     Lit { cands: Vec<Arc<[u8]>>, pos: usize },
-    Num { integer: bool, st: NumSt, len: u16 },
+    /// `len` counts characters; `neg` = a leading minus (not a digit).
+    Num { integer: bool, st: NumSt, len: u16, neg: bool },
     Obj { kind: ObjKind, ph: ObjPh },
     Arr { items: Arc<Node>, min: usize, max: Option<usize>, count: usize, ph: ArrPh },
 }
@@ -182,8 +215,23 @@ fn is_ws(b: u8) -> bool {
 }
 
 /// Consume whitespace at a position that allows it.
-fn take_ws(mut s: Stack, out: &mut Vec<Stack>) {
-    if s.ws < MAX_WS_RUN {
+/// Bit of `Stack::ws` set once the current whitespace run has a newline.
+const WS_NEWLINE: u16 = 0x8000;
+
+/// Consume whitespace at a position that allows it. A run holds at most
+/// one newline (pretty-printing needs one; blank lines are padding) and no
+/// carriage return, and at most MAX_WS_RUN characters.
+fn take_ws(mut s: Stack, b: u8, out: &mut Vec<Stack>) {
+    if b == 0x0D {
+        return;
+    }
+    if b == 0x0A {
+        if s.ws & WS_NEWLINE != 0 {
+            return;
+        }
+        s.ws |= WS_NEWLINE;
+    }
+    if s.ws & !WS_NEWLINE < MAX_WS_RUN {
         s.ws += 1;
         out.push(s);
     }
@@ -194,14 +242,18 @@ fn step(mut s: Stack, b: u8, out: &mut Vec<Stack>) {
     let Some(top) = s.frames.last().cloned() else {
         // Document complete: only trailing whitespace.
         if ws {
-            take_ws(s, out);
+            take_ws(s, b, out);
         }
         return;
     };
     match top {
         Frame::Value(node) => {
             if ws {
-                return take_ws(s, out);
+                // No whitespace before the document itself starts.
+                if s.frames.len() == 1 {
+                    return;
+                }
+                return take_ws(s, b, out);
             }
             s.frames.pop();
             s.ws = 0;
@@ -227,7 +279,7 @@ fn start_value(mut s: Stack, node: &Arc<Node>, b: u8, out: &mut Vec<Stack>) {
                 out.push(s);
             }
             b'"' => {
-                s.frames.push(Frame::Str { max: None, count: 0, esc: Esc::None });
+                s.frames.push(Frame::Str { max: None, count: 0, esc: Esc::None, utf8: Utf8::NONE });
                 out.push(s);
             }
             b'-' | b'0'..=b'9' => num_start(s, false, b, out),
@@ -257,7 +309,7 @@ fn start_value(mut s: Stack, node: &Arc<Node>, b: u8, out: &mut Vec<Stack>) {
         }
         Node::String { max_len } => {
             if b == b'"' {
-                s.frames.push(Frame::Str { max: *max_len, count: 0, esc: Esc::None });
+                s.frames.push(Frame::Str { max: *max_len, count: 0, esc: Esc::None, utf8: Utf8::NONE });
                 out.push(s);
             }
         }
@@ -302,8 +354,16 @@ fn top_mut(s: &mut Stack) -> &mut Frame {
 
 fn str_feed(mut s: Stack, b: u8, out: &mut Vec<Stack>) {
     s.ws = 0;
-    let Frame::Str { max, count, esc } = top_mut(&mut s) else { unreachable!() };
+    let Frame::Str { max, count, esc, utf8 } = top_mut(&mut s) else { unreachable!() };
     let room = |count: usize| max.is_none_or(|m| count < m);
+    // Inside a multi-byte character: only its continuation bytes.
+    if utf8.need > 0 {
+        if b < utf8.lo || b > utf8.hi {
+            return;
+        }
+        *utf8 = if utf8.need == 1 { Utf8::NONE } else { Utf8 { need: utf8.need - 1, lo: 0x80, hi: 0xBF } };
+        return out.push(s);
+    }
     match *esc {
         Esc::None => match b {
             b'"' => return out.push(child_done(s)),
@@ -315,14 +375,20 @@ fn str_feed(mut s: Stack, b: u8, out: &mut Vec<Stack>) {
                 *esc = Esc::Backslash;
             }
             0x00..=0x1F => return,
-            _ => {
-                // Count characters, not bytes: UTF-8 continuation bytes are free.
-                if b & 0xC0 != 0x80 {
-                    if !room(*count) {
-                        return;
-                    }
-                    *count += 1;
+            0x20..=0x7F => {
+                if !room(*count) {
+                    return;
                 }
+                *count += 1;
+            }
+            _ => {
+                // A multi-byte character counts once, at its lead byte.
+                let Some(u) = Utf8::lead(b) else { return };
+                if !room(*count) {
+                    return;
+                }
+                *count += 1;
+                *utf8 = u;
             }
         },
         Esc::Backslash => match b {
@@ -367,21 +433,26 @@ fn lit_feed(mut s: Stack, b: u8, out: &mut Vec<Stack>) {
 }
 
 fn num_start(mut s: Stack, integer: bool, b: u8, out: &mut Vec<Stack>) {
-    s.frames.push(Frame::Num { integer, st: NumSt::Start, len: 0 });
+    s.frames.push(Frame::Num { integer, st: NumSt::Start, len: 0, neg: false });
     num_feed(s, b, out);
 }
 
 fn num_feed(mut s: Stack, b: u8, out: &mut Vec<Stack>) {
-    let Some(Frame::Num { integer, st, len }) = s.frames.last().cloned() else { unreachable!() };
+    let Some(Frame::Num { integer, st, len, neg }) = s.frames.last().cloned() else { unreachable!() };
     if st.is_final() {
         // The number may end; the byte goes to the parent.
         step(child_done(s.clone()), b, out);
     }
     if let Some(n) = st.next(b, integer) {
         // Never enter a state that cannot be finished within the bound.
-        if len + 1 + n.to_final() <= MAX_NUMBER_LEN {
+        // Integers must fit in 64 bits: at most 18 digits (plus a sign), so
+        // ERP columns and JSON parsers never see an overflow.
+        let sign = u16::from(neg || (st == NumSt::Start && b == b'-'));
+        let limit = if integer { MAX_INTEGER_DIGITS + sign } else { MAX_NUMBER_LEN };
+        if len + 1 + n.to_final() <= limit {
             s.ws = 0;
-            *top_mut(&mut s) = Frame::Num { integer, st: n, len: len + 1 };
+            let neg = neg || (st == NumSt::Start && b == b'-');
+            *top_mut(&mut s) = Frame::Num { integer, st: n, len: len + 1, neg };
             out.push(s);
         }
     }
@@ -422,7 +493,7 @@ fn obj_feed(mut s: Stack, kind: ObjKind, ph: ObjPh, b: u8, out: &mut Vec<Stack>)
         *top_mut(s) = Frame::Obj { kind, ph };
     };
     match ph {
-        ObjPh::Start | ObjPh::AfterComma | ObjPh::AfterValue | ObjPh::AfterKey if ws => take_ws(s, out),
+        ObjPh::Start | ObjPh::AfterComma | ObjPh::AfterValue | ObjPh::AfterKey if ws => take_ws(s, b, out),
         ObjPh::Start | ObjPh::AfterComma => {
             if b == b'}' && ph == ObjPh::Start && can_close {
                 s.ws = 0;
@@ -436,7 +507,7 @@ fn obj_feed(mut s: Stack, kind: ObjKind, ph: ObjPh, b: u8, out: &mut Vec<Stack>)
                     }
                     ObjKind::Free { .. } => {
                         set(&mut s, kind, ObjPh::KeyStr);
-                        s.frames.push(Frame::Str { max: None, count: 0, esc: Esc::None });
+                        s.frames.push(Frame::Str { max: None, count: 0, esc: Esc::None, utf8: Utf8::NONE });
                         out.push(s);
                     }
                 }
@@ -498,7 +569,7 @@ fn arr_feed(
     let ws = is_ws(b);
     let room = max.is_none_or(|m| count < m);
     match ph {
-        ArrPh::Start | ArrPh::AfterComma | ArrPh::AfterItem if ws => take_ws(s, out),
+        ArrPh::Start | ArrPh::AfterComma | ArrPh::AfterItem if ws => take_ws(s, b, out),
         ArrPh::Start | ArrPh::AfterComma => {
             if b == b']' && ph == ArrPh::Start && min == 0 {
                 s.ws = 0;
@@ -520,5 +591,263 @@ fn arr_feed(
             }
         }
         ArrPh::Item => unreachable!("an item frame is on top in this phase"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shortest completion (budget-aware closing)
+// ---------------------------------------------------------------------------
+
+/// The shortest bytes that form a complete value for `node`.
+pub fn shortest_value(node: &Node) -> Vec<u8> {
+    match node {
+        Node::Any | Node::Number { .. } => b"0".to_vec(),
+        Node::Object { props } => {
+            let mut v = b"{".to_vec();
+            let mut first = true;
+            for p in props.iter().filter(|p| p.required) {
+                if !first {
+                    v.push(b',');
+                }
+                first = false;
+                push_prop(&mut v, p);
+            }
+            v.push(b'}');
+            v
+        }
+        Node::FreeObject { .. } => b"{}".to_vec(),
+        Node::Array { items, min, .. } => {
+            let item = shortest_value(items);
+            let mut v = b"[".to_vec();
+            for i in 0..*min {
+                if i > 0 {
+                    v.push(b',');
+                }
+                v.extend_from_slice(&item);
+            }
+            v.push(b']');
+            v
+        }
+        Node::String { .. } => b"\"\"".to_vec(),
+        Node::Boolean => b"true".to_vec(),
+        Node::Null => b"null".to_vec(),
+        Node::Literals(c) => c.iter().min_by_key(|c| c.len()).map(|c| c.to_vec()).unwrap_or_default(),
+        Node::AnyOf(alts) => alts.iter().map(|a| shortest_value(a)).min_by_key(Vec::len).unwrap_or_default(),
+    }
+}
+
+/// `"key":value` with the shortest value.
+fn push_prop(v: &mut Vec<u8>, p: &Prop) {
+    v.push(b'"');
+    v.extend_from_slice(&p.key_tail);
+    v.push(b':');
+    v.extend_from_slice(&shortest_value(&p.node));
+}
+
+/// `,"k":v` for every required property from `from`, then `}`.
+fn close_schema_obj(props: &[Prop], from: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    for p in props[from.min(props.len())..].iter().filter(|p| p.required) {
+        v.push(b',');
+        push_prop(&mut v, p);
+    }
+    v.push(b'}');
+    v
+}
+
+/// Bytes that close one frame, assuming any child above it is closed.
+fn close_frame(f: &Frame) -> Vec<u8> {
+    match f {
+        Frame::Value(node) => shortest_value(node),
+        Frame::Str { utf8, .. } if utf8.need > 0 => {
+            // Finish the character with the smallest valid continuation.
+            let mut v = vec![utf8.lo];
+            v.extend(std::iter::repeat_n(0x80u8, utf8.need as usize - 1));
+            v.push(b'"');
+            v
+        }
+        Frame::Str { esc, .. } => match esc {
+            Esc::None => b"\"".to_vec(),
+            Esc::Backslash => b"n\"".to_vec(),
+            Esc::Hex(n) => {
+                let mut v = vec![b'0'; *n as usize];
+                v.push(b'"');
+                v
+            }
+        },
+        Frame::Lit { cands, pos } => {
+            if cands.iter().any(|c| c.len() == *pos) {
+                Vec::new()
+            } else {
+                cands.iter().filter(|c| c.len() > *pos).min_by_key(|c| c.len()).map(|c| c[*pos..].to_vec()).unwrap_or_default()
+            }
+        }
+        Frame::Num { st, .. } => if st.is_final() { Vec::new() } else { b"0".to_vec() },
+        Frame::Obj { kind, ph } => match kind {
+            ObjKind::Free { .. } => match ph {
+                ObjPh::Start | ObjPh::AfterValue | ObjPh::Value => b"}".to_vec(),
+                ObjPh::AfterComma => b"\"\":0}".to_vec(),
+                ObjPh::AfterKey | ObjPh::KeyStr => b":0}".to_vec(),
+                ObjPh::Key { .. } => unreachable!("free objects match keys with a Str frame"),
+            },
+            ObjKind::Schema { node, next, chosen } => {
+                let props = schema_props(node);
+                match ph {
+                    ObjPh::Start => {
+                        let mut v = close_schema_obj(props, *next);
+                        if v.first() == Some(&b',') {
+                            v.remove(0);
+                        }
+                        v
+                    }
+                    ObjPh::AfterValue | ObjPh::Value => close_schema_obj(props, *next),
+                    ObjPh::AfterComma => {
+                        // A key must follow: the first required one if any
+                        // remain (optional ones before it may be skipped),
+                        // else the next optional one.
+                        let i = props[*next..].iter().position(|p| p.required).map(|o| next + o).unwrap_or(*next);
+                        let mut v = Vec::new();
+                        push_prop(&mut v, &props[i]);
+                        v.extend(close_schema_obj(props, i + 1));
+                        v
+                    }
+                    ObjPh::Key { cands, pos } => {
+                        let i = cands.iter().copied().find(|&i| props[i].required).unwrap_or(cands[0]);
+                        let mut v = props[i].key_tail[*pos..].to_vec();
+                        v.push(b':');
+                        v.extend(shortest_value(&props[i].node));
+                        v.extend(close_schema_obj(props, i + 1));
+                        v
+                    }
+                    ObjPh::AfterKey => {
+                        let mut v = b":".to_vec();
+                        v.extend(shortest_value(&props[*chosen].node));
+                        v.extend(close_schema_obj(props, *next));
+                        v
+                    }
+                    ObjPh::KeyStr => unreachable!("schema objects match keys in ObjPh::Key"),
+                }
+            }
+        },
+        Frame::Arr { items, min, count, ph, .. } => {
+            let item = shortest_value(items);
+            let more = |have: usize| -> Vec<u8> {
+                let mut v = Vec::new();
+                for _ in have..*min {
+                    v.push(b',');
+                    v.extend_from_slice(&item);
+                }
+                v.push(b']');
+                v
+            };
+            match ph {
+                ArrPh::Start => {
+                    if *min == 0 {
+                        b"]".to_vec()
+                    } else {
+                        let mut v = item.clone();
+                        v.extend(more(1));
+                        v
+                    }
+                }
+                ArrPh::AfterComma => {
+                    let mut v = item.clone();
+                    v.extend(more(count + 1));
+                    v
+                }
+                ArrPh::AfterItem => more(*count),
+                ArrPh::Item => more(count + 1),
+            }
+        }
+    }
+}
+
+impl Matcher {
+    /// The shortest bytes that complete the document from here, or `None`
+    /// if the state is already dead (cannot happen for a state returned by
+    /// [`Matcher::feed`]). Used to close the output when the token budget
+    /// is about to run out.
+    pub fn shortest_completion(&self) -> Option<Vec<u8>> {
+        let mut best: Option<Vec<u8>> = None;
+        for s in &self.alts {
+            let mut tail = Vec::new();
+            for f in s.frames.iter().rev() {
+                tail.extend(close_frame(f));
+            }
+            // Verify: a completion that does not complete is never returned.
+            let ok = Matcher { alts: vec![s.clone()] }.feed(&tail).is_some_and(|m| m.is_complete());
+            if ok && best.as_ref().is_none_or(|b| tail.len() < b.len()) {
+                best = Some(tail);
+            }
+        }
+        best
+    }
+
+    /// When every alternative is inside a string with no escape pending,
+    /// plain text (no `"`, `\`, or control bytes) keeps it there. Returns
+    /// how many more characters every alternative still accepts
+    /// (`usize::MAX` if unbounded); `None` otherwise. Lets the token mask
+    /// skip walking the tens of thousands of plain-text tokens one by one.
+    pub fn plain_string_room(&self) -> Option<usize> {
+        let mut room = usize::MAX;
+        for s in &self.alts {
+            match s.frames.last() {
+                Some(Frame::Str { max, count, esc: Esc::None, utf8 }) if utf8.need == 0 => {
+                    room = room.min(max.map_or(usize::MAX, |m| m.saturating_sub(*count)));
+                }
+                _ => return None,
+            }
+        }
+        Some(room)
+    }
+
+    /// Advance by plain string text of `chars` characters without
+    /// re-checking each byte. Only valid when [`Matcher::plain_string_room`]
+    /// returned at least `chars`.
+    pub fn advance_plain(&self, chars: usize) -> Matcher {
+        let mut m = self.clone();
+        for s in &mut m.alts {
+            s.ws = 0;
+            if let Some(Frame::Str { count, .. }) = s.frames.last_mut() {
+                *count += chars;
+            }
+        }
+        m
+    }
+}
+
+impl Matcher {
+    /// The document is finished and nothing but trailing whitespace may
+    /// follow (unlike a top-level number, which could still grow).
+    pub fn is_closed(&self) -> bool {
+        self.alts.iter().any(|s| s.frames.is_empty())
+    }
+}
+
+/// The longest shortest-value anywhere in a schema: a bound on how much
+/// one opened value can add to the shortest completion.
+pub fn max_shortest_value(node: &Node) -> usize {
+    let own = shortest_value(node).len();
+    let child = match node {
+        Node::Object { props } => props.iter().map(|p| max_shortest_value(&p.node) + p.key_tail.len() + 3).max().unwrap_or(0),
+        Node::FreeObject { values } => max_shortest_value(values) + 4,
+        Node::Array { items, .. } => max_shortest_value(items) + 1,
+        Node::AnyOf(alts) => alts.iter().map(|a| max_shortest_value(a)).max().unwrap_or(0),
+        _ => 0,
+    };
+    own.max(child)
+}
+
+impl Matcher {
+    /// Length of [`Matcher::shortest_completion`] without re-verifying it:
+    /// cheap enough to evaluate for many candidate tokens per step. The
+    /// verified version is the one used to actually close the output (and
+    /// the tests check every reachable state's completion verifies).
+    pub fn completion_len(&self) -> usize {
+        self.alts
+            .iter()
+            .map(|s| s.frames.iter().map(|f| close_frame(f).len()).sum::<usize>())
+            .min()
+            .unwrap_or(0)
     }
 }

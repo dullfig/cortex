@@ -9,9 +9,11 @@
 //! Object properties are emitted in schema order; optional properties may
 //! be skipped, extra properties are never allowed.
 
+pub mod guide;
 pub mod matcher;
 pub mod schema;
 
+pub use guide::{Constraint, Guide, GuideError, Step, TokenIndex};
 pub use matcher::Matcher;
 pub use schema::{compile, json_object, Node, SchemaError};
 
