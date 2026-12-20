@@ -1,65 +1,29 @@
 # cortex — Status Board
 
-**Last updated:** 2026-09-08
+**Last updated:** 2026-12-20
 
-> **Milestone banner (read first).** cortex is now a **float-only,
-> Qwen-class GPU transformer inference substrate** (Q4_K_M / F16 / BF16 /
-> F32) on wgpu→Vulkan. The ternary/BitNet path was **un-merged 2026-05-29**
-> to the sibling `ternary-rs` crate (tag `bitnet-archive-2026-05-29`,
-> commit e1e2dc1) — so the CPU scalar/AVX2 kernels and BitNet GPU prefill
-> that older docs describe are **gone from this repo.**
+> **Read first.** cortex is a standalone, float-only GPU inference engine
+> on wgpu/Vulkan (Q4_K / Q6_K / Q8_0 kept quantized on the GPU; F16 / BF16 /
+> F32 and other types expanded to f16). Ternary/BitNet left for `ternary-rs`
+> on 2026-05-29 (tag `bitnet-archive-2026-05-29`). It is no longer parked:
+> since 2026-12-12 it runs Llama 3.x as well as Qwen 2.5, keeps quantized
+> weights on the GPU, and serves schema-constrained JSON with a per-value
+> confidence report. Its first named client is **MyERP** (reading RFQs and
+> POs on the shop's own machine, offline).
 >
-> **GPU-substrate milestone reached 2026-06-13** (secure deploy path,
-> Phase Q); most recent code landing is the **adversarial-review hardening
-> pass 2026-09-04..08** (`docs/adversarial-review-2026-09-02.md`: 29
-> findings; all five P0s + P1 #6/#11 closed in b2dfeb2, ed7790c, 5744f51 —
-> request data is validated at the HTTP boundary, the prefill chunker knows
-> wgpu's 65535 dispatch cap, cache allocation is fallible; then #22 revived
-> the CPU-vs-GPU parity suite, which on its first run caught **#27 — every
-> `/v1/shims/embed` / gate-shim vector since 2026-05-29 was garbage**, #28
-> f32 traced forward on garbage, #29 untied-head models panic at init; all
-> three fixed. **Shim vectors produced before 2026-09-08 are invalid.**
-> 2026-09-09: the P1 concurrency / cache-integrity cluster closed — #9
-> lock re-acquisition witnesses, #8/#20 `tokens`-vs-KV lockstep invariant,
-> #7 `gpu_gate` one-GPU-region-at-a-time admission (+ `cortex_gpu_gate_waiting`
-> gauge, the Stage-2 trigger), #12 traced-query bound, #30 reload flush.
-> 2026-09-10: the GGUF / model-load trust boundary closed — a hostile or
-> corrupt model file is always a clean `Err` from `load_model` naming the
-> field (never an abort, panic, silent wrap or first-request assert): #13–#16
-> parser bounds + checked arithmetic, #17/#19 `ModelConfig::validate` + every
-> tensor shape and norm length checked, #18 RoPE layout per architecture
-> (`rope.scaling.type` was read as the wrong type), #21 tokenizer arrays
-> validated + UTF-8 byte fallback; release profile now has
-> `overflow-checks`. 2026-09-11: **the review is closed, 31 of 31** — #23/#31
-> every per-request GPU buffer on a budgeted lane / readback span (the
-> intermittent "buffer is invalid" panic was a raw `create_buffer_init`
-> mapping the buffer it failed to allocate), #24 panics are structured
-> errors + disconnect cancels stateless/streaming/shim generation, #10
-> bigram-heap BPE + input caps, #25/#26 shim ONNX validated at PUT,
-> `max_tokens: 0` → 400, `PollFlush` guard, `kv_write` y-stride
-> (a9d39fc, a9f91f1, ac748ac, a6a25c5). Filed: #32 (cached-path cancellation is a
-> design question — see the review doc).)
-> cortex is currently **PARKED as a stable inference substrate** — per the
-> integration pin `state_of_project_2026-07-24`, "cortex is the next *code*
-> phase, not the next *project* phase"; the project foreground is the
-> mission/corpus track, which needs zero cortex. Nothing here is
-> broken-and-blocking; the memex one-shot `cache/load` defect (§4) is fixed.
+> The September adversarial review (31 of 31 closed) is recorded in
+> `docs/adversarial-review-2026-09-02.md`; shim vectors produced before
+> 2026-09-08 are invalid (#27).
 
 ## Branch & working-tree state
 
-- **Active branch: `wgpu-29`** — carries the entire post-BitNet GPU
-  substrate. **136 commits ahead of `origin/main`, 0 behind** — *not yet
-  merged to main.* Treat `wgpu-29` as the de-facto trunk for cortex code.
-- **Working tree: clean** (keep/discard resolved 2026-08-09). The 4-day-old
-  dirty tree was cleared:
-  - `MESSAGE-FROM-MEMEX.md` — committed (memex-claude inbound bug report,
-    Addendum 2026-07-15 — the §4 defect).
-  - `docs/` (11 files) — committed. Design pins **migrated 2026-07-06 from
-    the integration shared brain to their owning repo** (each shared-brain
-    copy is now a pointer-stub → "/src/cortex/docs/…"); these are the
-    canonical full copies, now tracked here.
-  - `pinky/chat.py` — committed (interactive OpenAI chat REPL test tool).
-  - `**/__pycache__/` + `*.pyc` — gitignored (junk).
+- **Trunk: `main`.** The old `wgpu-29` branch was merged into `main`;
+  changes now go through pull requests (graph-agent `boss`), the operator
+  merges.
+- Builds need the sibling crates `../vram-heap` and `../device-probe`
+  (Cargo path dependencies).
+- Model files for tests live in the git-ignored `models/`; tests that need
+  one skip when it is absent.
 
 ## Legend
 
@@ -75,8 +39,8 @@ over-mark than leave assumptions invisible to other Claude sessions.
 | `[ ]` | Next (specced, hasn't started) |
 | `[?]` | Discussed only (no spec, possibly phantom) |
 
-This board exists so integration, Bob and other RingHub agents can see what cortex actually provides today —
-not what design docs claim. The `[?]` rows are the antidote rows.
+This board exists so clients (MyERP, and any other project on the team) can
+see what cortex actually provides today, not what design docs claim. The `[?]` rows are the antidote rows.
 
 ---
 
@@ -117,10 +81,16 @@ not what design docs claim. The `[?]` rows are the antidote rows.
   path), `_advance_only` (cache_append), `_polar_traced` (retrieve).
 - [x] Source layout refactor (Phase N) — `gpu_engine.rs` → `gpu_engine/`
   module dir; `cortex-cloud/main.rs` → modules (`chat/shims/cache/api/state`).
-- [ ] **C3 packed-perf restoration** — `hidden_buf` + `scratch.projected`
-  are still f32 (reverted for the old BitNet "Option E" NaN fix). BitNet is
-  gone, so the revert is no longer load-bearing; restoring packed-f16
-  recovers a ~9% Qwen prefill regression. Not started.
+- [x] C3 packed f16 activations — `hidden_buf` + `scratch.projected` are
+  packed f16 (since 920e8be; the old "reverted to f32" note was stale).
+- [x] **Weights heap sized from the model** (PR #15, 2026-12-20) — the loader
+  estimates the GPU-resident weights from the GGUF directory
+  (`estimate_gpu_weight_bytes`) and the heap is that + 3% + 128 MB; without
+  a model, min(7 GB, half the budget). The old fixed 7 GB ran an 8 GB card
+  out of memory at startup. `CORTEX_VRAM_HEAP_WEIGHTS_MB` overrides.
+- [~] VRAM budget counts the card's total, not what is free — on a shared
+  card (desktop holding ~0.9 GB) heaps that fit the budget can still fail
+  at the driver. Asked of device-probe (capsule c-010).
 - [ ] Polar `forward_block_gpu_polar_inner` C3 port — rotate_q / derotate
   need packed variants (currently panic-guarded).
 - [?] `VK_NV_cooperative_matrix` / WMMA matmul path — the H100 ceiling;
@@ -129,10 +99,19 @@ not what design docs claim. The `[?]` rows are the antidote rows.
 
 ## 2. Quantization & weights
 
-- [x] GGUF parser — Q4_K, Q5_K, Q6_K, F16, F32, BF16 (float types only now).
+- [x] GGUF parser — F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K–Q6_K.
+- [x] **Quantized weights on the GPU** (default since 2026-12-19, PR #8) —
+  Q4_K stays as native super-blocks, Q6_K / Q8_0 as G8 (16 × i8 + f32
+  scale), bit-exact with the CPU dequant; other types f16.
+  `CORTEX_GPU_WEIGHTS=f16` forces the old f16 expansion. Llama-3.1-8B fits
+  a 12 GB card (operator's laptop). Not yet run on the 8 GB dev box (no 8B
+  file there).
+- [x] Architectures: Qwen 2.5 (0.5B, 3B) and Llama 3.x (3.2-3B, 3.1-8B),
+  checked token-for-token against llama.cpp (8/8, 2026-12-12). Others are
+  refused at load unless their RoPE layout is known; Granite, Gemma and
+  gpt-oss are not supported.
 - [x] `load_model()` → `FloatLinear` / `GpuFloatLinear` (LinearLayer trait
   kept as the single-impl seam pinkies depend on).
-- [x] Q4_K_M end-to-end on Qwen 2.5-3B — current default test model.
 - [x] PolarQuant compression — random orthogonal rotation + 3-bit polar
   angle quant; CPU + GPU paths; resident `GpuPolarKvCache`.
 - [x] **QJL residual correction on BOTH K and V** — K-side (sign-of-
@@ -204,6 +183,21 @@ not what design docs claim. The `[?]` rows are the antidote rows.
   question filed as #32: cancelling cached-path generation on client
   disconnect needs the pool entry checked out for the duration of
   generation (wait vs. 409 `shard_busy` for concurrent callers).
+- [x] **Structured output** (`response_format`: `json_object`,
+  `json_schema`) in cortex-server and cortex-local (PRs #11–#14) — the reply
+  always parses and matches the schema, even under a tight `max_tokens`;
+  unsupported schema keywords are a 400 naming the keyword. Report in
+  `cortex.structured`: `low_confidence` (values the schema forced),
+  `forced_tokens`, and a score for every leaf value keyed by JSON Pointer
+  (`confidence`, method `min_token_prob`). Scores do not catch a confidently
+  wrong model (Qwen 3B wrote quantity 0 at 0.97); a schema with a way out
+  does. See api-spec.md "Structured output".
+- [x] Chat formats: ChatML and Llama 3 headers, picked from the tokenizer's
+  control tokens (`cortex/src/chat_format.rs`); client text is always
+  encoded literally (no control-token forgery). The GGUF's own
+  `tokenizer.chat_template` is not read yet.
+- [x] `GET /chat` — built-in browser chat page (live tokens/s and time to
+  first token; reply-format panel for structured output).
 - [ ] `cortex_local::CortexLocal::complete()` over `GpuEngine` — still uses
   the slow CPU `model.generate()` path; needs the GPU-engine wrapping.
 - [?] Per-request sampling override beyond temperature (top-k/top-p/rep) —
@@ -223,8 +217,10 @@ not what design docs claim. The `[?]` rows are the antidote rows.
 - [x] **TTFT cliff: RESOLVED** — the old ~17s per-request `vkFreeMemory`
   cliff was an allocator-churn artifact; the vram-heap substrate (§1)
   eliminated it. (Old STATUS tracked this as an open `[~]` known issue.)
-- [x] Baseline bench harness under `pinky/` — Qwen 3B Q4_K_M ~21 t/s decode
-  (pre-C3-restore); healthy GPU 2271-token retrieve ~0.23s post-reboot.
+- [x] Baseline bench harness under `pinky/`. Decode, quantized GPU weights:
+  Llama-3.2-3B ~50 tok/s (operator's 12 GB card); Qwen 2.5-3B Q4_K_M
+  ~25 tok/s over a 256-token reply on an RTX 2080 Super, 8 GB (2026-12-20).
+  `pinky/e2e/llamacpp_reference.py` compares next tokens with llama.cpp.
 - [ ] Per-endpoint metrics on tokenize/detokenize/shims/models/health/retrieve.
 - [?] Continuous batching (Stage-2 scaling) — don't start until the Phase K
   meters say it's needed.
@@ -271,10 +267,10 @@ not what design docs claim. The `[?]` rows are the antidote rows.
 - `STATUS.md` (this doc) = "what does cortex provide today?" snapshot. The
   integration pin `state_of_project_2026-07-24` points cross-repo sessions
   here as cortex's code-truth authority — keep it current.
-- The migration/phase history (vram-heap A–K, L chunker, M sizing, N
-  refactor, O QJL-V, P retrieve diagnostics, Q deploy, device-probe) lives
-  in the git log on `wgpu-29` and the `## Roadmap` checklist in `CLAUDE.md`.
-- `docs/` (once committed) holds the full design pins migrated from the
-  shared brain 2026-07-06.
+- The phase history lives in the git log on `main` and the `## Roadmap`
+  checklist in `CLAUDE.md`. Promised work is tracked as features in graph.
+- `docs/` holds the design pins migrated from the shared brain 2026-07-06
+  and the plans for recent work (`plan-structured-output.md`,
+  `plan-quantized-gpu-weights.md`).
 - When a row changes state, update the row and bump `Last updated`. Re-apply
   the `[x]` diagnostic when in doubt: *which production request exercises it?*
