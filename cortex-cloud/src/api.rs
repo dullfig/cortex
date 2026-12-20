@@ -179,6 +179,12 @@ pub(crate) struct ChatResponse {
     /// no shim work happened for this completion.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<serde_json::Value>,
+    /// cortex extensions. `structured`: under `response_format`, the
+    /// values the schema forced (`low_confidence`: path + share of the
+    /// model's probability that was allowed; review these) and the tokens
+    /// the budget-aware close forced. Omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cortex: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]

@@ -11,7 +11,7 @@
 //! let response = provider.complete(&request)?;
 //! ```
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use cortex::layers::kv_cache::ModelKvCache;
 use cortex::layers::model::TransformerModel;
@@ -35,7 +35,16 @@ pub struct ChatRequest {
     pub temperature: f32,
     #[serde(default)]
     pub tools: Option<Vec<Tool>>,
+    /// OpenAI-compatible structured output (`json_object` / `json_schema`):
+    /// the reply is constrained to valid JSON matching the schema. Same
+    /// semantics as cortex-server's `response_format`.
+    #[serde(default)]
+    pub response_format: Option<serde_json::Value>,
 }
+
+/// Below this share of the model's own probability on allowed tokens, a
+/// structured-output value is reported as forced (review it).
+pub const LOW_CONFIDENCE_THRESHOLD: f32 = 0.5;
 
 fn default_max_tokens() -> u32 { 2048 }
 fn default_temperature() -> f32 { 0.7 }
@@ -85,6 +94,11 @@ pub struct ChatResponse {
     pub model: String,
     pub choices: Vec<Choice>,
     pub usage: Usage,
+    /// cortex extensions: `structured` (under `response_format`) lists the
+    /// values the schema forced (`low_confidence`) and the tokens the
+    /// budget-aware close forced. `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cortex: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +123,10 @@ pub enum LocalError {
     Load(String),
     #[error("inference error: {0}")]
     Inference(String),
+    /// The request cannot be served as asked (e.g. an unsupported
+    /// `response_format` schema keyword); the message names the problem.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -130,6 +148,8 @@ pub struct CortexLocal {
     cache: Mutex<ModelKvCache>,
     #[allow(dead_code)]
     max_seq_len: usize,
+    /// Structured output's token index, built on first use.
+    token_index: std::sync::OnceLock<Result<Arc<cortex::structured::TokenIndex>, String>>,
 }
 
 impl CortexLocal {
@@ -155,6 +175,7 @@ impl CortexLocal {
             model_name,
             cache: Mutex::new(cache),
             max_seq_len,
+            token_index: std::sync::OnceLock::new(),
         })
     }
 
@@ -167,8 +188,30 @@ impl CortexLocal {
     ///
     /// This is the equivalent of `POST /v1/chat/completions` but in-process.
     pub fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, LocalError> {
+        use cortex::structured::{response_format, Guide, TokenIndex};
+        let structured = response_format::parse(req.response_format.as_ref()).map_err(LocalError::InvalidRequest)?;
+        if structured.is_some() && req.tools.is_some() {
+            return Err(LocalError::InvalidRequest("response_format with tools is not supported (v1)".into()));
+        }
+        let mut messages = req.messages.clone();
+        if let (Some(_), Some(rf)) = (&structured, &req.response_format) {
+            let instruction = response_format::instruction(rf);
+            match messages.first_mut().filter(|m| m.role == "system") {
+                Some(first) => {
+                    let c = first.content.get_or_insert_with(String::new);
+                    if !c.is_empty() {
+                        c.push_str("\n\n");
+                    }
+                    c.push_str(&instruction);
+                }
+                None => messages.insert(
+                    0,
+                    ChatMessage { role: "system".into(), content: Some(instruction), tool_calls: None, tool_call_id: None },
+                ),
+            }
+        }
         let prompt_tokens = self.apply_chat_template(
-            &req.messages,
+            &messages,
             req.tools.as_deref(),
         );
         let prompt_len = prompt_tokens.len() as u32;
@@ -188,9 +231,33 @@ impl CortexLocal {
         let seed = rand_seed();
         let max_tokens = req.max_tokens as usize;
 
-        let output_tokens = self.model.generate(
+        let mut guide = match &structured {
+            Some(root) => {
+                let index = self
+                    .token_index
+                    .get_or_init(|| TokenIndex::new(&self.tokenizer).map(Arc::new).map_err(|e| e.to_string()))
+                    .as_ref()
+                    .map_err(|e| LocalError::InvalidRequest(format!("response_format is not available for this model: {e}")))?;
+                Some(
+                    Guide::json(Arc::clone(index), Arc::clone(root), max_tokens)
+                        .map_err(|e| LocalError::InvalidRequest(format!("response_format: {e}")))?,
+                )
+            }
+            None => None,
+        };
+        let output_tokens = self.model.generate_with(
             &prompt_tokens, max_tokens, sampler_config, seed, Some(eos),
+            |sampler, logits| match guide.as_mut() {
+                None => sampler.sample(logits),
+                Some(g) => {
+                    let step = g.mask_logits(logits);
+                    let t = sampler.sample(logits);
+                    // A token the guide rejects (a bug) ends the output.
+                    if g.accept(t, step).is_ok() { t } else { eos }
+                }
+            },
         );
+        let structured_report = guide.as_ref().map(|g| g.report(LOW_CONFIDENCE_THRESHOLD));
 
         let generated = &output_tokens[prompt_tokens.len()..];
         let completion_len = generated.len() as u32;
@@ -214,6 +281,7 @@ impl CortexLocal {
                 prompt_tokens: prompt_len,
                 completion_tokens: completion_len,
             },
+            cortex: structured_report,
         })
     }
 
@@ -231,6 +299,7 @@ impl CortexLocal {
             max_tokens,
             temperature,
             tools: Some(tools),
+            response_format: None,
         })
     }
 
@@ -365,6 +434,53 @@ fn rand_seed() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn qwen() -> Option<CortexLocal> {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf");
+        std::path::Path::new(path).exists().then(|| CortexLocal::load(path, 1024).expect("model loads"))
+    }
+
+    fn ask(content: &str, response_format: Option<serde_json::Value>) -> ChatRequest {
+        ChatRequest {
+            model: None,
+            messages: vec![ChatMessage { role: "user".into(), content: Some(content.into()), tool_calls: None, tool_call_id: None }],
+            max_tokens: 80,
+            temperature: 0.0,
+            tools: None,
+            response_format,
+        }
+    }
+
+    /// In-process structured output: the reply parses and matches the
+    /// schema, and the report comes back. Skips without the model file.
+    #[test]
+    fn response_format_constrains_in_process_generation() {
+        let Some(local) = qwen() else { return };
+        let schema = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {"schema": {
+                "type": "object",
+                "properties": {"part": {"type": "string"}, "quantity": {"type": "integer"}},
+                "required": ["part", "quantity"]
+            }}
+        });
+        let r = local.complete(&ask("PO line: 50 pcs of part 1042-B. Extract the part and quantity.", Some(schema))).unwrap();
+        let text = r.choices[0].message.content.clone().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}"));
+        assert!(v["part"].is_string() && v["quantity"].is_i64(), "{text}");
+        assert_eq!(v.as_object().unwrap().len(), 2, "no extra properties: {text}");
+        assert!(r.cortex.as_ref().is_some_and(|c| c["structured"]["low_confidence"].is_array()));
+    }
+
+    #[test]
+    fn response_format_errors_are_invalid_request() {
+        let Some(local) = qwen() else { return };
+        let bad = serde_json::json!({"type": "json_schema", "json_schema": {"schema": {"type": "string", "pattern": "x"}}});
+        match local.complete(&ask("hi", Some(bad))) {
+            Err(LocalError::InvalidRequest(m)) => assert!(m.contains("pattern"), "{m}"),
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+    }
 
     #[test]
     fn extract_json_simple() {

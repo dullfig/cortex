@@ -165,6 +165,81 @@ panic. The types a client should handle:
   mid-generation stops a stateless / streaming / shim request at its next
   decode step; a cached (`cache_shards`) request runs to `max_tokens`.
 
+#### Structured output: `response_format`
+
+OpenAI-compatible. Generation is **constrained**: at every step cortex only
+allows tokens that keep the reply a valid prefix of JSON matching the
+schema, so the reply always parses and matches. The model still chooses
+the content.
+
+```json
+"response_format": {"type": "text"}                     // default: free text
+"response_format": {"type": "json_object"}              // any JSON object
+"response_format": {"type": "json_schema",
+                    "json_schema": {"name": "traveler", "strict": true,
+                                    "schema": { ... }}}
+```
+
+**Supported schema subset (v1):**
+- `type`: object, array, string, number, integer, boolean, null, or a type
+  list like `["integer","null"]`.
+- Objects: `properties` + `required`, emitted in **schema order**; optional
+  properties may be skipped, extra properties never appear.
+  `additionalProperties` (a schema) types a free-form object without
+  `properties`.
+- Arrays: `items`, `minItems`, `maxItems`.
+- Strings: `maxLength` (characters).
+- `enum`, `const`, `anyOf`, nested to any depth (32 levels).
+- Annotations (`title`, `description`, `default`, `examples`, ...) are
+  accepted and ignored.
+
+Anything else (`pattern`, `format`, `$ref`, `minimum`, ...) is a
+**`400 invalid_response_format` naming the keyword**: never silently
+loosened. Also in v1: `response_format` with `tools`, shims, `cache_shards`
+/ `cache_id` or `mode: "retrieve"` is a 400.
+
+**Guarantees:**
+- Valid JSON matching the schema.
+- Strings are strict UTF-8.
+- Integers have at most 18 digits (fit an i64).
+- At most one newline per whitespace run, and nothing before the document.
+- The reply ends only when the JSON is complete.
+- **Within `max_tokens`**: near the budget, cortex steers onto the shortest
+  valid completion, so even a tight budget yields complete JSON.
+  `max_tokens` below the shortest valid output for the schema is a 400.
+- Temperature and sampling apply normally among the allowed tokens.
+
+The schema is also summarized into the system turn so the model knows what
+the fields mean: the constraint guarantees syntax, the prompt conveys intent.
+
+**`cortex.structured` report** (response body; on a stream, the final chunk,
+the one carrying `finish_reason`, has the same `cortex` field):
+
+```json
+"cortex": {"structured": {
+  "low_confidence": [{"path": "$.quantity", "allowed_mass": 0.02}],
+  "forced_tokens": 0
+}}
+```
+
+- `low_confidence`: values where the schema overrode the model, i.e. less
+  than half of the model's own probability was on allowed tokens while
+  writing that value. Example: a PO with no quantity, under a schema
+  requiring an integer. The model would have written "unknown", was
+  forced to a number, and `$.quantity` is reported with `allowed_mass:
+  0.02`. **Treat these values as unverified: route the document to
+  review.** Only values are scored, never structure (keys, brackets).
+- `forced_tokens`: tokens the budget-aware close had to force (non-zero =
+  the reply was cut to its shortest valid ending to fit `max_tokens`).
+
+Schema design tip: give the model an honest way out. Make fields that may
+be missing nullable (`["integer","null"]`), and add a `"problems"` list of
+strings, so it does not have to invent a value.
+
+`cortex-local` accepts the same `response_format` on `ChatRequest` and
+returns the same report in `ChatResponse.cortex`. Unsupported formats are
+`LocalError::InvalidRequest` naming the problem.
+
 ### `GET /v1/models`
 
 Optional but nice — lets the pipeline discover what's loaded.

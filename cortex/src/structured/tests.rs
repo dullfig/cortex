@@ -483,3 +483,75 @@ fn integers_fit_in_64_bits() {
     assert!(accepts(i.clone(), &format!("-{}", "9".repeat(18))));
     assert!(!accepts(i, &"9".repeat(19)));
 }
+
+#[test]
+fn path_names_the_value_being_written() {
+    let s = traveler_schema();
+    let at = |prefix: &str| matcher(s.clone()).feed(prefix.as_bytes()).unwrap().path();
+    assert_eq!(at(r#"{"po_number":"44"#), "$.po_number");
+    assert_eq!(at(r#"{"po_number":"1","part":"p","quantity":5"#), "$.quantity");
+    assert_eq!(
+        at(r#"{"po_number":"1","part":"p","quantity":1,"material":"304SS","operations":[{"seq":1,"op":"a"},{"seq":2"#),
+        "$.operations[1].seq"
+    );
+    assert_eq!(at("{"), "$");
+}
+
+#[test]
+fn a_model_fighting_the_schema_is_flagged() {
+    let path = format!("{}/../models/Llama-3.2-3B-Instruct-Q4_K_M.gguf", env!("CARGO_MANIFEST_DIR"));
+    let Ok(gguf) = crate::gguf::GgufFile::open(&path) else { return };
+    let tok = crate::tokenizer::Tokenizer::from_gguf(&gguf).unwrap();
+    let index = Arc::new(TokenIndex::new(&tok).unwrap());
+    // A quantity the PO does not give: the model wants to write "unknown"
+    // (here: the token "Here") where the schema demands an integer.
+    let schema = json!({"type": "object", "properties": {"quantity": {"type": "integer"}}, "required": ["quantity"]});
+    let here = tok.encode("Here", false)[0] as usize;
+    let mut guide = Guide::json(Arc::clone(&index), Arc::new(compile(&schema).unwrap()), 400).unwrap();
+    let prefix = br#"{"quantity":"#;
+    let mut fed = 0;
+    while fed < prefix.len() {
+        // Walk to the value with the shortest-prefix tokens (structure: not recorded).
+        let (t, n) = index.first_prefix_token_for_tests(&prefix[fed..]);
+        let mut logits = vec![0f32; tok.vocab_size()];
+        logits[t as usize] = 30.0;
+        let step = guide.mask_logits(&mut logits);
+        guide.accept(t, step).unwrap();
+        fed += n;
+    }
+    assert!(guide.low_confidence(0.5).is_empty(), "structure is never flagged");
+    let mut logits = vec![0f32; tok.vocab_size()];
+    logits[here] = 30.0;
+    let step = guide.mask_logits(&mut logits);
+    let t = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+    guide.accept(t, step).unwrap();
+    let low = guide.low_confidence(0.5);
+    assert_eq!(low.len(), 1, "{low:?}");
+    assert_eq!(low[0].path, "$.quantity");
+    assert!(low[0].allowed_mass < 0.01, "{low:?}");
+    // A model whose preference is allowed is not flagged.
+    let mut g2 = Guide::json(index, Arc::new(compile(&json!({"type": "integer"})).unwrap()), 400).unwrap();
+    let seven = tok.encode("7", false)[0] as usize;
+    let mut logits = vec![0f32; tok.vocab_size()];
+    logits[seven] = 30.0;
+    g2.mask_logits(&mut logits);
+    assert!(g2.low_confidence(0.5).is_empty());
+}
+
+#[test]
+fn ending_normally_forces_nothing() {
+    let path = format!("{}/../models/Llama-3.2-3B-Instruct-Q4_K_M.gguf", env!("CARGO_MANIFEST_DIR"));
+    let Ok(gguf) = crate::gguf::GgufFile::open(&path) else { return };
+    let tok = crate::tokenizer::Tokenizer::from_gguf(&gguf).unwrap();
+    let index = Arc::new(TokenIndex::new(&tok).unwrap());
+    let mut g = Guide::json(Arc::clone(&index), Arc::new(compile(&json!({"type": "integer"})).unwrap()), 50).unwrap();
+    // Write "7" then end: a normal finish, nothing forced by the budget.
+    for t in [tok.encode("7", false)[0], tok.eos_token_id()] {
+        let mut logits = vec![0f32; tok.vocab_size()];
+        logits[t as usize] = 50.0;
+        let step = g.mask_logits(&mut logits);
+        g.accept(t, step).unwrap();
+    }
+    assert!(g.is_complete());
+    assert_eq!(g.forced_tokens(), 0);
+}

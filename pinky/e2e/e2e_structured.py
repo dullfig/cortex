@@ -160,6 +160,37 @@ def main():
     failures += not ok
     print(f"{'PASS' if ok else 'FAIL'}  temperature 1.0 varies under the constraint: {len(outs)} distinct of 3")
 
+    # Confidence report: a PO with no quantity, under a schema requiring an
+    # integer, must be flagged at $.quantity (non-stream and stream).
+    qschema = {"type": "object", "properties": {"po_number": {"type": "string"}, "part": {"type": "string"},
+               "quantity": {"type": "integer"}}, "required": ["po_number", "part", "quantity"]}
+    qmsgs = [{"role": "user", "content": 'Extract the fields: "PO 5120 for part 77-310, quantity to be confirmed by the buyer next week."'}]
+    qrf = {"type": "json_schema", "json_schema": {"name": "po", "schema": qschema}}
+    req = urllib.request.Request(a.url + "/v1/chat/completions", data=json.dumps(
+        {"messages": qmsgs, "temperature": 0.0, "max_tokens": 80, "response_format": qrf}).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as r:
+        body = json.load(r)
+    low = body.get("cortex", {}).get("structured", {}).get("low_confidence", [])
+    ok = any(l["path"] == "$.quantity" for l in low)
+    failures += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  missing quantity flagged (non-stream): {low}")
+    req = urllib.request.Request(a.url + "/v1/chat/completions", data=json.dumps(
+        {"messages": qmsgs, "temperature": 0.0, "max_tokens": 80, "stream": True, "response_format": qrf}).encode(),
+        headers={"Content-Type": "application/json"})
+    report = None
+    with urllib.request.urlopen(req, timeout=600) as r:
+        for line in r:
+            line = line.decode().strip()
+            if line.startswith("data:") and "[DONE]" not in line:
+                j = json.loads(line[5:])
+                if "cortex" in j:
+                    report = j["cortex"]
+    low = (report or {}).get("structured", {}).get("low_confidence", [])
+    ok = any(l["path"] == "$.quantity" for l in low)
+    failures += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  missing quantity flagged (stream): {low}")
+
     # Tight budget: still complete JSON.
     code, text, finish, dt = post(a.url, {"messages": msgs, "temperature": 0.0, "max_tokens": 120, "response_format": rf})
     try:

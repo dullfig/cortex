@@ -405,6 +405,21 @@ impl TransformerModel {
         seed: u64,
         stop_token: Option<u32>,
     ) -> Vec<u32> {
+        self.generate_with(prompt, max_tokens, sampler_config, seed, stop_token, |s, l| s.sample(l))
+    }
+
+    /// [`Self::generate`] with a custom token picker: `pick(sampler,
+    /// logits)` chooses each token from that step's logits (which it may
+    /// mask in place). Structured output uses it to constrain generation.
+    pub fn generate_with(
+        &self,
+        prompt: &[u32],
+        max_tokens: usize,
+        sampler_config: SamplerConfig,
+        seed: u64,
+        stop_token: Option<u32>,
+        mut pick: impl FnMut(&mut Sampler, &mut [f32]) -> u32,
+    ) -> Vec<u32> {
         assert!(!prompt.is_empty(), "prompt must not be empty");
         let max_seq_len = prompt.len() + max_tokens;
         let mut cache = self.create_kv_cache(max_seq_len);
@@ -412,10 +427,10 @@ impl TransformerModel {
         let mut sequence = prompt.to_vec();
 
         // Prefill: process all prompt tokens at once
-        let prefill_logits = self.forward_cached(prompt, &mut cache);
+        let mut prefill_logits = self.forward_cached(prompt, &mut cache);
         let last_logits_start = (prompt.len() - 1) * self.vocab_size;
-        let last_logits = &prefill_logits[last_logits_start..last_logits_start + self.vocab_size];
-        let mut next_token = sampler.sample(last_logits);
+        let last_logits = &mut prefill_logits[last_logits_start..last_logits_start + self.vocab_size];
+        let mut next_token = pick(&mut sampler, last_logits);
 
         if stop_token == Some(next_token) {
             return sequence;
@@ -424,8 +439,8 @@ impl TransformerModel {
 
         // Decode: one token at a time
         for _ in 1..max_tokens {
-            let logits = self.forward_cached(&[next_token], &mut cache);
-            next_token = sampler.sample(&logits);
+            let mut logits = self.forward_cached(&[next_token], &mut cache);
+            next_token = pick(&mut sampler, &mut logits);
 
             if stop_token == Some(next_token) {
                 break;

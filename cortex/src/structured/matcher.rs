@@ -851,3 +851,58 @@ impl Matcher {
             .unwrap_or(0)
     }
 }
+
+impl Matcher {
+    /// Where the output currently is, as a JSON path (`$.operations[2].seq`):
+    /// the property or item whose value is being written. Free-form keys
+    /// show as `*`. Uses the first alternative (they share the structure).
+    pub fn path(&self) -> String {
+        let mut p = String::from("$");
+        let Some(s) = self.alts.first() else { return p };
+        for f in &s.frames {
+            match f {
+                Frame::Obj { kind: ObjKind::Schema { node, chosen, .. }, ph } => {
+                    if matches!(ph, ObjPh::AfterKey | ObjPh::Value | ObjPh::AfterValue) {
+                        let tail = &schema_props(node)[*chosen].key_tail;
+                        p.push('.');
+                        p.push_str(&String::from_utf8_lossy(&tail[..tail.len() - 1]));
+                    }
+                }
+                Frame::Obj { kind: ObjKind::Free { .. }, ph } => {
+                    if matches!(ph, ObjPh::AfterKey | ObjPh::Value | ObjPh::AfterValue) {
+                        p.push_str(".*");
+                    }
+                }
+                Frame::Arr { count, ph, .. } => {
+                    if matches!(ph, ArrPh::Item) {
+                        p.push_str(&format!("[{count}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        p
+    }
+}
+
+impl Matcher {
+    /// Whether the output is inside a value (string, number, literal, or
+    /// about to start one), as opposed to choosing structure: the next key,
+    /// a comma, closing an object or array. Confidence is only meaningful
+    /// for values: there the model's preference is about the content.
+    pub fn writing_value(&self) -> bool {
+        let Some(s) = self.alts.first() else { return false };
+        let n = s.frames.len();
+        match s.frames.last() {
+            // Opening an object or array is structure, not content (the
+            // model may "want" a code fence or preamble there instead).
+            Some(Frame::Value(node)) => {
+                !matches!(**node, Node::Object { .. } | Node::FreeObject { .. } | Node::Array { .. })
+            }
+            Some(Frame::Num { .. } | Frame::Lit { .. }) => true,
+            // A string is a value unless it is a free-form object's key.
+            Some(Frame::Str { .. }) => !matches!(n.checked_sub(2).and_then(|i| s.frames.get(i)), Some(Frame::Obj { ph: ObjPh::KeyStr, .. })),
+            _ => false,
+        }
+    }
+}

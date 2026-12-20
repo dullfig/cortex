@@ -141,6 +141,7 @@ Run all: `cargo test --workspace`
       Tag: bitnet-archive-2026-05-29 (commit e1e2dc1).
 - [x] Llama 3.x support + llama.cpp next-token reference check (8/8 on Llama-3.2-3B, Llama-3.1-8B, Qwen2.5-3B, Qwen2.5-0.5B), 2026-12-12
 - [x] Quantized weights on the GPU (default 2026-12-19): Llama-3.1-8B fits a 12 GB card; decode Llama-3.2-3B 40 → 50 tok/s
+- [x] Structured output: `response_format` (json_object / json_schema) in cortex-server and cortex-local; constrained generation that always parses, budget-aware close, low-confidence report (`cortex/src/structured/`, api-spec "Structured output"), 2026-12-20
 - [x] C3 packed perf for Qwen (hidden_buf + scratch.projected packed f16
       again since 920e8be, 2026-05-29; the stale "reverted to f32" note
       was removed 2026-09-11)

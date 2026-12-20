@@ -109,42 +109,14 @@ fn structured_err(message: String) -> ApiErr {
     )
 }
 
-/// Parses `response_format`. `None` = plain text (absent or `type: text`).
-/// A schema cortex cannot enforce is a 400 naming the problem.
+/// Parses `response_format` (shared with cortex-local); a problem is a 400.
 pub(crate) fn parse_response_format(rf: &Option<serde_json::Value>) -> Result<Option<Arc<Node>>, ApiErr> {
-    let Some(rf) = rf else { return Ok(None) };
-    let ty = rf
-        .get("type")
-        .and_then(|t| t.as_str())
-        .ok_or_else(|| structured_err("response_format needs a string `type`".into()))?;
-    match ty {
-        "text" => Ok(None),
-        "json_object" => Ok(Some(Arc::new(cortex::structured::json_object()))),
-        "json_schema" => {
-            let schema = rf
-                .get("json_schema")
-                .and_then(|j| j.get("schema"))
-                .ok_or_else(|| structured_err("response_format json_schema needs `json_schema.schema`".into()))?;
-            cortex::structured::compile(schema)
-                .map(|n| Some(Arc::new(n)))
-                .map_err(|e| structured_err(format!("response_format: {e}")))
-        }
-        other => Err(structured_err(format!(
-            "response_format type `{other}` is not supported (use text, json_object or json_schema)"
-        ))),
-    }
+    cortex::structured::response_format::parse(rf.as_ref()).map_err(structured_err)
 }
 
-/// The instruction added to the prompt under structured output. The
-/// constraint guarantees the syntax; this tells the model what to write.
+/// The prompt instruction for structured output (shared with cortex-local).
 fn structured_instruction(rf: &serde_json::Value) -> String {
-    match rf.get("json_schema").and_then(|j| j.get("schema")) {
-        Some(schema) => format!(
-            "Respond with a single JSON value and nothing else. It must match this JSON Schema:\n{}",
-            serde_json::to_string(schema).unwrap_or_default()
-        ),
-        None => "Respond with a single JSON object and nothing else.".to_string(),
-    }
+    cortex::structured::response_format::instruction(rf)
 }
 
 /// The messages with the structured-output instruction appended to the
@@ -176,6 +148,17 @@ fn structured_guide(state: &ServerState, root: &Arc<Node>, budget: usize) -> Res
         .as_ref()
         .map_err(|e| structured_err(format!("response_format is not available for this model: {e}")))?;
     Guide::json(Arc::clone(index), Arc::clone(root), budget).map_err(|e| structured_err(format!("response_format: {e}")))
+}
+
+/// Below this share of the model's own probability on allowed tokens, a
+/// value counts as forced by the schema and is reported for review.
+pub(crate) const LOW_CONFIDENCE_THRESHOLD: f32 = 0.5;
+
+/// The `cortex.structured` report for a finished constrained generation:
+/// paths where the schema overrode the model (review these values) and
+/// how many tokens the budget-aware close forced.
+pub(crate) fn structured_report(g: &Guide<Matcher>) -> serde_json::Value {
+    g.report(LOW_CONFIDENCE_THRESHOLD)
 }
 
 /// Samples the next token, masked by the guide when there is one. A token
@@ -845,7 +828,7 @@ pub(crate) fn generate_stateless_gpu(
     should_stop: &dyn Fn() -> bool,
     // Structured output: masks every step's logits (`None` = free text).
     mut guide: Option<Guide<Matcher>>,
-) -> Result<Vec<u32>, ::cortex::vram_heap::Error> {
+) -> Result<(Vec<u32>, Option<serde_json::Value>), ::cortex::vram_heap::Error> {
     // Review #6: a refused VRAM budget is returned, not panicked, so the
     // handler can answer 503.
     let mut cache = engine.try_create_gpu_kv_cache(max_seq_len)?;
@@ -868,7 +851,7 @@ pub(crate) fn generate_stateless_gpu(
     // unchanged.
     let n = prompt_tokens.len();
     if n == 0 || max_tokens == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     if n > 1 {
         let mut rest = &prompt_tokens[..n - 1];
@@ -925,7 +908,7 @@ pub(crate) fn generate_stateless_gpu(
 
     let mut out: Vec<u32> = Vec::new();
     if next_token == eos {
-        return Ok(out);
+        return Ok((out, guide.as_ref().map(structured_report)));
     }
     out.push(next_token);
 
@@ -968,7 +951,7 @@ pub(crate) fn generate_stateless_gpu(
         }
         out.push(next_token);
     }
-    Ok(out)
+    Ok((out, guide.as_ref().map(structured_report)))
 }
 
 pub(crate) async fn chat_completions(
@@ -1211,6 +1194,7 @@ pub(crate) async fn chat_completions(
                 completion_tokens: 0,
             },
             metadata: Some(metadata),
+            cortex: None,
         }).unwrap()).into_response());
     }
 
@@ -1825,6 +1809,8 @@ pub(crate) async fn chat_completions(
     // ---------------------------------------------------------------
     // GENERATE MODE (default): produce tokens.
     // ---------------------------------------------------------------
+    // Structured output's report (`cortex.structured`), when constrained.
+    let mut structured_out: Option<serde_json::Value> = None;
     let (generated_tokens, completion_len) = if !shards.is_empty() {
         let mut pool = state.cache_pool.lock().await;
 
@@ -2105,7 +2091,8 @@ pub(crate) async fn chat_completions(
             )
         })
         .await?
-        .map_err(vram_exhausted_err)?;
+        .map_err(vram_exhausted_err)?
+        .0;
         let len = generated.len() as u32;
         (generated, len)
     } else {
@@ -2134,6 +2121,8 @@ pub(crate) async fn chat_completions(
         })
         .await?
         .map_err(vram_exhausted_err)?;
+        let (generated, report) = generated;
+        structured_out = report;
         let len = generated.len() as u32;
         (generated, len)
     };
@@ -2182,6 +2171,7 @@ pub(crate) async fn chat_completions(
             completion_tokens: completion_len,
         },
         metadata: gate_metadata,
+        cortex: structured_out,
     };
 
     state.metrics.record_tokens(0, completion_len as u64);
@@ -2433,7 +2423,8 @@ pub(crate) async fn chat_completions_stream(
         let finish = if generated.len() >= max_tokens { "length" } else { "stop" };
         state_for_gen.metrics.record_tokens(0, generated.len() as u64);
         telemetry.mark_success();
-        let _ = tx.blocking_send(StreamMessage::Finish(finish.to_string()));
+        let report = guide.as_ref().map(structured_report);
+        let _ = tx.blocking_send(StreamMessage::Finish(finish.to_string(), report));
         // Cache dropped on scope exit.
     });
     // Review #24: a panic in the generation task used to end the stream
@@ -2496,7 +2487,11 @@ pub(crate) enum StreamMessage {
     /// Generation finished; emit the final chunk with this finish_reason
     /// ("stop" or "length") and then `[DONE]`. The last message on a
     /// successful stream.
-    Finish(String),
+    /// The second field is the structured-output report, if any: added to
+    /// the finish chunk as a `cortex` field (clients ignore unknown fields;
+    /// a separate chunk with empty `choices` broke clients that read
+    /// `choices[0]` of every chunk).
+    Finish(String, Option<serde_json::Value>),
     /// Review #24: the generation task panicked. Rendered as an OpenAI-style
     /// error event; the last message of the stream, with no `[DONE]` after
     /// it.
@@ -2518,8 +2513,14 @@ pub(crate) fn stream_message_payloads(
             stream_chunk_payload(id, created, model, Some(serde_json::json!({"content": text})), None)
                 .to_string(),
         ],
-        StreamMessage::Finish(reason) => vec![
-            stream_finish_payload(id, created, model, reason, gate_metadata).to_string(),
+        StreamMessage::Finish(reason, report) => vec![
+            {
+                let mut p = stream_finish_payload(id, created, model, reason, gate_metadata);
+                if let Some(r) = report {
+                    p["cortex"] = r;
+                }
+                p.to_string()
+            },
             "[DONE]".to_string(),
         ],
         StreamMessage::Error(message) => vec![serde_json::json!({
@@ -2817,7 +2818,7 @@ mod tests {
         let d = done(StreamMessage::Delta("hi".into()));
         assert_eq!(d.len(), 1);
         assert!(d[0].contains("\"content\":\"hi\""));
-        let f = done(StreamMessage::Finish("stop".into()));
+        let f = done(StreamMessage::Finish("stop".into(), None));
         assert_eq!(f.len(), 2);
         assert!(f[0].contains("\"finish_reason\":\"stop\""));
         assert_eq!(f[1], "[DONE]");
@@ -2826,6 +2827,18 @@ mod tests {
         assert!(e[0].contains("\"internal_generation_error\""));
         assert!(e[0].contains("boom"));
         assert!(!e.iter().any(|p| p == "[DONE]"));
+    }
+
+    /// The structured-output report rides on the finish chunk, which keeps
+    /// a non-empty `choices` (clients read `choices[0]` of every chunk).
+    #[test]
+    fn structured_report_rides_on_the_finish_chunk() {
+        let report = serde_json::json!({"structured": {"low_confidence": [], "forced_tokens": 0}});
+        let f = stream_message_payloads(StreamMessage::Finish("stop".into(), Some(report.clone())), "id", 0, "m", None);
+        let chunk: serde_json::Value = serde_json::from_str(&f[0]).unwrap();
+        assert_eq!(chunk["choices"][0]["finish_reason"], "stop");
+        assert_eq!(chunk["cortex"], report);
+        assert_eq!(f[1], "[DONE]");
     }
 
     #[test]

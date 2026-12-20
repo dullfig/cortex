@@ -11,9 +11,10 @@
 
 pub mod guide;
 pub mod matcher;
+pub mod response_format;
 pub mod schema;
 
-pub use guide::{Constraint, Guide, GuideError, Step, TokenIndex};
+pub use guide::{Constraint, Guide, GuideError, LowConfidence, Step, TokenIndex};
 pub use matcher::Matcher;
 pub use schema::{compile, json_object, Node, SchemaError};
 
