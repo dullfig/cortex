@@ -1180,6 +1180,24 @@
         }
     }
 
+    /// 2026-12-19 incident: one failed request left the shared readback
+    /// heap buffer mapped, and every later request failed with "Buffer is
+    /// already mapped" until restart. A panic while a span is mapped must
+    /// leave the heap usable.
+    #[test]
+    fn readback_heap_survives_a_panic_while_mapped() {
+        let Some(gpu) = GpuDevice::try_new() else { return };
+        let span = super::ReadbackSpan::allocate(&gpu, &[64], "test.readback.panic");
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            span.read(&gpu, |_| panic!("simulated failure while mapped"));
+        }));
+        assert!(r.is_err(), "the closure panicked");
+        // Same heap buffer, new and old span: both must map again.
+        let again = super::ReadbackSpan::allocate(&gpu, &[64], "test.readback.after");
+        assert_eq!(again.read(&gpu, |m| m.region(0).len()), 64);
+        assert_eq!(span.read(&gpu, |m| m.region(0).len()), 64);
+    }
+
     #[test]
     fn greedy_argmax_with_cache_matches_full_forward() {
         // The server's temperature-0 path (forward_with_cache_argmax). Its

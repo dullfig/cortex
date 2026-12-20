@@ -331,14 +331,35 @@ impl ReadbackSpan {
         let slice = buffer.slice(start..start + self.alloc.size());
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).ok(); });
-        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        // The heap is ONE buffer shared by every request: a mapping left
+        // pending by a panic below made every later readback fail with
+        // "Buffer is already mapped" until restart. Unmap on every exit.
+        let _unmap = UnmapOnDrop(buffer);
+        wait_for_gpu(gpu, "readback");
         rx.recv().expect("readback channel closed").expect("buffer map failed");
-        let out = {
-            let view = slice.get_mapped_range();
-            f(&MappedSpan { bytes: &view, regions: &self.regions })
-        };
-        buffer.unmap();
-        out
+        let view = slice.get_mapped_range();
+        f(&MappedSpan { bytes: &view, regions: &self.regions })
+    }
+}
+
+/// Unmaps a buffer when dropped, including during a panic unwind. Declared
+/// right after `map_async` so a failed wait cannot leave a shared buffer
+/// with a pending mapping (wgpu refuses every later map of that buffer).
+/// Any mapped-range view must be dropped first (declare it after this).
+pub(super) struct UnmapOnDrop<'a>(pub &'a wgpu::Buffer);
+
+impl Drop for UnmapOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.unmap();
+    }
+}
+
+/// Blocks until the GPU finishes queued work. On failure, panics with
+/// wgpu's full error (`Debug` keeps the cause chain that `Display` drops:
+/// a bare "Validation Error" told us nothing in the 2026-12-19 incident).
+pub(super) fn wait_for_gpu(gpu: &GpuDevice, what: &str) {
+    if let Err(e) = gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
+        panic!("GPU wait failed during {what}: {e:?}");
     }
 }
 

@@ -858,14 +858,16 @@ impl GpuEngine {
             let slice = t.readback_buf.slice(0..(resolve_bytes as u64));
             let (tx, rx) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).ok(); });
-            self.gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            // Persistent buffer: unmap on every exit, panics included.
+            let unmap = super::UnmapOnDrop(&t.readback_buf);
+            super::wait_for_gpu(&self.gpu, "timer readback");
             rx.recv().expect("timer readback failed").expect("timer map failed");
             let data = slice.get_mapped_range();
             let ticks: Vec<u64> = data[..resolve_bytes].chunks_exact(8)
                 .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
                 .collect();
             drop(data);
-            t.readback_buf.unmap();
+            drop(unmap);
 
             // Per-block timing (from the n_markers boundary markers).
             let mut per_block_us: Vec<u64> = Vec::with_capacity(n_layers);
