@@ -50,6 +50,7 @@ pub mod gguf;
 pub mod tokenizer;
 pub mod loader;
 pub mod chat_format;
+pub mod structured;
 
 pub use tensor::FloatTensor;
 pub use gguf::{GgufFile, GgufError, GgmlType, TensorInfo, ModelConfig, MetadataValue};
