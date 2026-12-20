@@ -58,7 +58,7 @@ Ternary/BitNet inference: see `ternary-rs` (un-merged 2026-05-29).
 ### Layers
 - **LinearLayer trait** (`cortex/src/layers/linear.rs`) — single-impl seam (effectively `FloatLinear` only); kept for the trait shape pinkies depend on
 - **FloatLinear** (`cortex/src/layers/floatlinear.rs`) — dequantized float linear (Q4_K, F16, F32)
-- **GpuFloatLinear** (`cortex/src/layers/gpu_floatlinear.rs`) — GPU-resident f16-packed weights, GPU matmul
+- **GpuFloatLinear** (`cortex/src/layers/gpu_floatlinear.rs`) — GPU-resident weights, GPU matmul. Q4_K stays packed as native super-blocks, Q6_K/Q8_0 as G8 (16 x i8 + f32 scale), everything else f16 (`cortex/src/ops/gpu_quant.rs`; `CORTEX_GPU_WEIGHTS=f16` forces f16). Each matmul kernel has a per-format variant; decode uses hand-written kernels that multiply raw codes and scale once per block
 - **Attention** (`cortex/src/layers/attention.rs`) — GQA with RoPE, causal mask, KV cache
 - **SwiGLU** (`cortex/src/layers/swiglu.rs`) — gated FFN (SiLU)
 - **TransformerModel** (`cortex/src/layers/model.rs`) — full forward pass, generate, forward_cached
@@ -84,7 +84,7 @@ Ternary/BitNet inference: see `ternary-rs` (un-merged 2026-05-29).
 ## Key Invariants
 
 - Memory uses the SAME model's Q/K projections — one embedding space
-- GGUF: Q4_K/Q5_K/Q6_K/F16/BF16/F32 → FloatLinear (dequantized at load)
+- GGUF: Q4_K/Q6_K/Q8_0 stay quantized on the GPU (bit-exact with the CPU dequant); other types → f16 on the GPU / f32 on the CPU (dequantized at load)
 - All f32 at layer boundaries (activations may be packed-f16 internally for bandwidth)
 - Zero unsafe
 - **A model file is untrusted input.** `load_model` returns `Err` naming the field on any malformed GGUF (sizes checked against the file before allocation, checked size arithmetic, config validated before any tensor, every tensor shape checked against the config); it never aborts or panics on file contents. Review batch 4 (2026-09-10).
@@ -139,6 +139,8 @@ Run all: `cargo test --workspace`
       + per-block scratch packed f16
 - [x] BitNet un-merge: ternary path moved to ternary-rs (2026-05-29).
       Tag: bitnet-archive-2026-05-29 (commit e1e2dc1).
+- [x] Llama 3.x support + llama.cpp next-token reference check (8/8 on Llama-3.2-3B, Llama-3.1-8B, Qwen2.5-3B, Qwen2.5-0.5B), 2026-12-12
+- [x] Quantized weights on the GPU (default 2026-12-19): Llama-3.1-8B fits a 12 GB card; decode Llama-3.2-3B 40 → 50 tok/s
 - [x] C3 packed perf for Qwen (hidden_buf + scratch.projected packed f16
       again since 920e8be, 2026-05-29; the stale "reverted to f32" note
       was removed 2026-09-11)

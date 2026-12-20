@@ -98,7 +98,7 @@ unchanged: inputs and outputs keep their current packed-f16 / f32 layouts.
   perf item, not a weights one. Time to first token is unchanged by this
   work (prompt kernels are the step-2 generated ones) and noisy on the 8B
   near the VRAM limit (6.3–10.4 s for a 500-word prompt).
-- **Phase 4:** flip the default to quantized; STATUS/ROADMAP.
+- **Phase 4 (this PR):** quantized is the default; `CORTEX_GPU_WEIGHTS=f16` opts out. Validated with the default (no env var): llama.cpp reference 8/8 on four models, workspace tests.
 
 ## Not in scope
 
