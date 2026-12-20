@@ -415,6 +415,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(ServerState {
         engine,
         tokenizer: loaded.tokenizer,
+        token_index: std::sync::OnceLock::new(),
         config: loaded.config,
         cache_pool: Mutex::new(HashMap::new()),
         next_cache_version: std::sync::atomic::AtomicU64::new(0),

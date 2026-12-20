@@ -113,6 +113,13 @@ pub(crate) struct ChatRequest {
     /// take no action (generation proceeds normally).
     #[serde(default)]
     pub(crate) shim_rules: Vec<ShimRule>,
+
+    /// OpenAI-compatible structured output: `{"type": "json_object"}` or
+    /// `{"type": "json_schema", "json_schema": {"schema": {...}}}`.
+    /// Generation is constrained so the reply is always valid JSON (matching
+    /// the schema). Kept raw so an unsupported shape is a 400 naming it.
+    #[serde(default)]
+    pub(crate) response_format: Option<serde_json::Value>,
 }
 
 pub(crate) fn default_top_k() -> usize { 10 }

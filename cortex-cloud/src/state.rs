@@ -203,6 +203,9 @@ pub(crate) struct ServerState {
     /// (f32 shards) / `forward_full_gpu_polar_traced()` (polar shards).
     pub(crate) engine: cortex::layers::gpu_engine::GpuEngine,
     pub(crate) tokenizer: Tokenizer,
+    /// Structured output's per-model token index, built on first use
+    /// (`Err` = this vocabulary cannot be guided safely).
+    pub(crate) token_index: std::sync::OnceLock<Result<Arc<cortex::structured::TokenIndex>, String>>,
     #[allow(dead_code)]
     pub(crate) config: ModelConfig,
     /// Pool of named KV caches. Only used when cache_enabled is true

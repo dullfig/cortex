@@ -19,6 +19,7 @@ use cortex::layers::gpu_engine::{GpuEngine, HiddenCaptures};
 use cortex::wgpu;
 use cortex::layers::gpu_kv_cache::GpuKvCache;
 use cortex::layers::sampler::{Sampler, SamplerConfig};
+use cortex::structured::{Guide, Matcher, Node, TokenIndex};
 use cortex::{ForwardTrace, ModelConfig, Tokenizer};
 
 use crate::metrics;
@@ -93,6 +94,103 @@ fn tool_instructions(tools: &[Tool]) -> String {
         }
     }
     body
+}
+
+// ---------------------------------------------------------------------------
+// Structured output (`response_format`)
+// ---------------------------------------------------------------------------
+
+type ApiErr = (StatusCode, Json<serde_json::Value>);
+
+fn structured_err(message: String) -> ApiErr {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": { "message": message, "type": "invalid_response_format" } })),
+    )
+}
+
+/// Parses `response_format`. `None` = plain text (absent or `type: text`).
+/// A schema cortex cannot enforce is a 400 naming the problem.
+pub(crate) fn parse_response_format(rf: &Option<serde_json::Value>) -> Result<Option<Arc<Node>>, ApiErr> {
+    let Some(rf) = rf else { return Ok(None) };
+    let ty = rf
+        .get("type")
+        .and_then(|t| t.as_str())
+        .ok_or_else(|| structured_err("response_format needs a string `type`".into()))?;
+    match ty {
+        "text" => Ok(None),
+        "json_object" => Ok(Some(Arc::new(cortex::structured::json_object()))),
+        "json_schema" => {
+            let schema = rf
+                .get("json_schema")
+                .and_then(|j| j.get("schema"))
+                .ok_or_else(|| structured_err("response_format json_schema needs `json_schema.schema`".into()))?;
+            cortex::structured::compile(schema)
+                .map(|n| Some(Arc::new(n)))
+                .map_err(|e| structured_err(format!("response_format: {e}")))
+        }
+        other => Err(structured_err(format!(
+            "response_format type `{other}` is not supported (use text, json_object or json_schema)"
+        ))),
+    }
+}
+
+/// The instruction added to the prompt under structured output. The
+/// constraint guarantees the syntax; this tells the model what to write.
+fn structured_instruction(rf: &serde_json::Value) -> String {
+    match rf.get("json_schema").and_then(|j| j.get("schema")) {
+        Some(schema) => format!(
+            "Respond with a single JSON value and nothing else. It must match this JSON Schema:\n{}",
+            serde_json::to_string(schema).unwrap_or_default()
+        ),
+        None => "Respond with a single JSON object and nothing else.".to_string(),
+    }
+}
+
+/// The messages with the structured-output instruction appended to the
+/// first system message (or added as one).
+fn with_structured_instruction(messages: &[ChatMessage], instruction: &str) -> Vec<ChatMessage> {
+    let mut out = messages.to_vec();
+    match out.first_mut().filter(|m| m.role == "system") {
+        Some(first) => {
+            let c = first.content.get_or_insert_with(String::new);
+            if !c.is_empty() {
+                c.push_str("\n\n");
+            }
+            c.push_str(instruction);
+        }
+        None => out.insert(
+            0,
+            ChatMessage { role: "system".into(), content: Some(instruction.to_string()), tool_calls: None, tool_call_id: None },
+        ),
+    }
+    out
+}
+
+/// One generation's guide, for the tokens the loop will really have.
+fn structured_guide(state: &ServerState, root: &Arc<Node>, budget: usize) -> Result<Guide<Matcher>, ApiErr> {
+    let index = state
+        .token_index
+        .get_or_init(|| TokenIndex::new(&state.tokenizer).map(Arc::new).map_err(|e| e.to_string()));
+    let index = index
+        .as_ref()
+        .map_err(|e| structured_err(format!("response_format is not available for this model: {e}")))?;
+    Guide::json(Arc::clone(index), Arc::clone(root), budget).map_err(|e| structured_err(format!("response_format: {e}")))
+}
+
+/// Samples the next token, masked by the guide when there is one. A token
+/// the guide rejects (a bug) ends the output instead of corrupting it.
+pub(crate) fn guided_sample(sampler: &mut Sampler, guide: &mut Option<Guide<Matcher>>, logits: &mut [f32], eos: u32) -> u32 {
+    let Some(g) = guide.as_mut() else { return sampler.sample(logits) };
+    let step = g.mask_logits(logits);
+    let t = sampler.sample(logits);
+    match g.accept(t, step) {
+        Ok(_) => t,
+        Err(e) => {
+            tracing::error!(error = e, token = t, "structured output: the guide rejected the sampled token");
+            eos
+        }
+    }
 }
 
 /// Review #1: how many tokens may be generated into a cache with `room`
@@ -745,6 +843,8 @@ pub(crate) fn generate_stateless_gpu(
     inject_deltas: &[Option<wgpu::Buffer>],
     // Review #24: polled once per decode step; true = the client is gone.
     should_stop: &dyn Fn() -> bool,
+    // Structured output: masks every step's logits (`None` = free text).
+    mut guide: Option<Guide<Matcher>>,
 ) -> Result<Vec<u32>, ::cortex::vram_heap::Error> {
     // Review #6: a refused VRAM budget is returned, not panicked, so the
     // handler can answer 503.
@@ -755,7 +855,9 @@ pub(crate) fn generate_stateless_gpu(
     // Greedy GPU LM-head fast path is incompatible with steers (steers
     // mutate hidden BEFORE the projection, so we still need the full
     // hidden readback for them).
-    let greedy_gpu = !has_steers && lm_head_greedy_eligible(&sampler_config);
+    // Structured output needs the logits (to mask them): no greedy argmax
+    // on the GPU.
+    let greedy_gpu = !has_steers && guide.is_none() && lm_head_greedy_eligible(&sampler_config);
 
     // Review #4/#5: this prefill was unchunked — a 4300-token stateless
     // prompt blew Lane B (and, past 4095 tokens, wgpu's dispatch limit).
@@ -817,8 +919,8 @@ pub(crate) fn generate_stateless_gpu(
         );
         let last_off = (prompt_tokens.len() - 1) * embed_dim;
         let last_slice = &prefill_hidden[last_off..last_off + embed_dim];
-        let last_logits = engine.cpu().finalize_logits(last_slice, 1);
-        sampler.sample(&last_logits)
+        let mut last_logits = engine.cpu().finalize_logits(last_slice, 1);
+        guided_sample(&mut sampler, &mut guide, &mut last_logits, eos)
     };
 
     let mut out: Vec<u32> = Vec::new();
@@ -856,10 +958,10 @@ pub(crate) fn generate_stateless_gpu(
             // Decode: n_tokens=1, so forward_full_gpu_with_cache_inject's
             // internal finalize_logits is already only one token — no
             // wasted projection here. Keep the simple direct-logits path.
-            let logits = engine.forward_full_gpu_with_cache_inject(
+            let mut logits = engine.forward_full_gpu_with_cache_inject(
                 &[next_token], &mut cache, inject_deltas,
             );
-            sampler.sample(&logits)
+            guided_sample(&mut sampler, &mut guide, &mut logits, eos)
         };
         if next_token == eos {
             break;
@@ -896,8 +998,31 @@ pub(crate) async fn chat_completions(
     // with room for exactly the prompt) is an empty completion — the loops
     // below return before sampling when `max_tokens == 0`.
     check_max_tokens(req.max_tokens)?;
+    // Structured output: v1 constrains stateless chat without tools, shims,
+    // cached shards or retrieve mode; other combinations are a clear 400.
+    let structured = parse_response_format(&req.response_format)?;
+    if structured.is_some() {
+        let uses_cache = req.cache_shards.as_ref().is_some_and(|v| !v.is_empty()) || req.cache_id.is_some();
+        if uses_cache
+            || req.mode.as_deref() == Some("retrieve")
+            || req.tools.is_some()
+            || !req.gate_shims.is_empty()
+            || !req.steer_shims.is_empty()
+            || !req.inject_shims.is_empty()
+        {
+            return Err(structured_err(
+                "response_format is supported for stateless chat without tools, shims, \
+                 cache_shards / cache_id or retrieve mode (v1)"
+                    .into(),
+            ));
+        }
+    }
+    let messages = match (&structured, &req.response_format) {
+        (Some(_), Some(rf)) => with_structured_instruction(&req.messages, &structured_instruction(rf)),
+        _ => req.messages.clone(),
+    };
     let prompt_tokens = apply_chat_template(
-        &req.messages,
+        &messages,
         req.tools.as_deref(),
         &state.tokenizer,
     );
@@ -1976,7 +2101,7 @@ pub(crate) async fn chat_completions(
             let _permit = permit;
             generate_stateless_gpu(
                 &st.engine, &prompt, sampler_config, seed, eos,
-                max_tokens, st.max_seq_len, &steers, &injects, &stop,
+                max_tokens, st.max_seq_len, &steers, &injects, &stop, None,
             )
         })
         .await?
@@ -1996,11 +2121,15 @@ pub(crate) async fn chat_completions(
         let (st, prompt, permit, stop) = (
             state.clone(), prompt_tokens.clone(), gpu_permit, stop_when(cancel.flag()),
         );
+        // Structured output: plan the guide's close against the tokens this
+        // generation can really produce (max_tokens, or the context left).
+        let budget = max_tokens.min(state.max_seq_len.saturating_sub(prompt_tokens.len()));
+        let guide = structured.as_ref().map(|n| structured_guide(&state, n, budget)).transpose()?;
         let generated = run_generation(move || {
             let _permit = permit;
             generate_stateless_gpu(
                 &st.engine, &prompt, sampler_config, seed, eos,
-                max_tokens, st.max_seq_len, &[], &[], &stop,
+                max_tokens, st.max_seq_len, &[], &[], &stop, guide,
             )
         })
         .await?
@@ -2137,6 +2266,11 @@ pub(crate) async fn chat_completions_stream(
         .engine
         .try_create_gpu_kv_cache(state.max_seq_len)
         .map_err(vram_exhausted_err)?;
+    // Structured output: the guide plans its close against the tokens this
+    // stream can really produce (max_tokens, or the context left).
+    let structured = parse_response_format(&req.response_format)?;
+    let budget = max_tokens.min(state.max_seq_len.saturating_sub(prompt_tokens.len()));
+    let mut guide = structured.as_ref().map(|n| structured_guide(&state, n, budget)).transpose()?;
     let gen_handle = tokio::task::spawn_blocking(move || {
         let _gpu_permit = gpu_permit; // held until this task returns or unwinds
         let mut telemetry = telemetry; // dropped here: records the stream's outcome
@@ -2146,7 +2280,7 @@ pub(crate) async fn chat_completions_stream(
         // Greedy GPU LM-head fast path is incompatible with steers
         // (which mutate hidden BEFORE the projection — they still need
         // the full hidden readback).
-        let greedy_gpu = !has_steers && lm_head_greedy_eligible(&sampler_config);
+        let greedy_gpu = !has_steers && guide.is_none() && lm_head_greedy_eligible(&sampler_config);
 
         // Review #4/#5: chunked, inject-aware prompt prefill (see
         // generate_stateless_gpu) — advance all but the last token in
@@ -2217,8 +2351,8 @@ pub(crate) async fn chat_completions_stream(
             );
             let last_off = (prompt_tokens.len() - 1) * embed_dim;
             let last_slice = &prefill_hidden[last_off..last_off + embed_dim];
-            let last_logits = state_for_gen.engine.cpu().finalize_logits(last_slice, 1);
-            sampler.sample(&last_logits)
+            let mut last_logits = state_for_gen.engine.cpu().finalize_logits(last_slice, 1);
+            guided_sample(&mut sampler, &mut guide, &mut last_logits, eos)
         };
 
         let mut generated: Vec<u32> = Vec::new();
@@ -2277,10 +2411,10 @@ pub(crate) async fn chat_completions_stream(
                         sampler.sample(&logits)
                     }
                 } else {
-                    let logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
+                    let mut logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
                         &[next_token], &mut cache, &inject_for_gen,
                     );
-                    sampler.sample(&logits)
+                    guided_sample(&mut sampler, &mut guide, &mut logits, eos)
                 };
                 if next_token == eos {
                     break;
@@ -2624,6 +2758,56 @@ mod tests {
     use crate::api::ChatMessage;
     use cortex::tokenizer::TokenType;
     use cortex::Tokenizer;
+
+    // --- Structured output (response_format) ---------------------------------
+
+    fn rf(v: serde_json::Value) -> Option<serde_json::Value> {
+        Some(v)
+    }
+
+    #[test]
+    fn response_format_parses_the_openai_shapes() {
+        assert!(parse_response_format(&None).unwrap().is_none());
+        assert!(parse_response_format(&rf(serde_json::json!({"type": "text"}))).unwrap().is_none());
+        assert!(parse_response_format(&rf(serde_json::json!({"type": "json_object"}))).unwrap().is_some());
+        let schema = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {"name": "traveler", "strict": true, "schema": {
+                "type": "object", "properties": {"po": {"type": "string"}}, "required": ["po"]
+            }}
+        });
+        assert!(parse_response_format(&rf(schema)).unwrap().is_some());
+    }
+
+    #[test]
+    fn response_format_errors_are_400s_naming_the_problem() {
+        let msg = |v: serde_json::Value| {
+            let (code, Json(body)) = parse_response_format(&rf(v)).unwrap_err();
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+            body["error"]["message"].as_str().unwrap().to_string()
+        };
+        assert!(msg(serde_json::json!({"type": "xml"})).contains("xml"));
+        assert!(msg(serde_json::json!({"type": "json_schema"})).contains("json_schema.schema"));
+        assert!(msg(serde_json::json!({"type": "json_schema", "json_schema": {"schema": {"type": "string", "pattern": "^a"}}}))
+            .contains("pattern"));
+        assert!(msg(serde_json::json!({"nope": 1})).contains("type"));
+    }
+
+    #[test]
+    fn structured_instruction_joins_or_adds_the_system_turn() {
+        let m = |role: &str, c: &str| ChatMessage {
+            role: role.into(), content: Some(c.into()), tool_calls: None, tool_call_id: None,
+        };
+        let out = with_structured_instruction(&[m("system", "You are Betty."), m("user", "hi")], "Respond in JSON.");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].content.as_deref(), Some("You are Betty.\n\nRespond in JSON."));
+        let out = with_structured_instruction(&[m("user", "hi")], "Respond in JSON.");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].role, "system");
+        assert_eq!(out[1].role, "user");
+        let schema_rf = serde_json::json!({"type": "json_schema", "json_schema": {"schema": {"type": "integer"}}});
+        assert!(structured_instruction(&schema_rf).contains(r#"{"type":"integer"}"#));
+    }
 
     // --- Review #24 ---------------------------------------------------------
 
