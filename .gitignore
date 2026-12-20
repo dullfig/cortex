@@ -4,3 +4,6 @@ target/
 models/
 __pycache__/
 *.pyc
+
+# browser-automation scratch (screenshots, snapshots)
+.playwright-mcp/

@@ -26,7 +26,7 @@ Serves the OpenAI wire format so any client (AgentOS `OpenAiClient`, curl, etc.)
 cortex-server --model path/to/model.gguf --port 8080
 ```
 
-Endpoints: `POST /v1/chat/completions`, `GET /v1/models`, `GET /health`
+Endpoints: `POST /v1/chat/completions`, `GET /v1/models`, `GET /health`, and `GET /chat`: a built-in browser chat page for trying the loaded model, with live tokens/s and time to first token
 
 ### cortex-local
 

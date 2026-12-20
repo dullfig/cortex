@@ -236,6 +236,14 @@ async fn tokenize(
 
 
 
+/// GET /chat: a small built-in chat page for trying the loaded model in a
+/// browser. Same origin as the API (no CORS), uses only the public
+/// `/v1/models` and streaming `/v1/chat/completions`, and shows tokens/s
+/// and time to first token per reply.
+async fn chat_ui() -> axum::response::Html<&'static str> {
+    axum::response::Html(include_str!("chat_ui.html"))
+}
+
 /// POST /v1/detokenize — convert token IDs back to text.
 ///
 /// Useful for resolving retrieval hits — given a hit at (offset, length),
@@ -505,6 +513,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/detokenize", post(detokenize))
         .route("/v1/models", get(list_models))
         .route("/health", get(health))
+        .route("/chat", get(chat_ui))
         .route("/metrics", get(metrics_endpoint));
 
     if cache_enabled {
@@ -539,6 +548,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shims = cli.enable_shims,
         "cortex-server ready",
     );
+    info!("chat in a browser: http://localhost:{}/chat", cli.port);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
