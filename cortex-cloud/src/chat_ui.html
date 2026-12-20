@@ -148,6 +148,17 @@
     background: var(--bench);
   }
   aside textarea { min-height: 6.5rem; resize: vertical; }
+  aside select {
+    width: 100%;
+    font: 14px var(--text-font);
+    color: var(--ink);
+    padding: .45rem .5rem;
+    border: 1px solid var(--line);
+    border-radius: .45rem;
+    background: var(--bench);
+  }
+  #schema { margin-top: .6rem; min-height: 9rem; font: 13px/1.45 "Cascadia Mono", Consolas, monospace; }
+  .stats .flag { color: var(--warn); }
   .pair { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; }
   aside button { padding: .6rem 1rem; }
 
@@ -155,7 +166,7 @@
     body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); height: 100vh; }
     aside { order: -1; border-left: 0; border-bottom: 1px solid var(--line); padding: 1rem; gap: .8rem; }
     #rate { font-size: 2.2rem; }
-    #settings, .meter-sub, .pair { display: none; }
+    #settings, .meter-sub, .pair, #format { display: none; }
     #model small { display: none; }
     aside { flex-direction: row; flex-wrap: wrap; align-items: baseline; justify-content: space-between; }
   }
@@ -198,6 +209,16 @@
       <label for="maxtok">Max tokens</label>
       <input id="maxtok" type="number" min="1" max="8192" step="1" value="512">
     </div>
+  </div>
+  <div id="format">
+    <label for="rf">Reply format</label>
+    <select id="rf">
+      <option value="text">Text</option>
+      <option value="json_object">Any JSON object</option>
+      <option value="json_schema">JSON schema</option>
+    </select>
+    <textarea id="schema" hidden aria-label="JSON schema" spellcheck="false"
+      placeholder='{"type": "object", "properties": {"part": {"type": "string"}, "quantity": {"type": "integer"}}, "required": ["part", "quantity"]}'></textarea>
   </div>
   <button id="reset" type="button" class="quiet">New chat</button>
 </aside>
@@ -250,6 +271,22 @@ function render(md) {
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
 }
 
+$("rf").addEventListener("change", () => { $("schema").hidden = $("rf").value !== "json_schema"; });
+
+// The request's response_format, from the Reply format panel.
+function responseFormat() {
+  const v = $("rf").value;
+  if (v === "text") return undefined;
+  if (v === "json_object") return { type: "json_object" };
+  let schema;
+  try {
+    schema = JSON.parse($("schema").value);
+  } catch (e) {
+    throw new Error("the JSON schema box does not hold valid JSON (" + e.message + ")");
+  }
+  return { type: "json_schema", json_schema: { name: "chat", schema } };
+}
+
 function fmt(sec) { return sec.toFixed(2) + " s"; }
 
 function setMeters(n, ttft, elapsed) {
@@ -274,9 +311,10 @@ async function send(text) {
   controller = new AbortController();
   $("send").textContent = "Stop";
   const t0 = performance.now();
-  let ttft = -1, n = 0, reply = "", failed = null;
+  let ttft = -1, n = 0, reply = "", failed = null, report = null;
 
   try {
+    const rf = responseFormat();
     const res = await fetch("/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -286,6 +324,7 @@ async function send(text) {
         stream: true,
         temperature: Number($("temp").value),
         max_tokens: Number($("maxtok").value),
+        response_format: rf,
       }),
       signal: controller.signal,
     });
@@ -309,6 +348,7 @@ async function send(text) {
         if (data === "[DONE]") continue;
         const j = JSON.parse(data);
         if (j.error) throw new Error(j.error.message || "generation failed");
+        if (j.cortex) report = j.cortex;
         const piece = j.choices?.[0]?.delta?.content;
         if (piece) {
           if (ttft < 0) ttft = (performance.now() - t0) / 1000;
@@ -336,6 +376,23 @@ async function send(text) {
     if (n > 1 && elapsed > ttft) stat(stats, ((n - 1) / (elapsed - ttft)).toFixed(1) + " tokens/s");
     if (ttft >= 0) stat(stats, "first token " + fmt(ttft));
     if (controller.signal.aborted) stat(stats, "stopped early");
+    // Structured output: show the JSON formatted, and the values where the
+    // schema overrode what the model wanted to write (worth checking).
+    const st = report && report.structured;
+    if (st) {
+      try {
+        body.innerHTML = render("```\n" + JSON.stringify(JSON.parse(reply), null, 2) + "\n```");
+      } catch (_) { /* leave as streamed */ }
+      for (const l of st.low_confidence || []) {
+        const s = document.createElement("span");
+        s.className = "flag";
+        s.title = "The schema overrode the model here: only " + Math.round(l.allowed_mass * 100) +
+          "% of its probability was on allowed values. Check this value.";
+        s.textContent = "check " + l.path + " (" + Math.round(l.allowed_mass * 100) + "%)";
+        stats.append(s);
+      }
+      if (st.forced_tokens > 0) stat(stats, "closed early to fit max tokens");
+    }
   }
   turn.append(stats);
   if (reply) history.push({ role: "assistant", content: reply });

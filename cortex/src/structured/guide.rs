@@ -36,6 +36,10 @@ pub trait Constraint: Clone + Send {
     fn shortest_completion(&self) -> Option<Vec<u8>>;
     /// Length of the shortest completion (may skip re-verification).
     fn completion_len(&self) -> usize;
+    /// Where the output is, as a JSON path (for confidence reports).
+    fn path(&self) -> String;
+    /// Inside a value (vs choosing structure); see `Matcher::writing_value`.
+    fn writing_value(&self) -> bool;
     /// `Some(room)` when any plain text (no `"`, `\`, control bytes) of up
     /// to `room` characters is valid here and keeps the state "in text".
     fn plain_text_room(&self) -> Option<usize>;
@@ -59,6 +63,12 @@ impl Constraint for Matcher {
     }
     fn plain_text_room(&self) -> Option<usize> {
         self.plain_string_room()
+    }
+    fn path(&self) -> String {
+        Matcher::path(self)
+    }
+    fn writing_value(&self) -> bool {
+        Matcher::writing_value(self)
     }
 }
 
@@ -239,6 +249,11 @@ impl TokenIndex {
     }
 
     #[cfg(test)]
+    pub(crate) fn first_prefix_token_for_tests(&self, bytes: &[u8]) -> (u32, usize) {
+        self.all.longest_prefix_token(bytes).expect("every byte has a token")
+    }
+
+    #[cfg(test)]
     pub(crate) fn first_token_for_tests(&self, bytes: &[u8]) -> Option<u32> {
         self.all.longest_prefix_token(bytes).filter(|&(_, n)| n == bytes.len()).map(|(t, _)| t)
     }
@@ -272,6 +287,20 @@ pub struct Guide<C: Constraint> {
     endgame: usize,
     /// Tokens forced onto the shortest completion so far.
     forced: usize,
+    /// Per JSON path: the lowest share of the model's own probability that
+    /// fell on allowed tokens. Low = the model wanted to write something
+    /// the schema forbids (e.g. "unknown" where a number belongs), so the
+    /// value there was forced: a field to review.
+    confidence: std::collections::BTreeMap<String, f32>,
+}
+
+/// A path where the constraint overrode the model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LowConfidence {
+    /// JSON path of the value (`$.quantity`).
+    pub path: String,
+    /// Lowest share of the model's probability on allowed tokens there.
+    pub allowed_mass: f32,
 }
 
 /// What the guide did to one step's logits.
@@ -281,6 +310,8 @@ pub enum Step {
     Free,
     /// Closing within the budget: exactly one token was left allowed.
     Forced,
+    /// The output is complete: only end-of-sequence was allowed.
+    End,
 }
 
 impl Guide<Matcher> {
@@ -298,13 +329,13 @@ impl Guide<Matcher> {
         if max_tokens < needed {
             return Err(GuideError::BudgetTooSmall { max_tokens, needed });
         }
-        Ok(Self { index, state, remaining: max_tokens, endgame, forced: 0 })
+        Ok(Self { index, state, remaining: max_tokens, endgame, forced: 0, confidence: Default::default() })
     }
 }
 
 impl<C: Constraint> Guide<C> {
     /// Masks `logits` in place: disallowed tokens become `-inf`.
-    pub fn mask_logits(&self, logits: &mut [f32]) -> Step {
+    pub fn mask_logits(&mut self, logits: &mut [f32]) -> Step {
         let eos = self.index.eos as usize;
         // Closed: only end of sequence.
         if self.state.is_closed() {
@@ -313,7 +344,7 @@ impl<C: Constraint> Guide<C> {
                     *l = f32::NEG_INFINITY;
                 }
             }
-            return Step::Forced;
+            return Step::End;
         }
         // Budget: when the tokens left equal the shortest completion's
         // length, follow that completion token by token.
@@ -356,6 +387,9 @@ impl<C: Constraint> Guide<C> {
         if self.state.is_complete() && eos < allowed.len() {
             allowed[eos] = true;
         }
+        if self.state.writing_value() {
+            self.record_confidence(logits, &allowed);
+        }
         for (l, ok) in logits.iter_mut().zip(allowed.iter()) {
             if !ok {
                 *l = f32::NEG_INFINITY;
@@ -366,6 +400,57 @@ impl<C: Constraint> Guide<C> {
             *l = f32::NEG_INFINITY;
         }
         Step::Free
+    }
+
+    /// Share of the model's probability (softmax at temperature 1 over the
+    /// unmasked logits) on the allowed tokens, kept per JSON path.
+    fn record_confidence(&mut self, logits: &[f32], allowed: &[bool]) {
+        let max = logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+        if !max.is_finite() {
+            return;
+        }
+        let (mut all, mut ok) = (0f64, 0f64);
+        for (i, &l) in logits.iter().enumerate() {
+            if !l.is_finite() {
+                continue;
+            }
+            let e = ((l - max) as f64).exp();
+            all += e;
+            if allowed.get(i).copied().unwrap_or(false) {
+                ok += e;
+            }
+        }
+        if all > 0.0 {
+            let mass = (ok / all) as f32;
+            let e = self.confidence.entry(self.state.path()).or_insert(1.0);
+            *e = e.min(mass);
+        }
+    }
+
+    /// The report returned to callers (`cortex.structured` in responses):
+    /// `low_confidence` paths below `threshold`, lowest first, each with
+    /// the share of the model's probability that was allowed, and how many
+    /// tokens the budget-aware close forced.
+    pub fn report(&self, threshold: f32) -> serde_json::Value {
+        let low: Vec<serde_json::Value> = self
+            .low_confidence(threshold)
+            .into_iter()
+            .map(|l| serde_json::json!({ "path": l.path, "allowed_mass": l.allowed_mass }))
+            .collect();
+        serde_json::json!({ "structured": { "low_confidence": low, "forced_tokens": self.forced } })
+    }
+
+    /// Paths where the model put less than `threshold` of its probability
+    /// on what the schema allowed, lowest first: values to review.
+    pub fn low_confidence(&self, threshold: f32) -> Vec<LowConfidence> {
+        let mut v: Vec<LowConfidence> = self
+            .confidence
+            .iter()
+            .filter(|(_, &m)| m < threshold)
+            .map(|(p, &m)| LowConfidence { path: p.clone(), allowed_mass: m })
+            .collect();
+        v.sort_by(|a, b| a.allowed_mass.total_cmp(&b.allowed_mass));
+        v
     }
 
     /// Advances on the token that was generated.

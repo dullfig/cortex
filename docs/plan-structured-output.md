@@ -91,3 +91,25 @@ That covers travelers, PO entry and form descriptions. `pattern` (regex),
 - Regex `pattern`, `$ref`, `format` validation (dates etc.: v2).
 - Mask on the GPU / constrained greedy on the GPU (a later speed step).
 - Tool-call constraining (the same machinery applies later).
+
+## Progress
+
+- **Phase 1 (PR #11):** schema -> byte-level matcher. Done.
+- **Phase 2 (PR #12):** token guide + `response_format` in cortex-server.
+  Found by tests and fixed: strict UTF-8, whitespace padding, budget jumps,
+  i64-sized integers, and the sampler treating the `-inf` mask as corruption
+  (temperature was silently ignored).
+- **Phase 3 (this PR):**
+  - **Confidence report:** per value path, the share of the model's
+    probability on allowed tokens; values under 0.5 are reported in
+    `cortex.structured.low_confidence`. Structure (keys, brackets) is
+    never scored; budget-forced tokens are counted separately.
+  - `response_format` in cortex-local (shared parsing in
+    `cortex::structured::response_format`;
+    `TransformerModel::generate_with` takes a token picker).
+  - Chat page: a "Reply format" panel; structured replies are shown
+    formatted, with flags.
+  - `api-spec.md` "Structured output" section.
+  - Verified in a browser on Llama-3.2-3B. A PO with no quantity under a
+    schema requiring an integer returns `"quantity": 0` with
+    `check $.quantity (2%)`. A complete PO returns correct values and no flags.
