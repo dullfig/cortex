@@ -498,6 +498,102 @@ fn path_names_the_value_being_written() {
 }
 
 #[test]
+fn pointer_names_the_value_being_written() {
+    let s = traveler_schema();
+    let at = |prefix: &str| matcher(s.clone()).feed(prefix.as_bytes()).unwrap().pointer();
+    assert_eq!(at(r#"{"po_number":"44"#), "/po_number");
+    assert_eq!(at(r#"{"po_number":"1","part":"p","quantity":5"#), "/quantity");
+    assert_eq!(
+        at(r#"{"po_number":"1","part":"p","quantity":1,"material":"304SS","operations":[{"seq":1,"op":"a"},{"seq":2"#),
+        "/operations/1/seq"
+    );
+    assert_eq!(at("{"), "");
+    // RFC 6901 escapes in property names.
+    let odd = json!({"type": "object", "properties": {"a/b~c": {"type": "integer"}}, "required": ["a/b~c"]});
+    assert_eq!(matcher(odd).feed(br#"{"a/b~c":4"#).unwrap().pointer(), "/a~1b~0c");
+}
+
+/// Per-value confidence: every leaf value gets the lowest probability the
+/// model gave to a token written in it, including values the schema
+/// allowed (where `low_confidence` stays silent).
+fn per_value_confidence_with(tok: &crate::tokenizer::Tokenizer) {
+    let index = Arc::new(TokenIndex::new(tok).unwrap());
+    let schema = json!({"type": "object",
+        "properties": {"quantity": {"type": "integer"},
+                       "status": {"type": "string", "enum": ["to_follow", "stated"]}},
+        "required": ["quantity", "status"]});
+    let mut guide = Guide::json(Arc::clone(&index), Arc::new(compile(&schema).unwrap()), 400).unwrap();
+    let n = index.n_vocab_for_tests();
+    // Feed `bytes` as structure: the guide's own choice, model indifferent.
+    let mut walk = |guide: &mut Guide<Matcher>, bytes: &[u8]| {
+        let mut fed = 0;
+        while fed < bytes.len() {
+            let (t, k) = index.first_prefix_token_for_tests(&bytes[fed..]);
+            let mut logits = vec![0f32; n];
+            logits[t as usize] = 40.0;
+            let step = guide.mask_logits(&mut logits);
+            guide.accept(t, step).unwrap();
+            fed += k;
+        }
+    };
+    walk(&mut guide, br#"{"quantity":"#);
+    // The model is torn between "0" and "7": both allowed, so nothing is
+    // flagged as forced, but the value written is uncertain.
+    let zero = index.first_token_for_tests(b"0").unwrap();
+    let seven = index.first_token_for_tests(b"7").unwrap();
+    let mut logits = vec![-30f32; n];
+    logits[zero as usize] = 0.0;
+    logits[seven as usize] = 0.0;
+    let step = guide.mask_logits(&mut logits);
+    // Write "7" (after a leading "0", JSON allows no further digits).
+    guide.accept(seven, step).unwrap();
+    // The comma ending the number is structure: it must not lower the score.
+    let comma = index.first_token_for_tests(b",").unwrap();
+    // Even odds between the comma and three more (allowed) digits: if the
+    // comma were scored, the value would drop to 0.25.
+    let mut logits = vec![-30f32; n];
+    for b in [&b","[..], b"5", b"3", b"8"] {
+        logits[index.first_token_for_tests(b).unwrap() as usize] = 0.0;
+    }
+    let step = guide.mask_logits(&mut logits);
+    guide.accept(comma, step).unwrap();
+    walk(&mut guide, br#""status":"#);
+    // The model confidently chooses the way-out enum value.
+    let q = index.first_token_for_tests(b"\"").unwrap();
+    let mut logits = vec![0f32; n];
+    logits[q as usize] = 40.0;
+    let step = guide.mask_logits(&mut logits);
+    guide.accept(q, step).unwrap();
+    walk(&mut guide, b"to_follow\"}");
+
+    let conf = guide.value_confidence();
+    let quantity = conf["/quantity"];
+    assert!((quantity - 0.5).abs() < 0.01, "torn between two digits: {conf:?}");
+    assert!(conf["/status"] > 0.9, "a confident enum choice scores high: {conf:?}");
+    assert_eq!(conf.len(), 2, "one entry per leaf value: {conf:?}");
+    assert!(guide.low_confidence(0.5).is_empty(), "nothing was forced: {:?}", guide.low_confidence(0.5));
+    let report = guide.report(0.5);
+    let s = &report["structured"];
+    assert_eq!(s["confidence_method"], "min_token_prob");
+    assert!((s["overall_confidence"].as_f64().unwrap() - quantity as f64).abs() < 1e-6);
+    assert!(s["confidence"]["/status"].is_number());
+}
+
+#[test]
+fn per_value_confidence_scores_every_value() {
+    let mut ran = false;
+    for file in ["Qwen2.5-0.5B-Instruct-Q4_K_M.gguf", "Llama-3.2-3B-Instruct-Q4_K_M.gguf"] {
+        let path = format!("{}/../models/{file}", env!("CARGO_MANIFEST_DIR"));
+        let Ok(gguf) = crate::gguf::GgufFile::open(&path) else { continue };
+        per_value_confidence_with(&crate::tokenizer::Tokenizer::from_gguf(&gguf).unwrap());
+        ran = true;
+    }
+    if !ran {
+        eprintln!("per_value_confidence_scores_every_value: no model vocabulary under models/; skipped");
+    }
+}
+
+#[test]
 fn a_model_fighting_the_schema_is_flagged() {
     let path = format!("{}/../models/Llama-3.2-3B-Instruct-Q4_K_M.gguf", env!("CARGO_MANIFEST_DIR"));
     let Ok(gguf) = crate::gguf::GgufFile::open(&path) else { return };

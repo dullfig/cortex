@@ -218,9 +218,36 @@ the one carrying `finish_reason`, has the same `cortex` field):
 ```json
 "cortex": {"structured": {
   "low_confidence": [{"path": "$.quantity", "allowed_mass": 0.02}],
-  "forced_tokens": 0
+  "forced_tokens": 0,
+  "confidence": {"/po_number": 0.97, "/quantity": 0.41, "/status": 0.93},
+  "confidence_method": "min_token_prob",
+  "overall_confidence": 0.41
 }}
 ```
+
+- `confidence`: **every leaf value written**, keyed by its RFC 6901 JSON
+  Pointer into the reply (`/lines/0/quantity`; `~` and `/` in names are
+  `~0` / `~1`), with a score from 0 to 1. Method `min_token_prob`: the
+  lowest probability the model itself gave (whole vocabulary, temperature
+  1, before the schema mask) to any token written in that value. Tokens
+  that only close a value (`,` or `}` after a number) are not counted.
+  Unlike `low_confidence`, this also catches a model torn between values
+  the schema allows: a quantity of `0` the model was unsure of, or the
+  enum value chosen (`"to_follow"` at 0.9 is a confident "can't tell").
+  Scores are a raw signal: calibrate thresholds per model and per method
+  on your own documents. **They cannot catch a model that is confidently
+  wrong.** Measured on Qwen 2.5-3B Q4_K_M: "quantity to be confirmed by the
+  buyer" under an integer-only schema gave `"quantity": 0` at 0.97, with no
+  `low_confidence` flag either; the same text under a schema with a way out
+  (`["integer","null"]` plus a status enum) gave `null` and `"to_follow"`,
+  both above 0.99. The schema's way out does more than any score. Values inside free-form objects (no
+  `properties`) use `*` for the key. Values cut short by the budget are
+  scored on the tokens written.
+- `confidence_method`: names the method, so thresholds can be calibrated
+  per method.
+- `overall_confidence`: the lowest per-value score, a convenience only
+  (`null` when no value was written). Never use it instead of the
+  per-value scores.
 
 - `low_confidence`: values where the schema overrode the model, i.e. less
   than half of the model's own probability was on allowed tokens while
