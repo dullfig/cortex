@@ -330,7 +330,13 @@ async function send(text) {
   stats.className = "stats";
   if (failed) {
     stats.classList.add("error");
-    stat(stats, "Stopped: " + failed);
+    const h = await fetch("/health").then(r => r.json()).catch(() => null);
+    if (h && h.status === "device_lost") {
+      stat(stats, "The GPU was reset by the graphics driver, so this server can no longer generate. Restart cortex-server, then reload this page.");
+      $("model").innerHTML = "GPU lost<small>Restart cortex-server.</small>";
+    } else {
+      stat(stats, "Stopped: " + failed);
+    }
   } else {
     stat(stats, n + " tokens");
     if (n > 1 && elapsed > ttft) stat(stats, ((n - 1) / (elapsed - ttft)).toFixed(1) + " tokens/s");

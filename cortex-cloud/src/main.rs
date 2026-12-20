@@ -292,7 +292,11 @@ async fn metrics_endpoint(
 
 async fn health(
     State(state): State<Arc<ServerState>>,
-) -> Json<HealthResponse> {
+) -> (StatusCode, Json<HealthResponse>) {
+    // A lost GPU device (e.g. a Windows TDR reset) never recovers: every
+    // generation fails until restart. Say so, with HTTP 503, so supervisors
+    // and the chat page see it instead of a cheerful "ready".
+    let lost = state.engine.gpu().device_lost.lock().ok().and_then(|g| g.clone());
     // Use try_lock so /health stays responsive even when cache_append /
     // cache_load are holding the pool mutex during a long forward pass.
     // Reporting "(busy)" is much better than letting health probes hang
@@ -309,8 +313,10 @@ async fn health(
         ),
         Err(_) => (0, 0), // pool busy; report zeros rather than hang
     };
-    Json(HealthResponse {
-        status: "ready".to_string(),
+    let code = if lost.is_some() { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+    (code, Json(HealthResponse {
+        status: if lost.is_some() { "device_lost" } else { "ready" }.to_string(),
+        error: lost,
         model: state.model_name.clone(),
         uptime_secs: state.start_time.elapsed().as_secs(),
         memory: HealthMemory {
@@ -318,7 +324,7 @@ async fn health(
             cache_pool_total_tokens: total_tokens,
             max_seq_len: state.max_seq_len,
         },
-    })
+    }))
 }
 
 

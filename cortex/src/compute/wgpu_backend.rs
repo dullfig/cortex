@@ -656,6 +656,11 @@ pub struct GpuDevice {
     /// (tile/workgroup specialization, f16-arith kernel selection) that
     /// aren't wired yet.
     pub profile: device_probe::DeviceProfile,
+    /// Set (with the reason) when the driver reports the device lost,
+    /// e.g. a Windows TDR reset. A lost device never recovers: every later
+    /// GPU call fails, so callers (cortex-server's /health) must report it
+    /// instead of claiming to be ready.
+    pub device_lost: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Identifier for one of the five vram-heaps cortex constructs on a
@@ -929,10 +934,21 @@ impl GpuDevice {
             }));
         }
 
+        let device_lost: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+        {
+            let flag = Arc::clone(&device_lost);
+            device.set_device_lost_callback(move |reason, msg| {
+                tracing::error!(?reason, message = %msg, "GPU device lost");
+                if let Ok(mut f) = flag.lock() {
+                    *f = Some(format!("{reason:?}: {msg}"));
+                }
+            });
+        }
+
         Some(Self {
             device, queue, pipelines, params_pool, vram_budget,
             transient_heap_a, transient_heap_b, transient_heap_c, weights_heap, host_readback_heap,
-            profile,
+            profile, device_lost,
         })
     }
 
