@@ -56,7 +56,7 @@ pub use tensor::FloatTensor;
 pub use gguf::{GgufFile, GgufError, GgmlType, TensorInfo, ModelConfig, MetadataValue};
 pub use tokenizer::Tokenizer;
 pub use loader::{load_model, LoadedModel};
-pub use chat_format::{ChatFormat, Turn};
+pub use chat_format::{ChatFormat, FormatSource, Turn};
 pub use layers::memory::{TransformerMemory, MemoryConfig, MemoryResult, MemoryRole, MemoryTier};
 pub use layers::ffn::FeedForward;
 pub use layers::trace::ForwardTrace;

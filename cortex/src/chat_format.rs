@@ -29,11 +29,53 @@ pub struct Turn<'a> {
     pub content: &'a str,
 }
 
+/// How the prompt format was chosen, for the load-time log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatSource {
+    /// Recognised from the GGUF's own `tokenizer.chat_template`.
+    Template,
+    /// The GGUF has no chat template; guessed from control tokens.
+    Vocabulary,
+    /// The GGUF's template is not a format cortex implements; guessed from
+    /// control tokens. Prompts may not match what the model was trained
+    /// on: the caller should warn.
+    UnknownTemplate,
+}
+
 impl ChatFormat {
-    /// Picks the format from the tokenizer's control tokens: Llama 3 when
-    /// the vocabulary has both `<|start_header_id|>` and `<|eot_id|>`,
-    /// otherwise ChatML (the previous, and only, behaviour).
+    /// Picks the format: from the model's own chat template when the GGUF
+    /// has one cortex recognises, otherwise from the tokenizer's control
+    /// tokens (Llama 3 when the vocabulary has both `<|start_header_id|>`
+    /// and `<|eot_id|>`, else ChatML).
     pub fn detect(tokenizer: &Tokenizer) -> Self {
+        Self::detect_with_source(tokenizer).0
+    }
+
+    /// [`Self::detect`], also saying how the format was chosen.
+    pub fn detect_with_source(tokenizer: &Tokenizer) -> (Self, FormatSource) {
+        match tokenizer.chat_template() {
+            Some(t) => match Self::from_template(t) {
+                Some(f) => (f, FormatSource::Template),
+                None => (Self::from_vocabulary(tokenizer), FormatSource::UnknownTemplate),
+            },
+            None => (Self::from_vocabulary(tokenizer), FormatSource::Vocabulary),
+        }
+    }
+
+    /// The format a chat template (Jinja source) renders, recognised by
+    /// the control tokens it writes. `None`: not a format cortex
+    /// implements. The template is never executed.
+    pub fn from_template(template: &str) -> Option<Self> {
+        if template.contains("<|start_header_id|>") && template.contains("<|eot_id|>") {
+            Some(ChatFormat::Llama3)
+        } else if template.contains("<|im_start|>") && template.contains("<|im_end|>") {
+            Some(ChatFormat::ChatMl)
+        } else {
+            None
+        }
+    }
+
+    fn from_vocabulary(tokenizer: &Tokenizer) -> Self {
         if tokenizer.token_id("<|start_header_id|>").is_some()
             && tokenizer.token_id("<|eot_id|>").is_some()
         {
@@ -137,6 +179,41 @@ mod tests {
     fn detects_format_from_vocabulary() {
         assert_eq!(ChatFormat::detect(&fixture(false)), ChatFormat::ChatMl);
         assert_eq!(ChatFormat::detect(&fixture(true)), ChatFormat::Llama3);
+        assert_eq!(ChatFormat::detect_with_source(&fixture(true)).1, FormatSource::Vocabulary);
+    }
+
+    /// Abridged real templates: enough of each to carry its control tokens.
+    const CHATML_TEMPLATE: &str = "{%- for message in messages %}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>' + '\\n' }}{%- endfor %}{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}";
+    const LLAMA3_TEMPLATE: &str = "{%- for message in messages %}{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\\n\\n'+ message['content'] | trim + '<|eot_id|>' }}{%- endfor %}{%- if add_generation_prompt %}{{- '<|start_header_id|>assistant<|end_header_id|>\\n\\n' }}{%- endif %}";
+    const GEMMA_TEMPLATE: &str = "{% for message in messages %}{{ '<start_of_turn>' + role + '\\n' + message['content'] | trim + '<end_of_turn>\\n' }}{% endfor %}{% if add_generation_prompt %}{{'<start_of_turn>model\\n'}}{% endif %}";
+
+    #[test]
+    fn recognises_formats_from_the_model_template() {
+        assert_eq!(ChatFormat::from_template(CHATML_TEMPLATE), Some(ChatFormat::ChatMl));
+        assert_eq!(ChatFormat::from_template(LLAMA3_TEMPLATE), Some(ChatFormat::Llama3));
+        assert_eq!(ChatFormat::from_template(GEMMA_TEMPLATE), None);
+    }
+
+    /// The model's own template wins over the vocabulary guess: a Llama 3
+    /// vocabulary whose template is ChatML gets ChatML.
+    #[test]
+    fn the_template_wins_over_the_vocabulary() {
+        let mut tok = fixture(true);
+        tok.set_chat_template(Some(CHATML_TEMPLATE.to_string()));
+        assert_eq!(ChatFormat::detect_with_source(&tok), (ChatFormat::ChatMl, FormatSource::Template));
+        // An unrecognised template falls back to the vocabulary, flagged.
+        tok.set_chat_template(Some(GEMMA_TEMPLATE.to_string()));
+        assert_eq!(ChatFormat::detect_with_source(&tok), (ChatFormat::Llama3, FormatSource::UnknownTemplate));
+    }
+
+    /// A real GGUF's template is read and recognised (needs `models/`).
+    #[test]
+    fn reads_the_template_from_a_real_gguf() {
+        let path = format!("{}/../models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf", env!("CARGO_MANIFEST_DIR"));
+        let Ok(gguf) = crate::gguf::GgufFile::open(&path) else { return };
+        let tok = Tokenizer::from_gguf(&gguf).unwrap();
+        assert!(tok.chat_template().is_some_and(|t| t.contains("<|im_start|>")));
+        assert_eq!(ChatFormat::detect_with_source(&tok), (ChatFormat::ChatMl, FormatSource::Template));
     }
 
     /// The Llama 3 prompt equals the official template rendered as one

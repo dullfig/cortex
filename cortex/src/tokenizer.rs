@@ -82,6 +82,10 @@ pub struct Tokenizer {
     /// Whether to add BOS token by default (from `tokenizer.ggml.add_bos_token`).
     /// Default: true (LLaMA). Qwen2 sets this to false.
     add_bos_default: bool,
+    /// The GGUF's `tokenizer.chat_template` (a Jinja template), if any.
+    /// Read only to recognise the prompt format (`ChatFormat::detect`);
+    /// cortex does not execute it.
+    chat_template: Option<String>,
     /// Control-type tokens (e.g. `<|im_start|>`, `<|im_end|>`, `<|endoftext|>`)
     /// that must be preserved as single token IDs during encoding rather
     /// than broken into BPE pieces. Populated from any vocab entry whose
@@ -244,6 +248,10 @@ impl Tokenizer {
             vocab, scores, token_types, bos_token_id, eos_token_id, mode, pre_type, &merges,
         )?;
         tok.add_bos_default = add_bos_default;
+        tok.chat_template = gguf
+            .get_metadata("tokenizer.chat_template")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         Ok(tok)
     }
 
@@ -397,6 +405,7 @@ impl Tokenizer {
             pre_type,
             merge_ranks,
             add_bos_default: true,
+            chat_template: None,
             special_tokens,
         })
     }
@@ -438,6 +447,14 @@ impl Tokenizer {
 
     /// Whether the model wants BOS token prepended by default.
     pub fn add_bos_default(&self) -> bool { self.add_bos_default }
+
+    /// The model's own chat template (`tokenizer.chat_template`), if the
+    /// GGUF has one.
+    pub fn chat_template(&self) -> Option<&str> { self.chat_template.as_deref() }
+
+    /// Sets the chat template (for tests and callers building a tokenizer
+    /// from parts).
+    pub fn set_chat_template(&mut self, template: Option<String>) { self.chat_template = template; }
 
     /// End-of-sequence token ID.
     pub fn eos_token_id(&self) -> u32 { self.eos_token_id }
