@@ -201,7 +201,11 @@ pub(crate) struct ModelEntry {
 
 #[derive(Serialize)]
 pub(crate) struct HealthResponse {
+    /// "ready", or "device_lost" (HTTP 503) after the GPU was reset.
     pub(crate) status: String,
+    /// Why the GPU device was lost (driver reason), when it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<String>,
     pub(crate) model: String,
     pub(crate) uptime_secs: u64,
     pub(crate) memory: HealthMemory,
