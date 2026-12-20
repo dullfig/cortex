@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cortex chat</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bench: #E9EDF1;
+    --ink: #1D2833;
+    --steel: #6B7A89;
+    --cobalt: #2C5BC7;
+    --panel: #FFFFFF;
+    --line: #CCD4DC;
+    --warn: #A33A2B;
+    --meter-font: "Bahnschrift", "DIN Alternate", "Roboto Condensed", "Arial Narrow", sans-serif;
+    --text-font: "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bench);
+    color: var(--ink);
+    font: 16px/1.55 var(--text-font);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 19rem;
+    grid-template-rows: 100vh;
+  }
+
+  /* Conversation */
+  main { display: flex; flex-direction: column; min-height: 0; }
+  #log {
+    flex: 1;
+    overflow-y: auto;
+    padding: 2rem 1.5rem 1rem;
+  }
+  .turn { max-width: 72ch; margin: 0 auto 1.4rem; }
+  .turn.user { text-align: right; }
+  .turn.user .text {
+    display: inline-block;
+    text-align: left;
+    background: var(--cobalt);
+    color: #fff;
+    padding: .55rem .9rem;
+    border-radius: .9rem .9rem .2rem .9rem;
+    white-space: pre-wrap;
+  }
+  .turn.model .text { white-space: pre-wrap; }
+  .turn.model strong { font-weight: 650; }
+  .turn.model code, .turn.model pre {
+    font: 14px/1.5 "Cascadia Mono", Consolas, monospace;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: .3rem;
+  }
+  .turn.model code { padding: 0 .25rem; }
+  .turn.model pre { padding: .6rem .8rem; overflow-x: auto; margin: .4rem 0; }
+  .turn.model .text:empty::before { content: "…"; color: var(--steel); }
+  .stats {
+    display: flex;
+    gap: 1.25rem;
+    margin-top: .35rem;
+    font: 13px/1.3 var(--meter-font);
+    color: var(--steel);
+    font-variant-numeric: tabular-nums;
+  }
+  .error { color: var(--warn); }
+  #empty {
+    max-width: 72ch;
+    margin: 18vh auto 0;
+    color: var(--steel);
+  }
+  #empty strong { color: var(--ink); font-weight: 600; }
+
+  form#compose {
+    display: flex;
+    gap: .6rem;
+    padding: .9rem 1.5rem 1.4rem;
+    max-width: calc(72ch + 3rem);
+    width: 100%;
+    margin: 0 auto;
+  }
+  textarea#msg {
+    flex: 1;
+    resize: none;
+    min-height: 2.9rem;
+    max-height: 12rem;
+    padding: .7rem .85rem;
+    font: inherit;
+    color: var(--ink);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: .55rem;
+  }
+  button {
+    font: 600 15px var(--text-font);
+    border-radius: .55rem;
+    border: 1px solid var(--cobalt);
+    background: var(--cobalt);
+    color: #fff;
+    padding: 0 1.2rem;
+    cursor: pointer;
+  }
+  button.quiet { background: transparent; color: var(--cobalt); }
+  button:disabled { opacity: .45; cursor: default; }
+  :focus-visible { outline: 3px solid color-mix(in srgb, var(--cobalt) 55%, transparent); outline-offset: 2px; }
+
+  /* Instrument panel */
+  aside {
+    background: var(--panel);
+    border-left: 1px solid var(--line);
+    padding: 1.6rem 1.4rem;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 1.3rem;
+  }
+  #model {
+    font: 500 1.15rem/1.25 var(--meter-font);
+    letter-spacing: .01em;
+  }
+  #model small { display: block; font: 13px var(--text-font); color: var(--steel); margin-top: .2rem; }
+  .meter {
+    font-family: var(--meter-font);
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+  #rate { font-size: 3.4rem; font-weight: 600; letter-spacing: -.02em; }
+  #rate-unit { font-size: 1rem; color: var(--steel); margin-left: .3rem; }
+  .meter-sub {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: .25rem .9rem;
+    margin-top: .8rem;
+    font: 14px/1.3 var(--meter-font);
+    color: var(--steel);
+  }
+  .meter-sub b { color: var(--ink); font-weight: 500; font-variant-numeric: tabular-nums; }
+  label { display: block; font-size: 14px; color: var(--steel); margin-bottom: .3rem; }
+  aside textarea, aside input {
+    width: 100%;
+    font: 14px/1.45 var(--text-font);
+    color: var(--ink);
+    padding: .5rem .6rem;
+    border: 1px solid var(--line);
+    border-radius: .45rem;
+    background: var(--bench);
+  }
+  aside textarea { min-height: 6.5rem; resize: vertical; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; }
+  aside button { padding: .6rem 1rem; }
+
+  @media (max-width: 760px) {
+    body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); height: 100vh; }
+    aside { order: -1; border-left: 0; border-bottom: 1px solid var(--line); padding: 1rem; gap: .8rem; }
+    #rate { font-size: 2.2rem; }
+    #settings, .meter-sub, .pair { display: none; }
+    #model small { display: none; }
+    aside { flex-direction: row; flex-wrap: wrap; align-items: baseline; justify-content: space-between; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+</style>
+</head>
+<body>
+<main>
+  <div id="log" aria-live="polite">
+    <p id="empty"><strong>Ask the loaded model anything.</strong> Replies stream in as they are generated; the panel shows tokens per second and time to first token while they do. Enter sends; Shift+Enter starts a new line.</p>
+  </div>
+  <form id="compose">
+    <textarea id="msg" rows="1" placeholder="Message the model" aria-label="Message"></textarea>
+    <button id="send" type="submit">Send</button>
+  </form>
+</main>
+
+<aside>
+  <div id="model">Connecting…<small>&nbsp;</small></div>
+
+  <div aria-label="Speed of the latest reply">
+    <div class="meter"><span id="rate">–</span><span id="rate-unit">tokens/s</span></div>
+    <div class="meter-sub">
+      <span>First token</span><b id="ttft">–</b>
+      <span>Tokens</span><b id="ntok">–</b>
+      <span>Total time</span><b id="total">–</b>
+    </div>
+  </div>
+
+  <div id="settings">
+    <label for="system">System prompt</label>
+    <textarea id="system" placeholder="Optional: instructions the model follows for the whole chat"></textarea>
+  </div>
+  <div class="pair">
+    <div>
+      <label for="temp">Temperature</label>
+      <input id="temp" type="number" min="0" max="2" step="0.1" value="0.7">
+    </div>
+    <div>
+      <label for="maxtok">Max tokens</label>
+      <input id="maxtok" type="number" min="1" max="8192" step="1" value="512">
+    </div>
+  </div>
+  <button id="reset" type="button" class="quiet">New chat</button>
+</aside>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const log = $("log");
+let history = [];
+let controller = null;
+let modelName = "local";
+
+fetch("/v1/models").then(r => r.json()).then(j => {
+  const m = (j.data && j.data[0]) || {};
+  modelName = m.id || "local";
+  $("model").innerHTML = "";
+  $("model").append(modelName);
+  const s = document.createElement("small");
+  s.textContent = "served by cortex on this machine";
+  $("model").append(s);
+}).catch(() => {
+  $("model").innerHTML = "Server not reachable<small>Start cortex-server, then reload this page.</small>";
+});
+
+function addTurn(role, text) {
+  $("empty")?.remove();
+  const turn = document.createElement("div");
+  turn.className = "turn " + role;
+  const body = document.createElement("div");
+  body.className = "text";
+  body.textContent = text;
+  turn.append(body);
+  log.append(turn);
+  log.scrollTop = log.scrollHeight;
+  return turn;
+}
+
+function stat(parent, text) {
+  const s = document.createElement("span");
+  s.textContent = text;
+  parent.append(s);
+}
+
+// Minimal, safe Markdown: escape everything first, then bold, inline code
+// and fenced code blocks only. Model output never becomes live HTML.
+function render(md) {
+  const esc = md.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return esc
+    .replace(/```[a-zA-Z0-9_-]*\n?([\s\S]*?)(```|$)/g, (_, code) => "<pre>" + code + "</pre>")
+    .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+}
+
+function fmt(sec) { return sec.toFixed(2) + " s"; }
+
+function setMeters(n, ttft, elapsed) {
+  const genTime = elapsed - ttft;
+  $("rate").textContent = n > 1 && genTime > 0 ? ((n - 1) / genTime).toFixed(1) : "–";
+  $("ttft").textContent = ttft >= 0 ? fmt(ttft) : "–";
+  $("ntok").textContent = n;
+  $("total").textContent = fmt(elapsed);
+}
+
+async function send(text) {
+  history.push({ role: "user", content: text });
+  addTurn("user", text);
+  const turn = addTurn("model", "");
+  const body = turn.querySelector(".text");
+
+  const messages = [];
+  const sys = $("system").value.trim();
+  if (sys) messages.push({ role: "system", content: sys });
+  messages.push(...history);
+
+  controller = new AbortController();
+  $("send").textContent = "Stop";
+  const t0 = performance.now();
+  let ttft = -1, n = 0, reply = "", failed = null;
+
+  try {
+    const res = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: modelName,
+        messages,
+        stream: true,
+        temperature: Number($("temp").value),
+        max_tokens: Number($("maxtok").value),
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const j = await res.json().catch(() => ({}));
+      throw new Error((j.error && j.error.message) || ("HTTP " + res.status));
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (data === "[DONE]") continue;
+        const j = JSON.parse(data);
+        if (j.error) throw new Error(j.error.message || "generation failed");
+        const piece = j.choices?.[0]?.delta?.content;
+        if (piece) {
+          if (ttft < 0) ttft = (performance.now() - t0) / 1000;
+          n += 1;
+          reply += piece;
+          body.innerHTML = render(reply);
+          setMeters(n, ttft, (performance.now() - t0) / 1000);
+          log.scrollTop = log.scrollHeight;
+        }
+      }
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") failed = e.message;
+  }
+
+  const elapsed = (performance.now() - t0) / 1000;
+  setMeters(n, ttft, elapsed);
+  const stats = document.createElement("div");
+  stats.className = "stats";
+  if (failed) {
+    stats.classList.add("error");
+    stat(stats, "Stopped: " + failed);
+  } else {
+    stat(stats, n + " tokens");
+    if (n > 1 && elapsed > ttft) stat(stats, ((n - 1) / (elapsed - ttft)).toFixed(1) + " tokens/s");
+    if (ttft >= 0) stat(stats, "first token " + fmt(ttft));
+    if (controller.signal.aborted) stat(stats, "stopped early");
+  }
+  turn.append(stats);
+  if (reply) history.push({ role: "assistant", content: reply });
+  else history.pop();
+  controller = null;
+  $("send").textContent = "Send";
+}
+
+$("compose").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (controller) { controller.abort(); return; }
+  const text = $("msg").value.trim();
+  if (!text) return;
+  $("msg").value = "";
+  $("msg").style.height = "";
+  send(text);
+});
+
+$("msg").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    $("compose").requestSubmit();
+  }
+});
+$("msg").addEventListener("input", () => {
+  const t = $("msg");
+  t.style.height = "auto";
+  t.style.height = Math.min(t.scrollHeight, 192) + "px";
+});
+
+$("reset").addEventListener("click", () => {
+  if (controller) controller.abort();
+  history = [];
+  log.innerHTML = '<p id="empty"><strong>New chat.</strong> The model has forgotten the previous conversation.</p>';
+  for (const id of ["rate", "ttft", "ntok", "total"]) $(id).textContent = "–";
+  $("msg").focus();
+});
+$("msg").focus();
+</script>
+</body>
+</html>
