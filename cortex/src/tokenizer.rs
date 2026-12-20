@@ -404,6 +404,35 @@ impl Tokenizer {
     /// Vocabulary size.
     pub fn vocab_size(&self) -> usize { self.vocab.len() }
 
+    /// The raw bytes token `id` writes into the output, exactly as decode
+    /// would produce them before UTF-8 assembly (byte-level BPE bytes;
+    /// SentencePiece pieces with the word marker as a space; byte-fallback
+    /// tokens as their single byte). `None` for BOS / EOS, control,
+    /// unknown, unused and user-defined tokens, and ids outside the
+    /// vocabulary: such tokens never appear inside constrained output.
+    /// Used by structured output to know what each token would write.
+    pub fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        if id == self.bos_token_id || id == self.eos_token_id {
+            return None;
+        }
+        let token_str = self.vocab.get(id as usize)?;
+        let token_type = *self.token_types.get(id as usize)?;
+        match token_type {
+            TokenType::Normal | TokenType::Byte => {}
+            _ => return None,
+        }
+        match self.mode {
+            BpeMode::Gpt2 => token_str.chars().map(gpt2_char_to_byte_strict).collect(),
+            BpeMode::SentencePiece => {
+                if token_type == TokenType::Byte {
+                    parse_byte_token(token_str).map(|b| vec![b])
+                } else {
+                    Some(token_str.replace('\u{2581}', " ").into_bytes())
+                }
+            }
+        }
+    }
+
     /// Beginning-of-sequence token ID.
     pub fn bos_token_id(&self) -> u32 { self.bos_token_id }
 
@@ -891,6 +920,20 @@ fn gpt2_byte_to_char(b: u8) -> char {
         }
     };
     char::from_u32(ch).unwrap()
+}
+
+/// Strict reverse GPT-2 mapping: `None` for a character that is not one
+/// of the 256 byte stand-ins (the lenient version maps it to `?`).
+fn gpt2_char_to_byte_strict(ch: char) -> Option<u8> {
+    let cp = ch as u32;
+    if matches!(cp, 33..=126 | 161..=172 | 174..=255) {
+        return Some(cp as u8);
+    }
+    if (256..256 + 68).contains(&cp) {
+        let offset = (cp - 256) as usize;
+        return (0..=255u8).filter(|&b| !matches!(b as u32, 33..=126 | 161..=172 | 174..=255)).nth(offset);
+    }
+    None
 }
 
 /// Reverse GPT-2 Unicode→byte mapping.
