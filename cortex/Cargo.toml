@@ -16,6 +16,8 @@ gpu = ["wgpu", "pollster", "bytemuck", "half", "vram-heap", "device-probe"]
 thiserror = "2"
 tracing = "0.1"
 rayon = "1"
+# JSON-schema parsing for structured output (cortex::structured).
+serde_json = { version = "1", features = ["preserve_order"] }
 # wgpu upgraded 24 → 29. default-features = false drops the DX12 + GLES
 # backends (which pull a windows-rs version conflict in wgpu 29 on
 # Windows); cortex uses Vulkan on the dev box. DX12/GLES support is a
