@@ -450,6 +450,27 @@ cortex needs to free memory for other users.
   In that case, subsequent requests with that `cache_id` get 404 and AgentOS
   does a full load — graceful degradation.
 
+### No content kept
+
+cortex never writes request or reply content (messages, schemas, tokenize
+text, generated text) to disk, to its logs, or to metric labels. Logs and
+`/metrics` carry counts, sizes, timings, ids and error types only. Content
+exists in memory for the life of the request and goes back to the caller.
+
+Checked by `pinky/e2e/e2e_no_content_kept.py`: it runs the server with
+cortex logging at `trace` in an empty working directory, sends a unique
+marker through chat, structured output, tokenize, a rejected request and a
+timed-out one (and gets it echoed in a reply), then finds the marker in no
+log line, no metric and no file.
+
+Outside this guarantee, all off by default and outside the stable API:
+- `CORTEX_RETRIEVE_HEAD_DUMP=<dir>` (retrieve mode, for research) writes
+  attention scores and shard names to files;
+- the cache endpoints log the client-chosen `cache_id`;
+- trace logging of third-party crates (`hyper`, `h2`, `axum`) is not
+  covered: leave `RUST_LOG` at its default (`info`) or limit `trace` to
+  `cortex` and `cortex_server`.
+
 ### `GET /health`
 
 For cloud-expert to poll during provisioning.
