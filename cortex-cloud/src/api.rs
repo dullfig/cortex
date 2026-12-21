@@ -27,6 +27,21 @@ use crate::shims::*;
 use crate::chat::*;
 use crate::cache::*;
 
+/// Body of `POST /v1/chat/completions`.
+///
+/// # Arguments
+/// Contract fields: `messages` ([`ChatMessage`]s), `max_tokens`,
+/// `temperature`, `seed` (same weights, prompt, settings and seed give the
+/// same reply), `timeout_ms` (1 to 86400000: a deadline for the whole
+/// request, GPU queueing included), `response_format`. Other fields exist
+/// for internal clients and are not part of the contract.
+///
+/// # Returns
+/// Not applicable (request body).
+///
+/// # Errors
+/// Malformed JSON is a `400`, a field of the wrong type a `422`, both
+/// before any generation. Unknown fields are ignored.
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
     #[allow(dead_code)]
@@ -143,6 +158,18 @@ pub(crate) fn default_max_tokens() -> u32 { 2048 }
 
 pub(crate) fn default_temperature() -> f32 { 0.7 }
 
+/// One turn of the conversation, in requests and in the reply.
+///
+/// # Arguments
+/// `role` (`"system"`, `"user"` or `"assistant"`) and `content` (text).
+/// Client text is always encoded literally: it cannot forge the model's
+/// control tokens.
+///
+/// # Returns
+/// In a reply: `role: "assistant"` and the generated `content`.
+///
+/// # Errors
+/// None of its own.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ChatMessage {
     pub(crate) role: String,
@@ -182,6 +209,26 @@ pub struct ToolCallFunction {
     pub(crate) arguments: String,
 }
 
+/// Reply of `POST /v1/chat/completions`.
+///
+/// # Arguments
+/// Not applicable (response body).
+///
+/// # Returns
+/// `id`, `model`, `choices` (one [`Choice`]), `usage` ([`Usage`]) and the
+/// `cortex` extension object:
+/// - `cortex.settings`, always: `model`, `weights_sha256`, `seed`,
+///   `sampling` (`"greedy"` or `"sample"`), `temperature`, `top_k`,
+///   `top_p`, `max_tokens`, so the reply can be re-run and its record
+///   says exactly what produced it;
+/// - `cortex.structured`, under `response_format`: `confidence` (every leaf
+///   value, keyed by JSON Pointer, 0 to 1), `confidence_method`
+///   (`"min_token_prob"`), `overall_confidence`, `low_confidence` (values
+///   the schema forced) and `forced_tokens`. Scores do not catch a model
+///   that is confidently wrong; give every field a way out in the schema.
+///
+/// # Errors
+/// See [`CHAT_COMPLETIONS`].
 #[derive(Serialize)]
 pub struct ChatResponse {
     pub(crate) id: String,
@@ -202,23 +249,68 @@ pub struct ChatResponse {
     pub(crate) cortex: Option<serde_json::Value>,
 }
 
+/// The one generated reply inside a [`ChatResponse`].
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `message` (a [`ChatMessage`]) and `finish_reason`: `"stop"` (the model
+/// finished) or `"length"` (`max_tokens` was reached; under
+/// `response_format` the JSON is still complete).
+///
+/// # Errors
+/// None of its own.
 #[derive(Serialize)]
 pub struct Choice {
     pub(crate) message: ChatMessage,
     pub(crate) finish_reason: String,
 }
 
+/// Token counts of one chat completion.
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `prompt_tokens` and `completion_tokens`.
+///
+/// # Errors
+/// None of its own.
 #[derive(Serialize)]
 pub struct Usage {
     pub(crate) prompt_tokens: u32,
     pub(crate) completion_tokens: u32,
 }
 
+/// Reply of `GET /v1/models`.
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `data`: a list with one [`ModelEntry`], the loaded model.
+///
+/// # Errors
+/// See [`MODELS`].
 #[derive(Serialize)]
 pub struct ModelsResponse {
     pub(crate) data: Vec<ModelEntry>,
 }
 
+/// The loaded model and its weights.
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `id`; `context_length` (tokens per request, prompt plus reply: budget
+/// documents against this); `trained_context_length`; `weights_file`; and
+/// `weights_sha256` (lowercase hex SHA-256 of the GGUF file, computed at
+/// startup). `object`, `created` and `owned_by` are fixed OpenAI fields.
+///
+/// # Errors
+/// None of its own.
 #[derive(Serialize)]
 pub struct ModelEntry {
     pub(crate) id: String,
@@ -253,6 +345,18 @@ pub(crate) fn file_sha256(path: &std::path::Path) -> std::io::Result<String> {
     Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Reply of `GET /health`.
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `status` (`"ready"`, or `"device_lost"` with `error` naming the driver
+/// reason), `model`, `uptime_secs`, and `memory` (cache-pool counts and
+/// `max_seq_len`).
+///
+/// # Errors
+/// See [`HEALTH`].
 #[derive(Serialize)]
 pub struct HealthResponse {
     /// "ready", or "device_lost" (HTTP 503) after the GPU was reset.
@@ -381,6 +485,16 @@ impl ShardMap {
     }
 }
 
+/// Body of `POST /v1/tokenize`.
+///
+/// # Arguments
+/// `text`; `add_bos` (optional, default: the model's own setting).
+///
+/// # Returns
+/// Not applicable (request body).
+///
+/// # Errors
+/// See [`TOKENIZE`].
 #[derive(Debug, Deserialize)]
 pub struct TokenizeRequest {
     pub(crate) text: String,
@@ -388,6 +502,16 @@ pub struct TokenizeRequest {
     pub(crate) add_bos: Option<bool>,
 }
 
+/// Reply of `POST /v1/tokenize`.
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `tokens` (the ids) and `count`.
+///
+/// # Errors
+/// None of its own.
 #[derive(Serialize)]
 pub struct TokenizeResponse {
     pub(crate) tokens: Vec<u32>,
