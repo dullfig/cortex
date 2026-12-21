@@ -31,6 +31,8 @@ mod chat;
 mod shims;
 mod state;
 mod security;
+/// The cortex API (the stable HTTP contract): see http_api.rs.
+mod http_api;
 
 use self::api::*;
 use self::cache::*;
@@ -558,11 +560,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Build router: always include completions, models, health, metrics.
     // Cache and retrieve endpoints are conditional on startup flags.
     let mut app = Router::new()
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/tokenize", post(tokenize))
+        .route(crate::http_api::CHAT_COMPLETIONS, post(chat_completions))
+        .route(crate::http_api::TOKENIZE, post(tokenize))
         .route("/v1/detokenize", post(detokenize))
-        .route("/v1/models", get(list_models))
-        .route("/health", get(health))
+        .route(crate::http_api::MODELS, get(list_models))
+        .route(crate::http_api::HEALTH, get(health))
         .route("/chat", get(chat_ui))
         .route("/metrics", get(metrics_endpoint));
 
