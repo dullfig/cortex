@@ -173,6 +173,8 @@ pub struct Metrics {
     // Token totals (chat_completions only — cache_* doesn't generate).
     prompt_tokens_total: AtomicU64,
     completion_tokens_total: AtomicU64,
+    /// Chat requests stopped by their caller-set `timeout_ms`.
+    timeouts_total: AtomicU64,
 
     // Per-endpoint duration histograms.
     chat_completions_duration: Histogram,
@@ -228,6 +230,7 @@ impl Metrics {
             cache_append_err: AtomicU64::new(0),
             prompt_tokens_total: AtomicU64::new(0),
             completion_tokens_total: AtomicU64::new(0),
+            timeouts_total: AtomicU64::new(0),
             chat_completions_duration: Histogram::new(),
             cache_load_duration: Histogram::new(),
             cache_append_duration: Histogram::new(),
@@ -314,6 +317,11 @@ impl Metrics {
         self.completion_tokens_total.fetch_add(completion, Ordering::Relaxed);
     }
 
+    /// A chat request stopped by its caller-set `timeout_ms`.
+    pub fn record_timeout(&self) {
+        self.timeouts_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn record_ttft(&self, duration_s: f64) {
         self.ttft.observe(duration_s);
     }
@@ -354,6 +362,10 @@ impl Metrics {
             self.prompt_tokens_total.load(Ordering::Relaxed));
         let _ = writeln!(out, "cortex_tokens_total{{kind=\"completion\"}} {}",
             self.completion_tokens_total.load(Ordering::Relaxed));
+
+        let _ = writeln!(out, "# HELP cortex_request_timeouts_total Chat requests stopped by their caller-set timeout_ms.");
+        let _ = writeln!(out, "# TYPE cortex_request_timeouts_total counter");
+        let _ = writeln!(out, "cortex_request_timeouts_total {}", self.timeouts_total.load(Ordering::Relaxed));
 
         let _ = writeln!(out, "# HELP cortex_request_duration_seconds End-to-end request wall time.");
         let _ = writeln!(out, "# TYPE cortex_request_duration_seconds histogram");
