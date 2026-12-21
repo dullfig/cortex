@@ -993,9 +993,66 @@ pub(crate) fn generate_stateless_gpu(
     Ok((out, guide.as_ref().map(structured_report)))
 }
 
+/// Longest `timeout_ms` accepted: 24 hours.
+pub(crate) const MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The deadline a request asked for, or the 400 for a bad one.
+pub(crate) fn request_deadline(
+    timeout_ms: Option<u64>,
+) -> Result<Option<std::time::Duration>, (StatusCode, Json<serde_json::Value>)> {
+    match timeout_ms {
+        None => Ok(None),
+        Some(ms) if (1..=MAX_TIMEOUT_MS).contains(&ms) => Ok(Some(std::time::Duration::from_millis(ms))),
+        Some(ms) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "invalid_timeout",
+                    "message": format!("timeout_ms must be between 1 and {MAX_TIMEOUT_MS}"),
+                    "timeout_ms": ms,
+                }
+            })),
+        )),
+    }
+}
+
+/// 504 for a request whose caller-set deadline passed.
+pub(crate) fn request_timeout_err(ms: u128) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        Json(serde_json::json!({
+            "error": {
+                "type": "request_timeout",
+                "message": format!("the request's timeout_ms ({ms}) passed; generation was stopped"),
+            }
+        })),
+    )
+}
+
+/// `POST /v1/chat/completions`. With `timeout_ms`, the request runs under
+/// that deadline: when it passes, the handler future is dropped, which
+/// trips its [`CancelOnDrop`] exactly as a client disconnect does, so the
+/// generation stops at its next decode step and releases the GPU.
 pub(crate) async fn chat_completions(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<ChatRequest>,
+) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
+    match request_deadline(req.timeout_ms)? {
+        None => chat_completions_inner(state, req).await,
+        Some(d) => match tokio::time::timeout(d, chat_completions_inner(state.clone(), req)).await {
+            Ok(r) => r,
+            Err(_) => {
+                state.metrics.record_timeout();
+                tracing::info!(timeout_ms = d.as_millis() as u64, "request timed out; generation stopped");
+                Err(request_timeout_err(d.as_millis()))
+            }
+        },
+    }
+}
+
+async fn chat_completions_inner(
+    state: Arc<ServerState>,
+    req: ChatRequest,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     // Telemetry: stamp on entry, mark success at each Ok return path.
     // Drop records duration + endpoint counter regardless. Streaming
@@ -3080,6 +3137,12 @@ mod tests {
         assert_eq!(sanitize_temperature(1e-40), Ok(Some(MIN_TEMPERATURE)));
         assert_eq!(sanitize_temperature(0.7), Ok(Some(0.7)));
         assert!(sampler_config_for(f32::NAN).is_err());
+        // timeout_ms: absent = no deadline; 0 and > 24 h are 400s.
+        assert_eq!(request_deadline(None).unwrap(), None);
+        assert_eq!(request_deadline(Some(1500)).unwrap(), Some(std::time::Duration::from_millis(1500)));
+        assert!(request_deadline(Some(0)).is_err());
+        assert!(request_deadline(Some(MAX_TIMEOUT_MS + 1)).is_err());
+        assert_eq!(request_timeout_err(1500).0, StatusCode::GATEWAY_TIMEOUT);
         // The cortex extension keeps the structured report and adds settings.
         let ext = cortex_extension(serde_json::json!({"seed": 5}), Some(serde_json::json!({"structured": {"forced_tokens": 0}})));
         assert_eq!(ext["settings"]["seed"], 5);

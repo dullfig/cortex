@@ -42,6 +42,15 @@ pub(crate) struct ChatRequest {
     /// temperature 0 (greedy).
     #[serde(default)]
     pub(crate) seed: Option<u64>,
+    /// Caller's deadline for the whole request, in milliseconds (queueing
+    /// for the GPU included). When it passes, the request is dropped: the
+    /// generation stops at its next decode step, the GPU is released, and
+    /// the caller gets 504 `request_timeout`. Absent: no deadline. Applies
+    /// to stateless requests; a cached (`cache_shards`) generation cannot
+    /// be interrupted and runs to its end (review #32). On a stream it
+    /// covers the time to the first byte.
+    #[serde(default)]
+    pub(crate) timeout_ms: Option<u64>,
     #[serde(default)]
     pub(crate) tools: Option<Vec<Tool>>,
     /// Ordered list of cache shard names to compose for this request.

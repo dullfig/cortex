@@ -120,6 +120,23 @@ echoes what produced it in `cortex.settings`:
 same messages with these settings. Under `response_format`, the same
 `cortex` object also carries `structured` (below).
 
+**Deadline — `timeout_ms`:**
+
+`timeout_ms` (integer, 1 to 86400000, optional) is the caller's deadline
+for the whole request, queueing for the GPU included. When it passes,
+generation stops at its next decode step, the GPU is released for the next
+request, and the reply is:
+
+```json
+504 {"error": {"type": "request_timeout",
+               "message": "the request's timeout_ms (1500) passed; generation was stopped"}}
+```
+
+Out of range is `400 invalid_timeout`. Absent: no deadline. It applies to
+stateless requests; a cached (`cache_shards`) generation cannot be
+interrupted and runs to its end. On a stream it covers the time to the
+first byte. Timeouts are counted in `cortex_request_timeouts_total`.
+
 **Extended field — `cache_id`:**
 
 The chat completions endpoint accepts an optional `cache_id` field that references
