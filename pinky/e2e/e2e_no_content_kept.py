@@ -90,7 +90,22 @@ def main():
                 "temperature": 0.0, "max_tokens": 24, "seed": 1,
             })
             echoed = code == 200 and marker in body
-            print(f"{'PASS' if echoed else 'FAIL'}  the marker reached the model and came back ({code})")
+            how = "plain echo"
+            if not echoed:
+                # Some models refuse to repeat a random code (Llama 3.2 3B
+                # answers that it looks like a password). Force the echo
+                # with structured output: a `const` field makes the model
+                # write the marker whatever it prefers, so the output side
+                # of the guarantee is always exercised.
+                code, body = post(url + "/v1/chat/completions", {
+                    "messages": [{"role": "user", "content": f"Repeat exactly this code: {marker}"}],
+                    "temperature": 0.0, "max_tokens": 40, "seed": 1,
+                    "response_format": {"type": "json_schema", "json_schema": {"name": "echo", "schema": {
+                        "type": "object", "properties": {"code": {"const": marker}}, "required": ["code"]}}},
+                })
+                echoed = code == 200 and marker in body
+                how = "forced with a const schema (the model would not echo it)"
+            print(f"{'PASS' if echoed else 'FAIL'}  the marker reached the model and came back ({code}, {how})")
             failures += not echoed
 
             # 2. Structured output, marker in the schema and the prompt.
