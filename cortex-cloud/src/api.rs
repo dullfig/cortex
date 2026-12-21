@@ -28,7 +28,7 @@ use crate::chat::*;
 use crate::cache::*;
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct ChatRequest {
+pub struct ChatRequest {
     #[allow(dead_code)]
     pub(crate) model: Option<String>,
     pub(crate) messages: Vec<ChatMessage>,
@@ -144,7 +144,7 @@ pub(crate) fn default_max_tokens() -> u32 { 2048 }
 pub(crate) fn default_temperature() -> f32 { 0.7 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub(crate) struct ChatMessage {
+pub struct ChatMessage {
     pub(crate) role: String,
     #[serde(default)]
     pub(crate) content: Option<String>,
@@ -155,21 +155,21 @@ pub(crate) struct ChatMessage {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub(crate) struct Tool {
+pub struct Tool {
     #[serde(rename = "type")]
     pub(crate) tool_type: String,
     pub(crate) function: ToolFunction,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub(crate) struct ToolFunction {
+pub struct ToolFunction {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) parameters: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub(crate) struct ToolCall {
+pub struct ToolCall {
     pub(crate) id: String,
     #[serde(rename = "type")]
     pub(crate) call_type: String,
@@ -177,13 +177,13 @@ pub(crate) struct ToolCall {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub(crate) struct ToolCallFunction {
+pub struct ToolCallFunction {
     pub(crate) name: String,
     pub(crate) arguments: String,
 }
 
 #[derive(Serialize)]
-pub(crate) struct ChatResponse {
+pub struct ChatResponse {
     pub(crate) id: String,
     pub(crate) model: String,
     pub(crate) choices: Vec<Choice>,
@@ -203,24 +203,24 @@ pub(crate) struct ChatResponse {
 }
 
 #[derive(Serialize)]
-pub(crate) struct Choice {
+pub struct Choice {
     pub(crate) message: ChatMessage,
     pub(crate) finish_reason: String,
 }
 
 #[derive(Serialize)]
-pub(crate) struct Usage {
+pub struct Usage {
     pub(crate) prompt_tokens: u32,
     pub(crate) completion_tokens: u32,
 }
 
 #[derive(Serialize)]
-pub(crate) struct ModelsResponse {
+pub struct ModelsResponse {
     pub(crate) data: Vec<ModelEntry>,
 }
 
 #[derive(Serialize)]
-pub(crate) struct ModelEntry {
+pub struct ModelEntry {
     pub(crate) id: String,
     pub(crate) object: String,
     pub(crate) created: u64,
@@ -254,7 +254,7 @@ pub(crate) fn file_sha256(path: &std::path::Path) -> std::io::Result<String> {
 }
 
 #[derive(Serialize)]
-pub(crate) struct HealthResponse {
+pub struct HealthResponse {
     /// "ready", or "device_lost" (HTTP 503) after the GPU was reset.
     pub(crate) status: String,
     /// Why the GPU device was lost (driver reason), when it was.
@@ -266,7 +266,7 @@ pub(crate) struct HealthResponse {
 }
 
 #[derive(Serialize)]
-pub(crate) struct HealthMemory {
+pub struct HealthMemory {
     pub(crate) cache_pool_size: usize,
     pub(crate) cache_pool_total_tokens: usize,
     pub(crate) max_seq_len: usize,
@@ -382,14 +382,14 @@ impl ShardMap {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct TokenizeRequest {
+pub struct TokenizeRequest {
     pub(crate) text: String,
     #[serde(default)]
     pub(crate) add_bos: Option<bool>,
 }
 
 #[derive(Serialize)]
-pub(crate) struct TokenizeResponse {
+pub struct TokenizeResponse {
     pub(crate) tokens: Vec<u32>,
     pub(crate) count: usize,
 }

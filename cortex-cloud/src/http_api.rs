@@ -47,7 +47,7 @@
 /// `400 invalid_timeout`, `400 context_length_exceeded`,
 /// `504 request_timeout` (the deadline passed; generation was stopped),
 /// `503 vram_exhausted`, `500 internal_generation_error`, `401 unauthorized`.
-pub(crate) const CHAT_COMPLETIONS: &str = "/v1/chat/completions";
+pub const CHAT_COMPLETIONS: &str = "/v1/chat/completions";
 
 /// The loaded model, and exactly which weights.
 ///
@@ -61,7 +61,7 @@ pub(crate) const CHAT_COMPLETIONS: &str = "/v1/chat/completions";
 ///
 /// # Errors
 /// `401 unauthorized` only.
-pub(crate) const MODELS: &str = "/v1/models";
+pub const MODELS: &str = "/v1/models";
 
 /// Whether the server can take requests.
 ///
@@ -74,7 +74,7 @@ pub(crate) const MODELS: &str = "/v1/models";
 /// # Errors
 /// `503` with `status: "device_lost"` and the driver's reason after the
 /// GPU was reset (restart the server); `401 unauthorized`.
-pub(crate) const HEALTH: &str = "/health";
+pub const HEALTH: &str = "/health";
 
 /// Counts the tokens a text takes, to budget long documents before
 /// sending them.
@@ -88,7 +88,7 @@ pub(crate) const HEALTH: &str = "/health";
 /// # Errors
 /// `400 input_too_long` when the text is larger than the context could
 /// ever hold; `401 unauthorized`.
-pub(crate) const TOKENIZE: &str = "/v1/tokenize";
+pub const TOKENIZE: &str = "/v1/tokenize";
 
 /// Body of `POST /v1/chat/completions`.
 ///
@@ -105,7 +105,7 @@ pub(crate) const TOKENIZE: &str = "/v1/tokenize";
 /// # Errors
 /// Malformed JSON is a `400`, a field of the wrong type a `422`, both
 /// before any generation. Unknown fields are ignored.
-pub(crate) use crate::api::ChatRequest;
+pub use crate::api::ChatRequest;
 
 /// One turn of the conversation, in requests and in the reply.
 ///
@@ -119,7 +119,7 @@ pub(crate) use crate::api::ChatRequest;
 ///
 /// # Errors
 /// None of its own.
-pub(crate) use crate::api::ChatMessage;
+pub use crate::api::ChatMessage;
 
 /// Reply of `POST /v1/chat/completions`.
 ///
@@ -141,7 +141,7 @@ pub(crate) use crate::api::ChatMessage;
 ///
 /// # Errors
 /// See [`CHAT_COMPLETIONS`].
-pub(crate) use crate::api::ChatResponse;
+pub use crate::api::ChatResponse;
 
 /// The one generated reply inside a [`ChatResponse`].
 ///
@@ -155,7 +155,7 @@ pub(crate) use crate::api::ChatResponse;
 ///
 /// # Errors
 /// None of its own.
-pub(crate) use crate::api::Choice;
+pub use crate::api::Choice;
 
 /// Token counts of one chat completion.
 ///
@@ -167,7 +167,7 @@ pub(crate) use crate::api::Choice;
 ///
 /// # Errors
 /// None of its own.
-pub(crate) use crate::api::Usage;
+pub use crate::api::Usage;
 
 /// Reply of `GET /v1/models`.
 ///
@@ -179,7 +179,7 @@ pub(crate) use crate::api::Usage;
 ///
 /// # Errors
 /// See [`MODELS`].
-pub(crate) use crate::api::ModelsResponse;
+pub use crate::api::ModelsResponse;
 
 /// The loaded model and its weights.
 ///
@@ -194,7 +194,7 @@ pub(crate) use crate::api::ModelsResponse;
 ///
 /// # Errors
 /// None of its own.
-pub(crate) use crate::api::ModelEntry;
+pub use crate::api::ModelEntry;
 
 /// Reply of `GET /health`.
 ///
@@ -208,7 +208,7 @@ pub(crate) use crate::api::ModelEntry;
 ///
 /// # Errors
 /// See [`HEALTH`].
-pub(crate) use crate::api::HealthResponse;
+pub use crate::api::HealthResponse;
 
 /// Body of `POST /v1/tokenize`.
 ///
@@ -220,7 +220,7 @@ pub(crate) use crate::api::HealthResponse;
 ///
 /// # Errors
 /// See [`TOKENIZE`].
-pub(crate) use crate::api::TokenizeRequest;
+pub use crate::api::TokenizeRequest;
 
 /// Reply of `POST /v1/tokenize`.
 ///
@@ -232,4 +232,4 @@ pub(crate) use crate::api::TokenizeRequest;
 ///
 /// # Errors
 /// None of its own.
-pub(crate) use crate::api::TokenizeResponse;
+pub use crate::api::TokenizeResponse;
