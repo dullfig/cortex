@@ -37,3 +37,9 @@ base64 = "0.22"
 # SHA-256 of the weights file, reported in /v1/models and every reply
 # so clients can check for unmodified publisher weights.
 sha2 = "0.10"
+# Built-in TLS (--tls-cert / --tls-key) on the ring backend, so the server
+# builds on Windows with no C toolchain beyond MSVC.
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# Constant-time bearer-key comparison.
+subtle = "2"

@@ -30,6 +30,7 @@ mod cache;
 mod chat;
 mod shims;
 mod state;
+mod security;
 
 use self::api::*;
 use self::cache::*;
@@ -52,9 +53,29 @@ struct Cli {
     #[arg(long, short, default_value = "8080")]
     port: u16,
 
-    /// Bind address.
-    #[arg(long, default_value = "0.0.0.0")]
+    /// Bind address. Default loopback only. Any other address needs TLS
+    /// and a bearer key (or --behind-proxy).
+    #[arg(long, default_value = "127.0.0.1")]
     bind: String,
+
+    /// File holding the bearer key. When set, every endpoint requires
+    /// `Authorization: Bearer <key>` (401 otherwise). At least 16
+    /// characters; surrounding whitespace is ignored.
+    #[arg(long)]
+    api_key_file: Option<String>,
+
+    /// TLS certificate chain (PEM). With --tls-key, the server speaks HTTPS.
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<String>,
+
+    /// TLS private key (PEM) for --tls-cert.
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<String>,
+
+    /// A proxy in front terminates TLS and checks auth (the Docker deploy's
+    /// Caddy), so a non-loopback bind without them is allowed.
+    #[arg(long)]
+    behind_proxy: bool,
 
     /// Maximum sequence length for KV cache.
     #[arg(long, default_value = "4096")]
@@ -371,6 +392,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cli = Cli::parse();
 
+    // Who may call, and over what (security.rs). Checked before the model
+    // loads, so a misconfigured server fails in a second, not a minute.
+    let api_key = cli.api_key_file.as_deref().map(crate::security::load_api_key).transpose()?;
+    crate::security::check_exposure(&cli.bind, cli.tls_cert.is_some(), api_key.is_some(), cli.behind_proxy)?;
+
     if cli.enable_test_hooks {
         if let Some(n) = std::env::var("CORTEX_TEST_PANIC_AFTER_TOKENS")
             .ok()
@@ -561,6 +587,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = app
         .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(state);
+    // Bearer auth wraps every route (outermost, so a 401 costs nothing).
+    let app = match &api_key {
+        Some(key) => app.layer(axum::middleware::from_fn_with_state(key.clone(), crate::security::require_bearer)),
+        None => app,
+    };
 
     let addr = format!("{}:{}", cli.bind, cli.port);
     info!(
@@ -570,12 +601,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         retrieve = retrieve_enabled,
         polar = polar_cache_enabled,
         shims = cli.enable_shims,
+        tls = cli.tls_cert.is_some(),
+        auth = api_key.is_some(),
+        behind_proxy = cli.behind_proxy,
         "cortex-server ready",
     );
-    info!("chat in a browser: http://localhost:{}/chat", cli.port);
 
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app).await?;
+    match (&cli.tls_cert, &cli.tls_key) {
+        (Some(cert), Some(key)) => {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+                .await
+                .map_err(|e| format!("TLS certificate/key ({cert}, {key}): {e}"))?;
+            let sock: std::net::SocketAddr = tokio::net::lookup_host(&addr)
+                .await?
+                .next()
+                .ok_or_else(|| format!("cannot resolve {addr}"))?;
+            axum_server::bind_rustls(sock, tls).serve(app.into_make_service()).await?;
+        }
+        _ => {
+            if api_key.is_none() {
+                info!("chat in a browser: http://localhost:{}/chat", cli.port);
+            }
+            let listener = tokio::net::TcpListener::bind(&addr).await?;
+            axum::serve(listener, app).await?;
+        }
+    }
 
     Ok(())
 }
