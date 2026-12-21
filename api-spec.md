@@ -95,6 +95,31 @@ The only endpoint that matters for AgentOS integration.
 }
 ```
 
+**Repeatability — `seed` and `cortex.settings`:**
+
+`seed` (integer, optional) seeds sampling. With the same weights, prompt,
+settings and seed, the reply is the same. At `temperature: 0` decoding is
+greedy and the seed does not matter. Without a seed, one is drawn (below
+2^53, so any JSON reader holds it exactly).
+
+Every chat response (non-streaming body; on a stream, the final chunk)
+echoes what produced it in `cortex.settings`:
+
+```json
+"cortex": {"settings": {
+  "model": "qwen2.5-3b-instruct",
+  "weights_sha256": "626b4a66…c62d",
+  "seed": 42,
+  "sampling": "sample",
+  "temperature": 1.0, "top_k": 40, "top_p": 0.95,
+  "max_tokens": 24
+}}
+```
+
+`sampling` is `"greedy"` at temperature 0. To re-run a reply, send the
+same messages with these settings. Under `response_format`, the same
+`cortex` object also carries `structured` (below).
+
 **Extended field — `cache_id`:**
 
 The chat completions endpoint accepts an optional `cache_id` field that references
@@ -269,20 +294,31 @@ returns the same report in `ChatResponse.cortex`. Unsupported formats are
 
 ### `GET /v1/models`
 
-Optional but nice — lets the pipeline discover what's loaded.
+What is loaded, and exactly which weights.
 
 ```json
 {
   "data": [
     {
-      "id": "qwen-30b",
+      "id": "qwen2.5-3b-instruct",
       "object": "model",
-      "created": 1712300000,
-      "owned_by": "cortex"
+      "created": 0,
+      "owned_by": "cortex",
+      "context_length": 4096,
+      "trained_context_length": 32768,
+      "weights_file": "qwen2.5-3b-instruct-q4_k_m.gguf",
+      "weights_sha256": "626b4a66…c62d"
     }
   ]
 }
 ```
+
+- `context_length`: tokens this server accepts per request, prompt plus
+  reply (`--max-seq-len`). Budget documents against this.
+- `trained_context_length`: what the model was trained for (GGUF metadata).
+- `weights_sha256`: SHA-256 (lowercase hex) of the GGUF file, computed at
+  startup. Compare it with the publisher's published hash to check the
+  weights are unmodified.
 
 ### `POST /v1/cache/load`
 

@@ -34,3 +34,6 @@ ort = { version = "=2.0.0-rc.12", features = ["download-binaries"] }
 # (`{"manifest":{...},"onnx_base64":"..."}`). Avoids axum-multipart
 # dep churn and matches AgentOS's preferred upload shape.
 base64 = "0.22"
+# SHA-256 of the weights file, reported in /v1/models and every reply
+# so clients can check for unmodified publisher weights.
+sha2 = "0.10"

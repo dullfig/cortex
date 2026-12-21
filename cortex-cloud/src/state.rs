@@ -226,6 +226,12 @@ pub(crate) struct ServerState {
     /// driver after ~3 requests.
     pub(crate) composition: Mutex<Option<ComposedEntry>>,
     pub(crate) model_name: String,
+    /// SHA-256 (lowercase hex) of the loaded GGUF file, computed at startup,
+    /// so a client can check the weights are the publisher's unmodified
+    /// file and record which exact weights produced each reply.
+    pub(crate) weights_sha256: String,
+    /// File name of the loaded GGUF (no directory).
+    pub(crate) weights_file: String,
     pub(crate) start_time: Instant,
     pub(crate) max_seq_len: usize,
     /// Review #6: cap on resident cache shards (see --max-cache-shards).
