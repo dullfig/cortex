@@ -341,6 +341,14 @@ pub fn load_from_gguf(
     // loader or the forward pass would divide by or assert on.
     config.validate()?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
+    match crate::chat_format::ChatFormat::detect_with_source(&tokenizer) {
+        (format, crate::chat_format::FormatSource::UnknownTemplate) => tracing::warn!(
+            ?format,
+            "the model's chat template is not a format cortex implements (ChatML, Llama 3); \
+             prompts use the format guessed from its vocabulary and may not match its training"
+        ),
+        (format, source) => info!(?format, ?source, "chat format"),
+    }
 
     info!(
         vocab_size = config.vocab_size,
