@@ -36,6 +36,12 @@ pub(crate) struct ChatRequest {
     pub(crate) max_tokens: u32,
     #[serde(default = "default_temperature")]
     pub(crate) temperature: f32,
+    /// Sampling seed. With the same model, prompt, settings and seed, a
+    /// reply is reproducible. Absent: a fresh seed is drawn; either way
+    /// the seed used is echoed in `cortex.settings`. Irrelevant at
+    /// temperature 0 (greedy).
+    #[serde(default)]
+    pub(crate) seed: Option<u64>,
     #[serde(default)]
     pub(crate) tools: Option<Vec<Tool>>,
     /// Ordered list of cache shard names to compose for this request.
@@ -210,6 +216,32 @@ pub(crate) struct ModelEntry {
     pub(crate) object: String,
     pub(crate) created: u64,
     pub(crate) owned_by: String,
+    /// Tokens of context this server accepts per request (prompt plus
+    /// reply): the served window, `--max-seq-len`.
+    pub(crate) context_length: usize,
+    /// The context length the model was trained for (GGUF metadata).
+    pub(crate) trained_context_length: u32,
+    /// File name of the loaded GGUF.
+    pub(crate) weights_file: String,
+    /// SHA-256 (lowercase hex) of the loaded GGUF file.
+    pub(crate) weights_sha256: String,
+}
+
+/// SHA-256 of a file, lowercase hex, read in 8 MB chunks.
+pub(crate) fn file_sha256(path: &std::path::Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 8 * 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[derive(Serialize)]

@@ -272,6 +272,10 @@ async fn list_models(
             object: "model".to_string(),
             created: 0,
             owned_by: "cortex".to_string(),
+            context_length: state.max_seq_len,
+            trained_context_length: state.config.context_length,
+            weights_file: state.weights_file.clone(),
+            weights_sha256: state.weights_sha256.clone(),
         }],
     })
 }
@@ -382,6 +386,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!(model = %cli.model, "loading model");
     let loaded = cortex::load_model(&cli.model)?;
+    let hash_started = Instant::now();
+    let weights_sha256 = crate::api::file_sha256(std::path::Path::new(&cli.model))?;
+    let weights_file = std::path::Path::new(&cli.model)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    info!(
+        sha256 = %weights_sha256,
+        seconds = hash_started.elapsed().as_secs_f32(),
+        "weights file hashed",
+    );
 
     let model_name = loaded
         .config
@@ -428,6 +443,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         gpu_gate: GpuGate::new(),
         composition: Mutex::new(None),
         model_name: model_name.clone(),
+        weights_sha256,
+        weights_file,
         start_time: Instant::now(),
         max_seq_len: cli.max_seq_len,
         max_cache_shards: cli.max_cache_shards,

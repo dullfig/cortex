@@ -241,6 +241,45 @@ pub(crate) fn sampler_config_for(
     }
 }
 
+/// Largest integer every JSON reader holds exactly (2^53 - 1): drawn seeds
+/// stay below it so a client parsing numbers as doubles can replay them.
+pub(crate) const MAX_JSON_SAFE_SEED: u64 = (1 << 53) - 1;
+
+/// An f32 setting as a short decimal (0.95, not 0.949999988).
+fn short(x: f32) -> f64 {
+    (x as f64 * 1e6).round() / 1e6
+}
+
+/// The settings that actually produced a reply, echoed in every chat
+/// response as `cortex.settings` so the reply can be re-run and its record
+/// says exactly what produced it: model, weights hash, seed, sampling.
+pub(crate) fn settings_report(
+    state: &ServerState,
+    sampler: &SamplerConfig,
+    seed: u64,
+    max_tokens: usize,
+) -> serde_json::Value {
+    let greedy = sampler.temperature <= 0.0;
+    serde_json::json!({
+        "model": state.model_name,
+        "weights_sha256": state.weights_sha256,
+        "seed": seed,
+        "sampling": if greedy { "greedy" } else { "sample" },
+        "temperature": short(sampler.temperature),
+        "top_k": sampler.top_k,
+        "top_p": short(sampler.top_p),
+        "max_tokens": max_tokens,
+    })
+}
+
+/// The `cortex` extension object of a chat response: `settings` always,
+/// `structured` under `response_format`.
+pub(crate) fn cortex_extension(settings: serde_json::Value, structured: Option<serde_json::Value>) -> serde_json::Value {
+    let mut ext = structured.unwrap_or_else(|| serde_json::json!({}));
+    ext["settings"] = settings;
+    ext
+}
+
 /// 404 for a shard id that is not (or no longer) in the pool.
 pub(crate) fn cache_not_found_err(id: &str) -> (StatusCode, Json<serde_json::Value>) {
     (
@@ -1290,8 +1329,9 @@ pub(crate) async fn chat_completions(
     let sampler_config = sampler_config_for(req.temperature)?;
 
     let eos = state.tokenizer.eos_token_id();
-    let seed = rand_seed();
+    let seed = req.seed.unwrap_or_else(|| rand_seed() & MAX_JSON_SAFE_SEED);
     let max_tokens = req.max_tokens as usize;
+    let settings = settings_report(&state, &sampler_config, seed, max_tokens);
     // Review #1: the cached single-shard path may CLAMP max_tokens to the
     // room left in the resident cache. finish_reason must compare against
     // the value actually used for generation, not the raw request.
@@ -2171,7 +2211,7 @@ pub(crate) async fn chat_completions(
             completion_tokens: completion_len,
         },
         metadata: gate_metadata,
-        cortex: structured_out,
+        cortex: Some(cortex_extension(settings, structured_out)),
     };
 
     state.metrics.record_tokens(0, completion_len as u64);
@@ -2219,8 +2259,9 @@ pub(crate) async fn chat_completions_stream(
     // `logit / temperature` can never overflow into a NaN sampler panic.
     let sampler_config = sampler_config_for(req.temperature)?;
     let eos = state.tokenizer.eos_token_id();
-    let seed = rand_seed();
+    let seed = req.seed.unwrap_or_else(|| rand_seed() & MAX_JSON_SAFE_SEED);
     let max_tokens = req.max_tokens as usize;
+    let settings = settings_report(&state, &sampler_config, seed, max_tokens);
 
     let chunk_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let model_name = state.model_name.clone();
@@ -2423,7 +2464,7 @@ pub(crate) async fn chat_completions_stream(
         let finish = if generated.len() >= max_tokens { "length" } else { "stop" };
         state_for_gen.metrics.record_tokens(0, generated.len() as u64);
         telemetry.mark_success();
-        let report = guide.as_ref().map(structured_report);
+        let report = Some(cortex_extension(settings, guide.as_ref().map(structured_report)));
         let _ = tx.blocking_send(StreamMessage::Finish(finish.to_string(), report));
         // Cache dropped on scope exit.
     });
@@ -3039,6 +3080,13 @@ mod tests {
         assert_eq!(sanitize_temperature(1e-40), Ok(Some(MIN_TEMPERATURE)));
         assert_eq!(sanitize_temperature(0.7), Ok(Some(0.7)));
         assert!(sampler_config_for(f32::NAN).is_err());
+        // The cortex extension keeps the structured report and adds settings.
+        let ext = cortex_extension(serde_json::json!({"seed": 5}), Some(serde_json::json!({"structured": {"forced_tokens": 0}})));
+        assert_eq!(ext["settings"]["seed"], 5);
+        assert_eq!(ext["structured"]["forced_tokens"], 0);
+        assert_eq!(cortex_extension(serde_json::json!({"seed": 1}), None), serde_json::json!({"settings": {"seed": 1}}));
+        assert_eq!(short(0.95), 0.95);
+        assert!(rand_seed() & MAX_JSON_SAFE_SEED <= MAX_JSON_SAFE_SEED);
         assert!(sampler_config_for(0.7).is_ok());
     }
 
