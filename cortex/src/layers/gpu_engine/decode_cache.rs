@@ -39,6 +39,8 @@ const TOPK_GROUPS: usize = 64;
 const TOPK_CAND_BYTES: usize = 8; // { val: f32, idx: u32 }
 const TOPK_OUT_BYTES: u64 = (TOPK_K * TOPK_CAND_BYTES) as u64; // 512 B
 const TOPK_PARTIAL_BYTES: u64 = (TOPK_GROUPS * TOPK_K * TOPK_CAND_BYTES) as u64; // 32 KB
+const FLASH_N_SPLITS: usize = 32;
+const FLASH_SPLIT_GROUPS: u32 = (FLASH_N_SPLITS / 4) as u32; // 4 warps/WG -> 8 WGs/head
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -98,6 +100,8 @@ pub(super) struct DecodeCache {
     v: wgpu::Buffer,
     q: wgpu::Buffer,
     scores: wgpu::Buffer,
+    flash_partial_o: Option<wgpu::Buffer>,
+    flash_partial_ml: Option<wgpu::Buffer>,
     attn_out: wgpu::Buffer,
     logits: wgpu::Buffer,
     token_id: wgpu::Buffer,
@@ -133,6 +137,7 @@ pub(super) struct DecodeCache {
     layers: Vec<StaticLayerBinds>,
     rope_q: DispatchStep,
     rope_k: DispatchStep,
+    attn_flash_p2: Option<DispatchStep>,
     add_residual: DispatchStep,
     silu_mul: DispatchStep,
     final_norm: DispatchStep,
@@ -280,11 +285,18 @@ impl DecodeCache {
             });
         }
 
+        let use_flash = engine.gpu.pipelines.attn_decode_flash_p1.is_some()
+            && engine.gpu.pipelines.attn_decode_flash_p2.is_some();
         let scores_stride = engine.rope_max_seq;
-        let scores_bytes = (n_heads * scores_stride * std::mem::size_of::<f32>()) as u64;
-        if scores_bytes > engine.gpu.device.limits().max_storage_buffer_binding_size as u64 {
-            return None;
-        }
+        let scores_bytes = if use_flash {
+            16u64 // unused when Flash-Decoding is active
+        } else {
+            let b = (n_heads * scores_stride * std::mem::size_of::<f32>()) as u64;
+            if b > engine.gpu.device.limits().max_storage_buffer_binding_size as u64 {
+                return None;
+            }
+            b
+        };
 
         let dev = &engine.gpu.device;
         let pipes = &engine.gpu.pipelines;
@@ -301,6 +313,16 @@ impl DecodeCache {
         let k = make_storage(dev, (kv_dim * 2) as u64, "decode_cache.k", false, false);
         let v = make_storage(dev, (kv_dim * 2) as u64, "decode_cache.v", false, false);
         let scores = make_storage(dev, scores_bytes, "decode_cache.scores", false, false);
+        let (flash_partial_o, flash_partial_ml) = if use_flash {
+            let po_bytes = (n_heads * FLASH_N_SPLITS * head_dim * std::mem::size_of::<f32>()) as u64;
+            let pml_bytes = (n_heads * FLASH_N_SPLITS * 2 * std::mem::size_of::<f32>()) as u64;
+            (
+                Some(make_storage(dev, po_bytes, "decode_cache.flash_partial_o", false, false)),
+                Some(make_storage(dev, pml_bytes, "decode_cache.flash_partial_ml", false, false)),
+            )
+        } else {
+            (None, None)
+        };
         let attn_out = make_storage(dev, (q_dim * 2) as u64, "decode_cache.attn_out", false, false);
         let projected = make_storage(dev, (embed_dim * 2) as u64, "decode_cache.projected", false, false);
         let gate = make_storage(dev, (intermediate * 2) as u64, "decode_cache.gate", false, false);
@@ -499,6 +521,27 @@ impl DecodeCache {
             dx: rope_k_dx,
             dy: 1,
         };
+        let attn_flash_p2 = match (
+            pipes.attn_decode_flash_p2.as_ref(),
+            flash_partial_o.as_ref(),
+            flash_partial_ml.as_ref(),
+        ) {
+            (Some(p2), Some(po), Some(pml)) => Some(DispatchStep {
+                pipeline: p2.clone(),
+                bind_group: engine.gpu.make_bind_group_with(
+                    p2,
+                    vec![
+                        po.as_entire_binding(),
+                        pml.as_entire_binding(),
+                        attn_out.as_entire_binding(),
+                        slot_binding(&dyn_params, DYN_SLOT_ATTN_DECODE),
+                    ],
+                ),
+                dx: n_heads as u32,
+                dy: 1,
+            }),
+            _ => None,
+        };
         let add_residual = DispatchStep {
             pipeline: pipes.add_inplace_batch_packed.clone(),
             bind_group: engine.gpu.make_bind_group_with(
@@ -610,6 +653,8 @@ impl DecodeCache {
             v,
             q,
             scores,
+            flash_partial_o,
+            flash_partial_ml,
             attn_out,
             logits,
             token_id,
@@ -638,6 +683,7 @@ impl DecodeCache {
             layers,
             rope_q,
             rope_k,
+            attn_flash_p2,
             add_residual,
             silu_mul,
             final_norm,
@@ -663,17 +709,34 @@ impl DecodeCache {
                     slot_binding(&self.dyn_params, DYN_SLOT_KV_WRITE),
                 ],
             );
-            let attn_decode = gpu.make_bind_group_with(
-                &pipes.attn_decode,
-                vec![
-                    self.q.as_entire_binding(),
-                    cache.k_layer(i).binding(),
-                    cache.v_layer(i).binding(),
-                    self.scores.as_entire_binding(),
-                    self.attn_out.as_entire_binding(),
-                    slot_binding(&self.dyn_params, DYN_SLOT_ATTN_DECODE),
-                ],
-            );
+            let attn_decode = match (
+                pipes.attn_decode_flash_p1.as_ref(),
+                self.flash_partial_o.as_ref(),
+                self.flash_partial_ml.as_ref(),
+            ) {
+                (Some(p1), Some(po), Some(pml)) => gpu.make_bind_group_with(
+                    p1,
+                    vec![
+                        self.q.as_entire_binding(),
+                        cache.k_layer(i).binding(),
+                        cache.v_layer(i).binding(),
+                        po.as_entire_binding(),
+                        pml.as_entire_binding(),
+                        slot_binding(&self.dyn_params, DYN_SLOT_ATTN_DECODE),
+                    ],
+                ),
+                _ => gpu.make_bind_group_with(
+                    &pipes.attn_decode,
+                    vec![
+                        self.q.as_entire_binding(),
+                        cache.k_layer(i).binding(),
+                        cache.v_layer(i).binding(),
+                        self.scores.as_entire_binding(),
+                        self.attn_out.as_entire_binding(),
+                        slot_binding(&self.dyn_params, DYN_SLOT_ATTN_DECODE),
+                    ],
+                ),
+            };
             layers.push(KvLayerBinds { kv_write, attn_decode });
         }
         CachedKvBinds {
@@ -790,9 +853,19 @@ impl DecodeCache {
                 pass.set_bind_group(0, &kv.kv_write, &[]);
                 pass.dispatch_workgroups(self.kv_write_dx, self.kv_write_dy, 1);
 
-                pass.set_pipeline(attn_pipe);
-                pass.set_bind_group(0, &kv.attn_decode, &[]);
-                pass.dispatch_workgroups(n_heads_u32, 1, 1);
+                if let (Some(p1), Some(ref p2)) = (
+                    gpu.pipelines.attn_decode_flash_p1.as_ref(),
+                    &self.attn_flash_p2,
+                ) {
+                    pass.set_pipeline(p1);
+                    pass.set_bind_group(0, &kv.attn_decode, &[]);
+                    pass.dispatch_workgroups(n_heads_u32, FLASH_SPLIT_GROUPS, 1);
+                    p2.record(&mut pass);
+                } else {
+                    pass.set_pipeline(attn_pipe);
+                    pass.set_bind_group(0, &kv.attn_decode, &[]);
+                    pass.dispatch_workgroups(n_heads_u32, 1, 1);
+                }
 
                 layer.o_proj.record(&mut pass);
                 self.add_residual.record(&mut pass);
@@ -963,6 +1036,172 @@ mod tests {
             for (rank, (g, c)) in gpu_top.iter().zip(&cpu_top).enumerate() {
                 assert_eq!(g.0, c.0, "vocab={vocab} rank={rank}: idx gpu={g:?} cpu={c:?}");
                 assert_eq!(g.1.to_bits(), c.1.to_bits(), "vocab={vocab} rank={rank}: val gpu={g:?} cpu={c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn flash_decode_matches_cpu_exact() {
+        let Some(gpu) = GpuDevice::try_new() else { return };
+        let (Some(p1), Some(p2)) = (
+            gpu.pipelines.attn_decode_flash_p1.as_ref(),
+            gpu.pipelines.attn_decode_flash_p2.as_ref(),
+        ) else {
+            return;
+        };
+
+        for (n_heads, n_kv_heads, head_dim, seq_len) in [
+            (8usize, 2usize, 64usize, 1usize),
+            (8, 2, 64, 7),
+            (8, 2, 64, 32),
+            (8, 2, 64, 33),
+            (16, 4, 128, 513),
+            (16, 4, 128, 2500),
+        ] {
+            let kv_dim = n_kv_heads * head_dim;
+            let q_dim = n_heads * head_dim;
+            let mut s: u64 = 0x9E37_79B9_7F4A_7C15 ^ (seq_len as u64) ^ ((head_dim as u64) << 16);
+            let mut next_f = || -> f32 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((s >> 33) as i32) % 2000 - 1000) as f32 * 0.002
+            };
+            let q_f32: Vec<f32> = (0..q_dim).map(|_| next_f()).collect();
+            let k_f32: Vec<f32> = (0..seq_len * kv_dim).map(|_| next_f()).collect();
+            let v_f32: Vec<f32> = (0..seq_len * kv_dim).map(|_| next_f()).collect();
+
+            // Round-trip through f16 so CPU reference matches the f16-stored cache.
+            let q_p = GpuDevice::pack_f16(&q_f32);
+            let k_p = GpuDevice::pack_f16(&k_f32);
+            let v_p = GpuDevice::pack_f16(&v_f32);
+            let unpack = |w: &[u32]| -> Vec<f32> {
+                w.iter()
+                    .flat_map(|&u| [
+                        half::f16::from_bits((u & 0xFFFF) as u16).to_f32(),
+                        half::f16::from_bits((u >> 16) as u16).to_f32(),
+                    ])
+                    .collect()
+            };
+            let q_ref = unpack(&q_p);
+            let k_ref = unpack(&k_p);
+            let v_ref = unpack(&v_p);
+
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let heads_per_kv = n_heads / n_kv_heads;
+            let mut cpu_out = vec![0.0f32; q_dim];
+            for h in 0..n_heads {
+                let kvh = h / heads_per_kv;
+                let mut scores = Vec::with_capacity(seq_len);
+                let mut max_s = f32::NEG_INFINITY;
+                for t in 0..seq_len {
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q_ref[h * head_dim + d] * k_ref[t * kv_dim + kvh * head_dim + d];
+                    }
+                    let sc = dot * scale;
+                    max_s = max_s.max(sc);
+                    scores.push(sc);
+                }
+                let mut sum_e = 0.0f32;
+                for sc in &mut scores {
+                    *sc = (*sc - max_s).exp();
+                    sum_e += *sc;
+                }
+                for d in 0..head_dim {
+                    let mut acc = 0.0f32;
+                    for t in 0..seq_len {
+                        acc += (scores[t] / sum_e) * v_ref[t * kv_dim + kvh * head_dim + d];
+                    }
+                    cpu_out[h * head_dim + d] = acc;
+                }
+            }
+
+            let q_buf = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("flash_test.q"),
+                contents: bytemuck::cast_slice(&q_p),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let k_buf = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("flash_test.k"),
+                contents: bytemuck::cast_slice(&k_p),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let v_buf = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("flash_test.v"),
+                contents: bytemuck::cast_slice(&v_p),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let po_buf = make_storage(
+                &gpu.device,
+                (n_heads * FLASH_N_SPLITS * head_dim * 4) as u64,
+                "flash_test.po",
+                false,
+                false,
+            );
+            let pml_buf = make_storage(
+                &gpu.device,
+                (n_heads * FLASH_N_SPLITS * 8) as u64,
+                "flash_test.pml",
+                false,
+                false,
+            );
+            let out_bytes = (q_dim * 2) as u64;
+            let out_buf = make_storage(&gpu.device, out_bytes, "flash_test.out", true, false);
+            let stg = gpu.create_staging_buffer(out_bytes);
+            let params = gpu.create_params_buffer(&AttnDecodeParams {
+                n_heads: n_heads as u32,
+                n_kv_heads: n_kv_heads as u32,
+                head_dim: head_dim as u32,
+                seq_len: seq_len as u32,
+                scores_stride: seq_len as u32,
+                heads_per_kv: heads_per_kv as u32,
+                kv_dim_half: (kv_dim / 2) as u32,
+                scale,
+            });
+
+            let bg1 = gpu.make_bind_group_with(p1, vec![
+                q_buf.as_entire_binding(),
+                k_buf.as_entire_binding(),
+                v_buf.as_entire_binding(),
+                po_buf.as_entire_binding(),
+                pml_buf.as_entire_binding(),
+                params.as_entire_binding(),
+            ]);
+            let bg2 = gpu.make_bind_group_with(p2, vec![
+                po_buf.as_entire_binding(),
+                pml_buf.as_entire_binding(),
+                out_buf.as_entire_binding(),
+                params.as_entire_binding(),
+            ]);
+
+            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+                pass.set_pipeline(p1);
+                pass.set_bind_group(0, &bg1, &[]);
+                pass.dispatch_workgroups(n_heads as u32, FLASH_SPLIT_GROUPS, 1);
+                pass.set_pipeline(p2);
+                pass.set_bind_group(0, &bg2, &[]);
+                pass.dispatch_workgroups(n_heads as u32, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&out_buf, 0, &stg, 0, out_bytes);
+            gpu.queue.submit(Some(enc.finish()));
+
+            let sl = stg.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            sl.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).ok(); });
+            gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            rx.recv().unwrap().unwrap();
+            let gpu_u32: Vec<u32> = bytemuck::cast_slice(&sl.get_mapped_range()).to_vec();
+            stg.unmap();
+            let gpu_out = unpack(&gpu_u32);
+
+            let max_abs = cpu_out.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-4);
+            for i in 0..q_dim {
+                assert!(
+                    (gpu_out[i] - cpu_out[i]).abs() <= 3e-3 * max_abs + 1e-4,
+                    "flash_decode mismatch (hd={head_dim} seq={seq_len}) idx {i}: gpu={} cpu={}",
+                    gpu_out[i], cpu_out[i],
+                );
             }
         }
     }

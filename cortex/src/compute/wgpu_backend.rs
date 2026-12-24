@@ -282,6 +282,11 @@ pub struct Pipelines {
     /// Collapses score + softmax + value into one dispatch with split-K V
     /// accumulation.
     pub attn_decode: wgpu::ComputePipeline,
+    /// Two-pass Flash-Decoding split-KV attention (`N_SPLITS = 32`, subgroup-32).
+    /// Saturates all SMs at long context by splitting KV across 32 warps/head
+    /// with register-only online softmax and zero barriers in Pass 1.
+    pub attn_decode_flash_p1: Option<wgpu::ComputePipeline>,
+    pub attn_decode_flash_p2: Option<wgpu::ComputePipeline>,
     /// Fused score+softmax+value (FlashAttention-1, online softmax).
     /// Replaces the 3-shader path for production chat completion.
     /// The 3-shader path stays compiled because it's needed by the
@@ -465,6 +470,16 @@ impl Pipelines {
                 make(include_str!("shaders/attn_decode_sg.wgsl"), "attn_decode.sg")
             } else {
                 make(include_str!("shaders/attn_decode.wgsl"), "attn_decode")
+            },
+            attn_decode_flash_p1: if use_subgroup_32 {
+                Some(make(include_str!("shaders/attn_decode_flash_p1.wgsl"), "attn_decode_flash_p1"))
+            } else {
+                None
+            },
+            attn_decode_flash_p2: if use_subgroup_32 {
+                Some(make(include_str!("shaders/attn_decode_flash_p2.wgsl"), "attn_decode_flash_p2"))
+            } else {
+                None
             },
             attn_fused_batch: make(include_str!("shaders/attn_fused_batch.wgsl"), "attn_fused_batch"),
             bias_add_batch: make(include_str!("shaders/bias_add_batch.wgsl"), "bias_add_batch"),
