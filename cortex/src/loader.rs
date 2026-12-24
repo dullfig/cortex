@@ -339,7 +339,7 @@ pub fn rope_layout_for(arch: &str) -> Result<RoPELayout, GgufError> {
     ];
     // llama.cpp `LLAMA_ROPE_TYPE_NORM` list.
     const INTERLEAVED: &[&str] = &[
-        "llama", "llama4", "mistral", "mixtral", "deci", "baichuan",
+        "llama", "llama4", "mistral", "mistral3", "devstral", "mixtral", "deci", "baichuan",
         "starcoder", "internlm2", "minicpm", "xverse", "command-r", "cohere2",
         "olmo", "arctic", "deepseek", "deepseek2", "chatglm", "granite",
         "granitemoe", "chameleon", "bailingmoe",
@@ -424,7 +424,7 @@ pub fn load_from_gguf(
     match crate::chat_format::ChatFormat::detect_with_source(&tokenizer) {
         (format, crate::chat_format::FormatSource::UnknownTemplate) => tracing::warn!(
             ?format,
-            "the model's chat template is not a format cortex implements (ChatML, Llama 3); \
+            "the model's chat template is not a format cortex implements (ChatML, Phi4, Llama 3, Mistral); \
              prompts use the format guessed from its vocabulary and may not match its training"
         ),
         (format, source) => info!(?format, ?source, "chat format"),
@@ -479,14 +479,35 @@ pub fn load_from_gguf(
         RoPELayout::Halved => None,
     };
     info!(arch, ?rope_layout, "RoPE layout");
-    if let Some(scaling) = &config.rope_scaling {
-        tracing::warn!(
-            arch,
-            scaling = %scaling,
-            context_length = config.context_length,
-            "the model declares RoPE scaling that cortex does not implement; \
-             positions beyond the original (unscaled) context will degrade"
-        );
+    match config.rope_scaling.as_deref() {
+        Some("yarn") => {
+            let factor = config.rope_scaling_factor.unwrap_or(1.0);
+            let orig_ctx = config.rope_orig_context.unwrap_or(config.context_length);
+            let beta_fast = config.rope_yarn_beta_fast.unwrap_or(32.0);
+            let beta_slow = config.rope_yarn_beta_slow.unwrap_or(1.0);
+            info!(
+                arch,
+                factor,
+                orig_ctx,
+                beta_fast,
+                beta_slow,
+                "applying YaRN RoPE scaling"
+            );
+        }
+        Some("linear") => {
+            let factor = config.rope_scaling_factor.unwrap_or(1.0);
+            info!(arch, factor, "applying linear RoPE scaling");
+        }
+        Some(scaling) => {
+            tracing::warn!(
+                arch,
+                scaling = %scaling,
+                context_length = config.context_length,
+                "the model declares RoPE scaling that cortex does not implement; \
+                 positions beyond the original (unscaled) context will degrade"
+            );
+        }
+        None => {}
     }
     // The FFN is SiLU-gated on every path; a model that needs another
     // activation must not load silently wrong (review #18).
@@ -570,6 +591,30 @@ pub fn load_from_gguf(
 
         if let Some(factors) = &rope_freq_factors {
             attention.set_rope_freq_factors(factors);
+        }
+        match config.rope_scaling.as_deref() {
+            Some("yarn") => {
+                let factor = config.rope_scaling_factor.unwrap_or(1.0);
+                let orig_ctx = config.rope_orig_context.unwrap_or(config.context_length) as usize;
+                let beta_fast = config.rope_yarn_beta_fast.unwrap_or(32.0);
+                let beta_slow = config.rope_yarn_beta_slow.unwrap_or(1.0);
+                if (factor - 1.0).abs() >= f32::EPSILON {
+                    attention.set_rope_yarn_scaling(
+                        config.rope_theta,
+                        factor,
+                        orig_ctx,
+                        beta_fast,
+                        beta_slow,
+                    );
+                }
+            }
+            Some("linear") => {
+                let factor = config.rope_scaling_factor.unwrap_or(1.0);
+                if (factor - 1.0).abs() >= f32::EPSILON {
+                    attention.set_rope_linear_scaling(factor);
+                }
+            }
+            _ => {}
         }
 
         // Optional attention biases (separate Q/K/V as in Qwen2, or fused attn_qkv.bias)
@@ -941,7 +986,7 @@ mod tests {
         for a in ["qwen2", "qwen3", "phi3", "gemma2", "stablelm", "starcoder2", "gptneox", "olmo2"] {
             assert!(matches!(rope_layout_for(a), Ok(RoPELayout::Halved)), "{a}");
         }
-        for a in ["llama", "mistral", "deepseek2", "granite", "internlm2", "olmo", "command-r"] {
+        for a in ["llama", "mistral", "mistral3", "devstral", "deepseek2", "granite", "internlm2", "olmo", "command-r"] {
             assert!(matches!(rope_layout_for(a), Ok(RoPELayout::Interleaved)), "{a}");
         }
         match rope_layout_for("made-up-arch") {
@@ -1111,6 +1156,116 @@ mod tests {
             let cpu_last = &split_logits[(tokens.len() - 1) * vocab..];
             for (i, (c, g)) in cpu_last.iter().zip(&gpu_last).enumerate() {
                 assert!((c - g).abs() < 2e-2, "GPU Phi-4 logit {i}: cpu={c} gpu={g}");
+            }
+        }
+    }
+
+    /// Ministral 3 (`mistral3` architecture): interleaved RoPE, explicit
+    /// `attention.key_length` (where `n_heads * head_dim != embed_dim`),
+    /// YaRN RoPE scaling, and `[SYSTEM_PROMPT]`/`[INST]` chat template.
+    #[test]
+    fn mistral3_yarn_key_length_and_chat_format_matches_gpu() {
+        // embed=12, n_heads=2, key_length=4 => q_dim=8 != embed_dim=12!
+        let (vocab, embed, n_heads, n_kv_heads, head_dim, inter) = (16usize, 12usize, 2usize, 1usize, 4usize, 16usize);
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+
+        let mut rng = 0x4D33_5452_u64;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 33) as i32 % 200 - 100) as f32 * 0.01
+        };
+        let mut mk = |n: usize| -> Vec<f32> { (0..n).map(|_| next_f32()).collect() };
+        let to_bytes = |v: &[f32]| -> Vec<u8> { bytemuck::cast_slice(v).to_vec() };
+
+        let emb = mk(vocab * embed);
+        let wq = mk(q_dim * embed);
+        let wk = mk(kv_dim * embed);
+        let wv = mk(kv_dim * embed);
+        let wo = mk(embed * q_dim);
+        let wgate = mk(inter * embed);
+        let wup = mk(inter * embed);
+        let wdown = mk(embed * inter);
+        let norm = vec![1.0f32; embed];
+        let out_w = mk(vocab * embed);
+
+        let build = || -> Vec<u8> {
+            let mut b = GgufBuilder::new();
+            b.add_metadata_string("general.architecture", "mistral3");
+            b.add_metadata_u32("mistral3.embedding_length", embed as u32);
+            b.add_metadata_u32("mistral3.block_count", 1);
+            b.add_metadata_u32("mistral3.attention.head_count", n_heads as u32);
+            b.add_metadata_u32("mistral3.attention.head_count_kv", n_kv_heads as u32);
+            b.add_metadata_u32("mistral3.attention.key_length", head_dim as u32);
+            b.add_metadata_u32("mistral3.context_length", 262_144);
+            b.add_metadata_u32("mistral3.feed_forward_length", inter as u32);
+            b.add_metadata_f32("mistral3.rope.freq_base", 1_000_000_000.0);
+            b.add_metadata_f32("mistral3.attention.layer_norm_rms_epsilon", 1e-5);
+            b.add_metadata_string("mistral3.rope.scaling.type", "yarn");
+            b.add_metadata_f32("mistral3.rope.scaling.factor", 16.0);
+            b.add_metadata_u32("mistral3.rope.scaling.original_context_length", 16384);
+            b.add_metadata_string("tokenizer.ggml.pre", "tekken");
+            b.add_metadata_string(
+                "tokenizer.chat_template",
+                "[SYSTEM_PROMPT]{{sys}}[/SYSTEM_PROMPT][INST]{{user}}[/INST]",
+            );
+            let mut toks: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+            toks[12] = "[SYSTEM_PROMPT]".into();
+            toks[13] = "[/SYSTEM_PROMPT]".into();
+            toks[14] = "[INST]".into();
+            toks[15] = "[/INST]".into();
+            let mut types = vec![1i32; vocab];
+            for idx in 12..16 { types[idx] = 3; }
+            let tok_refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+            b.add_metadata_array_string("tokenizer.ggml.tokens", &tok_refs);
+            b.add_metadata_array_i32("tokenizer.ggml.token_type", &types);
+
+            b.add_tensor("token_embd.weight", &[vocab as u64, embed as u64], F32, to_bytes(&emb));
+            b.add_tensor("blk.0.attn_norm.weight", &[embed as u64], F32, to_bytes(&norm));
+            b.add_tensor("blk.0.attn_q.weight", &[q_dim as u64, embed as u64], F32, to_bytes(&wq));
+            b.add_tensor("blk.0.attn_k.weight", &[kv_dim as u64, embed as u64], F32, to_bytes(&wk));
+            b.add_tensor("blk.0.attn_v.weight", &[kv_dim as u64, embed as u64], F32, to_bytes(&wv));
+            b.add_tensor("blk.0.attn_output.weight", &[embed as u64, q_dim as u64], F32, to_bytes(&wo));
+            b.add_tensor("blk.0.ffn_norm.weight", &[embed as u64], F32, to_bytes(&norm));
+            b.add_tensor("blk.0.ffn_gate.weight", &[inter as u64, embed as u64], F32, to_bytes(&wgate));
+            b.add_tensor("blk.0.ffn_up.weight", &[inter as u64, embed as u64], F32, to_bytes(&wup));
+            b.add_tensor("blk.0.ffn_down.weight", &[embed as u64, inter as u64], F32, to_bytes(&wdown));
+            b.add_tensor("output_norm.weight", &[embed as u64], F32, to_bytes(&norm));
+            b.add_tensor("output.weight", &[vocab as u64, embed as u64], F32, to_bytes(&out_w));
+            b.build()
+        };
+
+        let cpu_loaded = load(build()).expect("mistral3 cpu load");
+        assert_eq!(cpu_loaded.config.head_dim(), 4);
+        assert_eq!(cpu_loaded.config.rope_scaling.as_deref(), Some("yarn"));
+        assert_eq!(
+            crate::chat_format::ChatFormat::detect_with_source(&cpu_loaded.tokenizer),
+            (crate::chat_format::ChatFormat::Mistral, crate::chat_format::FormatSource::Template),
+        );
+        // Verify YaRN actually scaled the lowest-frequency RoPE component.
+        let unscaled = crate::layers::rope::RoPE::new(head_dim, 1_000_000_000.0);
+        let scaled = cpu_loaded.model.blocks()[0].attention().rope().inv_freq();
+        assert!(scaled[1] < unscaled.inv_freq()[1], "YaRN should scale low frequency");
+
+        let tokens = [1u32, 4, 9, 2];
+        let cpu_logits = cpu_loaded.model.forward(&tokens, 0);
+
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = crate::compute::wgpu_backend::GpuDevice::try_new() {
+            let gpu = Arc::new(gpu);
+            let gguf = GgufFile::open_bytes(build()).expect("open mistral3 bytes");
+            let gpu_loaded = load_from_gguf(gguf, Some(gpu.clone())).expect("mistral3 gpu load");
+            let engine = crate::layers::gpu_engine::GpuEngine::with_max_seq(gpu_loaded.model, gpu.clone(), 16);
+            let mut cache = crate::layers::gpu_kv_cache::GpuKvCache::new(gpu, 1, n_kv_heads, head_dim, 16);
+            let mut gpu_last = Vec::new();
+            for &tok in &tokens {
+                gpu_last = engine
+                    .forward_full_gpu_with_cache_inject_last_logits(&[tok], &mut cache, &[])
+                    .expect("Mistral3 DecodeCache logits");
+            }
+            let cpu_last = &cpu_logits[(tokens.len() - 1) * vocab..];
+            for (i, (c, g)) in cpu_last.iter().zip(&gpu_last).enumerate() {
+                assert!((c - g).abs() < 2e-2, "GPU Mistral3 logit {i}: cpu={c} gpu={g}");
             }
         }
     }

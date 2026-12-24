@@ -238,6 +238,17 @@ impl MetadataValue {
         }
     }
 
+    /// Any numeric metadata variant (`F32`, `F64`, or integer) widened/converted
+    /// to `f32`. Some GGUF converters (e.g. Mistral 3 Tekken) emit zero-filled
+    /// `tokenizer.ggml.scores` arrays as `I32` instead of `F32`.
+    pub fn as_number_f32(&self) -> Option<f32> {
+        match self {
+            MetadataValue::F32(v) => Some(*v),
+            MetadataValue::F64(v) => Some(*v as f32),
+            other => other.as_int().map(|n| n as f32),
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             MetadataValue::String(s) => Some(s.as_str()),
@@ -319,6 +330,14 @@ pub struct ModelConfig {
     /// (`loader::rope_layout_for`); the scaling method is not implemented
     /// and is surfaced as a warning by the loader.
     pub rope_scaling: Option<String>,
+    /// RoPE scaling factor (`{arch}.rope.scaling.factor`, e.g. 16.0 for Ministral-3 YaRN).
+    pub rope_scaling_factor: Option<f32>,
+    /// Original pre-scaling context length (`{arch}.rope.scaling.original_context_length`).
+    pub rope_orig_context: Option<u32>,
+    /// YaRN `beta_fast` (`{arch}.rope.scaling.yarn_beta_fast` / `beta_fast`, default 32.0).
+    pub rope_yarn_beta_fast: Option<f32>,
+    /// YaRN `beta_slow` (`{arch}.rope.scaling.yarn_beta_slow` / `beta_slow`, default 1.0).
+    pub rope_yarn_beta_slow: Option<f32>,
     /// Hidden activation function name (e.g., "silu", "relu2", "gelu").
     /// Defaults to "silu" if not specified.
     pub hidden_act: String,
@@ -424,6 +443,16 @@ impl ModelConfig {
         }
         if !(self.rope_theta.is_finite() && self.rope_theta > 0.0) {
             return bad("rope.freq_base", self.rope_theta, "must be finite and > 0");
+        }
+        if let Some(f) = self.rope_scaling_factor {
+            if !(f.is_finite() && f > 0.0) {
+                return bad("rope.scaling.factor", f, "must be finite and > 0");
+            }
+        }
+        if let Some(orig) = self.rope_orig_context {
+            if orig == 0 {
+                return bad("rope.scaling.original_context_length", orig, "must be >= 1");
+            }
         }
         if !(self.rms_norm_eps.is_finite() && self.rms_norm_eps > 0.0) {
             return bad("attention.layer_norm_rms_epsilon", self.rms_norm_eps, "must be finite and > 0");
@@ -998,6 +1027,14 @@ impl GgufFile {
         let expert_count = get_u32("expert_count").ok();
         let expert_used_count = get_u32("expert_used_count").ok();
         let key_length = get_u32("attention.key_length").ok();
+        let rope_scaling_factor = get_f32("rope.scaling.factor").ok();
+        let rope_orig_context = get_u32("rope.scaling.original_context_length").ok();
+        let rope_yarn_beta_fast = get_f32("rope.scaling.yarn_beta_fast")
+            .or_else(|_| get_f32("rope.scaling.beta_fast"))
+            .ok();
+        let rope_yarn_beta_slow = get_f32("rope.scaling.yarn_beta_slow")
+            .or_else(|_| get_f32("rope.scaling.beta_slow"))
+            .ok();
 
         Ok(ModelConfig {
             vocab_size,
@@ -1010,6 +1047,10 @@ impl GgufFile {
             rope_theta: get_f32("rope.freq_base")?,
             rms_norm_eps: get_f32("attention.layer_norm_rms_epsilon")?,
             rope_scaling,
+            rope_scaling_factor,
+            rope_orig_context,
+            rope_yarn_beta_fast,
+            rope_yarn_beta_slow,
             hidden_act,
             model_name,
             expert_count,
@@ -1571,6 +1612,10 @@ pub(crate) mod tests {
             rope_theta: 1_000_000.0,
             rms_norm_eps: 1e-6,
             rope_scaling: None,
+            rope_scaling_factor: None,
+            rope_orig_context: None,
+            rope_yarn_beta_fast: None,
+            rope_yarn_beta_slow: None,
             hidden_act: "silu".into(),
             model_name: None,
             expert_count: None,

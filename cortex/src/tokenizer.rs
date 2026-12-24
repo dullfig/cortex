@@ -49,10 +49,13 @@ enum BpeMode {
 enum PreTokenizerType {
     /// Standard GPT-2 regex: `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ...`
     Gpt2,
-    /// LLaMA3/Falcon3 regex: case-insensitive contractions, 3-digit numbers.
+    /// LLaMA3/Falcon3/cl100k regex: case-insensitive contractions, 3-digit numbers.
     Llama3,
     /// Qwen 2: the Llama 3 regex with single-digit numbers.
     Qwen2,
+    /// Mistral Tekken / o200k regex: CamelCase letter runs, single-digit numbers,
+    /// trailing `/` attached to punctuation runs.
+    Tekken,
 }
 
 /// A BPE tokenizer loaded from GGUF metadata.
@@ -130,6 +133,7 @@ impl Tokenizer {
             "llama3" | "falcon3" | "llama-v3" | "llama-bpe" | "dbrx" | "smaug-bpe" | "gpt-4"
             | "gpt-4o" | "cl100k" | "tiktoken" | "phi4" | "phi-4" => PreTokenizerType::Llama3,
             "qwen2" => PreTokenizerType::Qwen2,
+            "tekken" | "mistral" | "mistral-v7" | "o200k" => PreTokenizerType::Tekken,
             _ => PreTokenizerType::Gpt2,
         };
 
@@ -159,7 +163,9 @@ impl Tokenizer {
         let vocab_size = vocab.len();
 
         // Scores: absent is a valid file shape (all zero); present must be
-        // a float array of exactly vocab_size.
+        // a numeric array of exactly vocab_size. Some converters (e.g.
+        // Mistral 3 Tekken) emit zero-filled `tokenizer.ggml.scores` as I32
+        // instead of F32, so accept any numeric GGUF scalar here.
         let scores: Vec<f32> = match gguf.get_metadata("tokenizer.ggml.scores") {
             None => vec![0.0; vocab_size],
             Some(meta) => {
@@ -168,8 +174,8 @@ impl Tokenizer {
                     .ok_or_else(|| bad("tokenizer.ggml.scores", "not an array".to_string()))?;
                 let mut out = Vec::with_capacity(arr.len());
                 for (i, v) in arr.iter().enumerate() {
-                    out.push(v.as_f32().ok_or_else(|| {
-                        bad("tokenizer.ggml.scores", format!("element {i} is not f32"))
+                    out.push(v.as_number_f32().ok_or_else(|| {
+                        bad("tokenizer.ggml.scores", format!("element {i} is not numeric"))
                     })?);
                 }
                 out
@@ -733,6 +739,7 @@ impl Tokenizer {
             PreTokenizerType::Gpt2 => gpt2_pre_tokenize(text),
             PreTokenizerType::Llama3 => llama3_pre_tokenize(text),
             PreTokenizerType::Qwen2 => qwen2_pre_tokenize(text),
+            PreTokenizerType::Tekken => tekken_pre_tokenize(text),
         };
 
         let mut key = String::new();
@@ -1172,6 +1179,126 @@ fn llama3_pre_tokenize(text: &str) -> Vec<String> {
 /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 fn qwen2_pre_tokenize(text: &str) -> Vec<String> {
     llama3_family_pre_tokenize(text, 1)
+}
+
+/// Mistral Tekken pre-tokenization (`LLAMA_VOCAB_PRE_TYPE_TEKKEN` in llama.cpp):
+/// `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+`
+/// `|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*`
+/// `|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn tekken_pre_tokenize(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let is_nl = |c: char| c == '\r' || c == '\n';
+    let is_letter = |c: char| c.is_alphabetic();
+    let is_number = |c: char| c.is_numeric();
+    // Upper/title/caseless letter (`\p{Lu}\p{Lt}\p{Lm}\p{Lo}`) vs lower/caseless (`\p{Ll}\p{Lm}\p{Lo}`).
+    let is_upper_side = |c: char| c.is_alphabetic() && !c.is_lowercase();
+    let is_lower_side = |c: char| c.is_alphabetic() && !c.is_uppercase();
+    let mut result = Vec::new();
+    let mut i = 0;
+
+    while i < n {
+        let c = chars[i];
+        let take = |result: &mut Vec<String>, from: usize, to: usize| {
+            result.push(chars[from..to].iter().collect::<String>());
+        };
+
+        // Alternatives 1 & 2: optional non-[\r\n\p{L}\p{N}] prefix followed by
+        // either `[upper]*[lower]+` or `[upper]+[lower]*` (CamelCase splitting).
+        let letter_start = if is_letter(c) {
+            Some(i)
+        } else if !is_nl(c) && !is_number(c) && i + 1 < n && is_letter(chars[i + 1]) {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(ls) = letter_start {
+            // Alt 1: `[upper_side]* [lower_side]+`
+            // Backtrack greedy upper_side if needed to match at least one lower_side.
+            let mut u_end = ls;
+            while u_end < n && is_upper_side(chars[u_end]) {
+                u_end += 1;
+            }
+            if u_end < n && is_lower_side(chars[u_end]) {
+                let mut l_end = u_end;
+                while l_end < n && is_lower_side(chars[l_end]) {
+                    l_end += 1;
+                }
+                take(&mut result, i, l_end);
+                i = l_end;
+                continue;
+            }
+            // Alt 2: `[upper_side]+ [lower_side]*` (all-uppercase run or caseless)
+            if u_end > ls {
+                let mut l_end = u_end;
+                while l_end < n && is_lower_side(chars[l_end]) {
+                    l_end += 1;
+                }
+                take(&mut result, i, l_end);
+                i = l_end;
+                continue;
+            }
+        }
+
+        // Alt 3: `\p{N}` (single digit per piece)
+        if is_number(c) {
+            take(&mut result, i, i + 1);
+            i += 1;
+            continue;
+        }
+
+        // Alt 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+        let is_other_u = |ch: char| !ch.is_whitespace() && !is_letter(ch) && !is_number(ch);
+        let other_from = if is_other_u(c) {
+            Some(i)
+        } else if c == ' ' && i + 1 < n && is_other_u(chars[i + 1]) {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(mut j) = other_from {
+            while j < n && is_other_u(chars[j]) {
+                j += 1;
+            }
+            while j < n && (is_nl(chars[j]) || chars[j] == '/') {
+                j += 1;
+            }
+            take(&mut result, i, j);
+            i = j;
+            continue;
+        }
+
+        // Alt 5-7: whitespace rules (`\s*[\r\n]+|\s+(?!\S)|\s+`)
+        let mut run_end = i;
+        while run_end < n && chars[run_end].is_whitespace() {
+            run_end += 1;
+        }
+        if run_end > i {
+            if let Some(last_nl) = (i..run_end).rev().find(|&k| is_nl(chars[k])) {
+                take(&mut result, i, last_nl + 1);
+                i = last_nl + 1;
+                continue;
+            }
+            if run_end == n {
+                take(&mut result, i, run_end);
+                i = run_end;
+                continue;
+            }
+            if run_end - i >= 2 {
+                take(&mut result, i, run_end - 1);
+                i = run_end - 1;
+                continue;
+            }
+            take(&mut result, i, i + 1);
+            i += 1;
+            continue;
+        }
+
+        take(&mut result, i, i + 1);
+        i += 1;
+    }
+
+    result
 }
 
 /// The Llama 3 regex family; `max_digits` is the `\p{N}{1,max_digits}` bound.
@@ -2372,5 +2499,24 @@ mod tests {
         let eot = tok.token_id("<|endoftext|>").unwrap();
         assert!(tok.is_stop_token(im_end));
         assert!(tok.is_stop_token(eot));
+    }
+
+    #[test]
+    fn tekken_pretokenize_camelcase_and_single_digits() {
+        assert_eq!(tekken_pre_tokenize("CamelCase"), vec!["Camel", "Case"]);
+        assert_eq!(tekken_pre_tokenize("PO-1234"), vec!["PO", "-", "1", "2", "3", "4"]);
+        assert_eq!(tekken_pre_tokenize("hello  world"), vec!["hello", " ", " world"]);
+        let sample = "Rev B: 42 pcs @ $19.95/ea\nLine 2";
+        assert_eq!(tekken_pre_tokenize(sample).concat(), sample);
+    }
+
+    #[test]
+    fn metadata_as_number_f32_accepts_int_and_f64_scores() {
+        use crate::gguf::MetadataValue;
+        assert_eq!(MetadataValue::I32(0).as_number_f32(), Some(0.0));
+        assert_eq!(MetadataValue::U32(5).as_number_f32(), Some(5.0));
+        assert_eq!(MetadataValue::F32(-1.5).as_number_f32(), Some(-1.5));
+        assert_eq!(MetadataValue::F64(2.25).as_number_f32(), Some(2.25));
+        assert_eq!(MetadataValue::String("0".into()).as_number_f32(), None);
     }
 }

@@ -128,6 +128,23 @@ impl MultiHeadAttention {
         self.rope.apply_freq_factors(factors);
     }
 
+    /// Apply linear RoPE scaling (`rope.scaling.type == "linear"`).
+    pub fn set_rope_linear_scaling(&mut self, factor: f32) {
+        self.rope.apply_linear_scaling(factor);
+    }
+
+    /// Apply YaRN RoPE scaling (`rope.scaling.type == "yarn"`).
+    pub fn set_rope_yarn_scaling(
+        &mut self,
+        base: f32,
+        factor: f32,
+        orig_ctx: usize,
+        beta_fast: f32,
+        beta_slow: f32,
+    ) {
+        self.rope.apply_yarn_scaling(base, factor, orig_ctx, beta_fast, beta_slow);
+    }
+
     /// Set attention biases (Qwen2-style: Q, K, V projections have additive biases).
     pub fn set_biases(&mut self, q_bias: Vec<f32>, k_bias: Vec<f32>, v_bias: Vec<f32>) {
         assert_eq!(q_bias.len(), self.n_heads * self.head_dim, "q_bias size mismatch");
