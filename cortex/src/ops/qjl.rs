@@ -47,6 +47,17 @@ pub fn v_correction_gamma(n_proj: usize, dim: usize) -> f32 {
     (dir_cos2 / mv_norm2).sqrt()
 }
 
+/// Unbiased QJL inner-product scale constant for unit-norm Gaussian
+/// projections in `R^dim`:
+///
+/// ```text
+/// E[(1/n) Σ_j sign(r · p_j) (q · p_j)] = sqrt(2 / (π · d)) · (q · r) / ||r||
+/// ⇒ q · r ≈ sqrt(π · d / 2) · ||r|| · (1/n) Σ_j sign_j · (q · p_j)
+/// ```
+pub fn k_correction_scale(dim: usize) -> f32 {
+    (std::f32::consts::PI * dim as f32 / 2.0).sqrt()
+}
+
 /// Random projection matrix + encoding/decoding for QJL correction.
 pub struct QjlProjection {
     /// Random projection vectors: `[n_proj, dim]`, row-major.
@@ -135,15 +146,19 @@ impl QjlProjection {
         signs
     }
 
-    /// Compute the QJL correction term for a dot product.
+    /// Compute the unbiased QJL correction term for a dot product:
+    /// `sqrt(π · d / 2) · residual_norm · (1/n) Σ_j sign_j · (q · p_j)`.
     ///
     /// `signs`: packed sign bits from `encode_signs`.
+    /// `residual_norm`: L2 norm `||r||` of the quantization residual.
     /// `query`: the query vector (in rotated space) of length `dim`.
     /// Returns the correction to add to the PolarQuant dot product estimate.
-    pub fn correction_dot(&self, signs: &[u8], query: &[f32]) -> f32 {
+    pub fn correction_dot(&self, signs: &[u8], residual_norm: f32, query: &[f32]) -> f32 {
         debug_assert_eq!(query.len(), self.dim);
+        if residual_norm == 0.0 {
+            return 0.0;
+        }
 
-        // Precompute dot(query, projection[j]) for each projection.
         let mut correction = 0.0f32;
 
         for j in 0..self.n_proj {
@@ -160,7 +175,7 @@ impl QjlProjection {
             correction += sign * qp_dot;
         }
 
-        correction / self.n_proj as f32
+        k_correction_scale(self.dim) * residual_norm * (correction / self.n_proj as f32)
     }
 
     /// Reconstruct a residual-vector estimate from packed sign bits and
@@ -229,21 +244,42 @@ mod tests {
         let query = vec![1.0, 0.5, -0.3, 0.8, 0.0, 1.0, -0.7, -0.2];
 
         let signs = qjl.encode_signs(&residual);
-        let correction = qjl.correction_dot(&signs, &query);
+        let rnorm = residual.iter().map(|r| r * r).sum::<f32>().sqrt();
+        let correction = qjl.correction_dot(&signs, rnorm, &query);
         assert!(correction.is_finite());
     }
 
     #[test]
-    fn zero_residual_small_correction() {
+    fn zero_residual_zero_correction() {
         let qjl = QjlProjection::new(8, 42);
         let residual = vec![0.0f32; 8];
         let query = vec![1.0, 0.5, -0.3, 0.8, 0.0, 1.0, -0.7, -0.2];
 
         let signs = qjl.encode_signs(&residual);
-        let correction = qjl.correction_dot(&signs, &query);
+        let correction = qjl.correction_dot(&signs, 0.0, &query);
+        assert_eq!(correction, 0.0, "zero residual must add zero bias");
+    }
 
-        // With zero residual, all projections dot to 0, signs are all positive
-        // (>= 0.0), but the correction should still be bounded.
-        assert!(correction.abs() < 1.0, "correction should be small for zero residual");
+    #[test]
+    fn k_correction_dot_unbiased_magnitude() {
+        // Verify sqrt(pi*d/2) * ||r|| scaling brings E[correction_dot] close
+        // to the true q·r dot product across random residuals.
+        let dim = 128;
+        let qjl = QjlProjection::with_n_projections(dim, 256, 7);
+        let mut rng = super::super::polar::SimpleRng::seed(12345);
+        let query: Vec<f32> = (0..dim).map(|_| rng.next_normal()).collect();
+        let mut residual: Vec<f32> = (0..dim).map(|_| rng.next_normal()).collect();
+        // Make residual correlated with query so true q·r is clearly non-zero.
+        for (r, &q) in residual.iter_mut().zip(&query) {
+            *r += 0.5 * q;
+        }
+        let true_dot: f32 = query.iter().zip(&residual).map(|(q, r)| q * r).sum();
+        let rnorm = residual.iter().map(|r| r * r).sum::<f32>().sqrt();
+        let signs = qjl.encode_signs(&residual);
+        let est = qjl.correction_dot(&signs, rnorm, &query);
+        assert!(
+            (est - true_dot).abs() < true_dot.abs() * 0.35,
+            "QJL K dot estimate {est} too far from true {true_dot}"
+        );
     }
 }

@@ -92,19 +92,18 @@ impl Sampler {
         Self::new(SamplerConfig::greedy(), 1)
     }
 
-    /// Sample a token ID from the logit vector.
-    ///
-    /// `logits`: raw logit scores, one per vocabulary entry.
-    /// Returns the selected token ID.
-    pub fn sample(&mut self, logits: &[f32]) -> u32 {
-        assert!(!logits.is_empty(), "logits must not be empty");
-
-        // 0. Apply repetition penalty
-        let logits = if self.config.repetition_penalty > 1.0 && !self.recent_tokens.is_empty() {
-            let mut penalized = logits.to_vec();
+    /// Apply repetition penalty once per unique token in `recent_tokens`.
+    fn apply_repetition_penalty(&self, logits: &[f32]) -> Vec<f32> {
+        let mut penalized = logits.to_vec();
+        if self.config.repetition_penalty > 1.0 && !self.recent_tokens.is_empty() {
+            let mut seen: Vec<u32> = Vec::with_capacity(self.recent_tokens.len());
             for &tok in &self.recent_tokens {
+                if seen.contains(&tok) {
+                    continue;
+                }
+                seen.push(tok);
                 let idx = tok as usize;
-                if idx < penalized.len() {
+                if idx < penalized.len() && penalized[idx].is_finite() {
                     if penalized[idx] > 0.0 {
                         penalized[idx] /= self.config.repetition_penalty;
                     } else {
@@ -112,80 +111,16 @@ impl Sampler {
                     }
                 }
             }
-            penalized
-        } else {
-            logits.to_vec()
-        };
-        let logits = &logits;
-
-        // Temperature 0 (or non-finite / vanishingly small) or top_k=1:
-        // pure greedy. Review #3: a tiny temperature makes `logit/temp`
-        // overflow f32 -> inf -> NaN softmax; below 1e-3 sampling is
-        // indistinguishable from argmax anyway, so short-circuit.
-        if greedy_temperature(self.config.temperature) || self.config.top_k == 1 {
-            let token = argmax(logits) as u32;
-            self.record_token(token);
-            return token;
         }
+        penalized
+    }
 
-        // 1. Apply temperature
-        let mut scaled: Vec<f32> = logits.iter().map(|&l| l / self.config.temperature).collect();
-
-        // Review #3: NaN / +inf logits (bad weights or an upstream
-        // overflow) must never reach softmax/sort. Degrade to argmax, which
-        // is NaN-safe. -inf is NOT corruption: it is how a mask (structured
-        // output) excludes a token, and softmax gives it probability 0. Only
-        // degrade if nothing finite is left to sample from.
-        if scaled.iter().any(|v| v.is_nan() || *v == f32::INFINITY) || !scaled.iter().any(|v| v.is_finite()) {
-            let token = argmax(logits) as u32;
-            self.record_token(token);
-            return token;
-        }
-
-        // 2. Convert to probabilities via softmax
-        softmax_inplace(&mut scaled);
-
-        // 3. Build sorted index (descending probability)
-        let mut indices: Vec<usize> = (0..scaled.len()).collect();
-        indices.sort_unstable_by(|&a, &b| scaled[b].total_cmp(&scaled[a]));
-
-        // 4. Apply top-k filter
-        let mut candidates = indices.len();
-        if self.config.top_k > 0 && self.config.top_k < candidates {
-            candidates = self.config.top_k;
-        }
-
-        // 5. Apply top-p (nucleus) filter
-        if self.config.top_p < 1.0 {
-            let mut cumulative = 0.0f32;
-            for i in 0..candidates {
-                cumulative += scaled[indices[i]];
-                if cumulative >= self.config.top_p {
-                    candidates = i + 1;
-                    break;
-                }
-            }
-        }
-
-        // 6. Renormalize the candidate probabilities
-        let total: f32 = indices[..candidates].iter().map(|&i| scaled[i]).sum();
-        let inv_total = if total > 0.0 { 1.0 / total } else { 1.0 };
-
-        // 7. Sample from the filtered distribution
-        let r = self.next_f32();
-        let mut cumulative = 0.0f32;
-        for &idx in &indices[..candidates] {
-            cumulative += scaled[idx] * inv_total;
-            if r < cumulative {
-                self.record_token(idx as u32);
-                return idx as u32;
-            }
-        }
-
-        // Fallback (floating point edge case)
-        let token = indices[candidates - 1] as u32;
-        self.record_token(token);
-        token
+    /// Sample a token ID from the logit vector.
+    ///
+    /// `logits`: raw logit scores, one per vocabulary entry.
+    /// Returns the selected token ID.
+    pub fn sample(&mut self, logits: &[f32]) -> u32 {
+        self.sample_with_prob(logits).0
     }
 
     /// Record a token in the recent tokens ring buffer.
@@ -200,39 +135,79 @@ impl Sampler {
 
     /// Sample and also return the probability of the chosen token.
     pub fn sample_with_prob(&mut self, logits: &[f32]) -> (u32, f32) {
-        assert!(!logits.is_empty());
+        assert!(!logits.is_empty(), "logits must not be empty");
 
+        // 0. Apply repetition penalty (deduplicated per unique recent token)
+        let penalized = self.apply_repetition_penalty(logits);
+
+        // Temperature 0 (or non-finite / vanishingly small) or top_k=1:
+        // pure greedy. Review #3: a tiny temperature makes `logit/temp`
+        // overflow f32 -> inf -> NaN softmax; below 1e-3 sampling is
+        // indistinguishable from argmax anyway, so short-circuit.
         if greedy_temperature(self.config.temperature) || self.config.top_k == 1 {
-            let idx = argmax(logits);
-            let mut probs = logits.to_vec();
+            let idx = argmax(&penalized);
+            let mut probs = penalized;
             softmax_inplace(&mut probs);
-            return (idx as u32, probs[idx]);
+            let token = idx as u32;
+            self.record_token(token);
+            return (token, probs[idx]);
         }
 
-        let mut scaled: Vec<f32> = logits.iter().map(|&l| l / self.config.temperature).collect();
-        // Review #3: see `sample` — non-finite values degrade to argmax.
-        if scaled.iter().any(|v| !v.is_finite()) {
-            let idx = argmax(logits);
-            let mut probs = logits.to_vec();
+        // 1. Apply temperature
+        let mut scaled: Vec<f32> = penalized.iter().map(|&l| l / self.config.temperature).collect();
+
+        // Review #3: NaN / +inf logits (bad weights or an upstream
+        // overflow) must never reach softmax/sort. Degrade to argmax, which
+        // is NaN-safe. -inf is NOT corruption: it is how a mask (structured
+        // output) excludes a token, and softmax gives it probability 0. Only
+        // degrade if nothing finite is left to sample from.
+        if scaled.iter().any(|v| v.is_nan() || *v == f32::INFINITY)
+            || !scaled.iter().any(|v| v.is_finite())
+        {
+            let idx = argmax(&penalized);
+            let mut probs = penalized;
             softmax_inplace(&mut probs);
-            return (idx as u32, probs[idx]);
+            let token = idx as u32;
+            self.record_token(token);
+            return (token, probs[idx]);
         }
+
+        // 2. Convert to probabilities via softmax
         softmax_inplace(&mut scaled);
 
+        // 3. Filter and sample
         let token = self.sample_from_probs(&scaled);
+        self.record_token(token);
         (token, scaled[token as usize])
     }
 
     /// Internal: sample from a probability distribution (already softmaxed).
     fn sample_from_probs(&mut self, probs: &[f32]) -> u32 {
         let mut indices: Vec<usize> = (0..probs.len()).collect();
-        indices.sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]));
 
+        // 4. Apply top-k via O(V) selection + O(k log k) sort instead of O(V log V).
         let mut candidates = indices.len();
         if self.config.top_k > 0 && self.config.top_k < candidates {
             candidates = self.config.top_k;
+            indices.select_nth_unstable_by(candidates - 1, |&a, &b| {
+                probs[b].total_cmp(&probs[a])
+            });
+            indices[..candidates].sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]));
+        } else {
+            indices.sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]));
         }
 
+        // Drop zero-probability (e.g. -inf masked) tail entries so the
+        // floating-point fallback below can never pick a disallowed token.
+        let positive = indices[..candidates]
+            .iter()
+            .take_while(|&&i| probs[i] > 0.0)
+            .count();
+        if positive > 0 {
+            candidates = positive;
+        }
+
+        // 5. Apply top-p (nucleus) filter
         if self.config.top_p < 1.0 {
             let mut cumulative = 0.0f32;
             for i in 0..candidates {
@@ -666,5 +641,47 @@ mod tests {
         let sampler = Sampler::greedy();
         let debug = format!("{:?}", sampler);
         assert!(debug.contains("Sampler"));
+    }
+
+    #[test]
+    fn repetition_penalty_applies_once_per_unique_token() {
+        // Token 0 appears twice in recent_tokens: penalty 2.0 must divide
+        // logit 10.0 once (→ 5.0, beating token 1 at 4.0), NOT twice (→ 2.5).
+        let config = SamplerConfig {
+            temperature: 0.0,
+            top_k: 1,
+            repetition_penalty: 2.0,
+            repetition_window: 16,
+            ..Default::default()
+        };
+        let mut sampler = Sampler::new(config, 1);
+        assert_eq!(sampler.sample(&[10.0, 1.0]), 0);
+        assert_eq!(sampler.sample(&[10.0, 1.0]), 0);
+        // Now token 0 is in recent_tokens twice; penalized once: 10/2 = 5 > 4.
+        assert_eq!(sampler.sample(&[10.0, 4.0]), 0);
+    }
+
+    #[test]
+    fn sample_with_prob_respects_neg_inf_mask_and_temperature() {
+        // -inf masks must NOT trigger greedy argmax in sample_with_prob,
+        // and masked tokens must never be sampled.
+        let config = SamplerConfig {
+            temperature: 1.0,
+            top_k: 4,
+            top_p: 1.0,
+            ..Default::default()
+        };
+        let mut sampler = Sampler::new(config, 42);
+        let logits = vec![f32::NEG_INFINITY, 1.0, 1.0, f32::NEG_INFINITY];
+        let mut saw_1 = false;
+        let mut saw_2 = false;
+        for _ in 0..50 {
+            let (tok, prob) = sampler.sample_with_prob(&logits);
+            assert!(tok == 1 || tok == 2, "sampled masked token {tok}");
+            assert!(prob > 0.0);
+            if tok == 1 { saw_1 = true; }
+            if tok == 2 { saw_2 = true; }
+        }
+        assert!(saw_1 && saw_2, "sample_with_prob should remain stochastic under -inf mask");
     }
 }

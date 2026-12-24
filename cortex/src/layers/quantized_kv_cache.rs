@@ -35,6 +35,10 @@ pub struct QuantizedKvCache {
     /// Shape: [max_seq_len, n_kv_heads, sign_bytes] stored flat.
     k_qjl_signs: Option<Vec<u8>>,
 
+    /// Per-entry K residual norms `||r||` for the unbiased QJL K dot
+    /// estimator. Shape: `[max_seq_len, n_kv_heads]`.
+    k_residual_norm: Option<Vec<f32>>,
+
     /// Packed sign bits for V residual correction. Phase O: sized by
     /// the V projection set (`DEFAULT_V_N_PROJECTIONS` = 256 → 32
     /// bytes/entry), NOT by the K set — V reconstructs a full residual
@@ -87,6 +91,8 @@ pub struct CompressedEntry {
     /// the two have different lengths (K: n_proj=32 → 4 bytes; V:
     /// n_proj=256 → 32 bytes).
     pub qjl_signs: Option<(Vec<u8>, Vec<u8>)>,
+    /// K residual norm; present iff `qjl_signs` is.
+    pub k_residual_norm: Option<f32>,
     /// V residual norm (Phase O); present iff `qjl_signs` is.
     pub v_residual_norm: Option<f32>,
 }
@@ -106,6 +112,7 @@ impl QuantizedKvCache {
             k_radius: vec![0.0f32; radius_capacity],
             v_radius: vec![0.0f32; radius_capacity],
             k_qjl_signs: None,
+            k_residual_norm: None,
             v_qjl_signs: None,
             v_residual_norm: None,
             rotation_matrix: polar::generate_rotation_matrix(head_dim, seed),
@@ -144,6 +151,7 @@ impl QuantizedKvCache {
         let v_sign_capacity = max_seq_len * n_kv_heads * v_qjl.sign_bytes();
 
         cache.k_qjl_signs = Some(vec![0u8; k_sign_capacity]);
+        cache.k_residual_norm = Some(vec![0.0f32; max_seq_len * n_kv_heads]);
         cache.v_qjl_signs = Some(vec![0u8; v_sign_capacity]);
         cache.v_residual_norm = Some(vec![0.0f32; max_seq_len * n_kv_heads]);
         cache.qjl = Some(qjl);
@@ -203,8 +211,10 @@ impl QuantizedKvCache {
             self.k_angles[angle_off..angle_off + n_pairs].copy_from_slice(&angles);
             self.k_radius[pos * self.n_kv_heads + head] = radius;
 
-            // QJL correction for K.
-            if let (Some(qjl), Some(signs_buf)) = (&self.qjl, &mut self.k_qjl_signs) {
+            // QJL correction for K: sign bits + residual norm ||r||.
+            if let (Some(qjl), Some(signs_buf), Some(rnorm_buf)) =
+                (&self.qjl, &mut self.k_qjl_signs, &mut self.k_residual_norm)
+            {
                 let reconstructed = polar::from_polar_quantized(&angles, radius, &self.lut);
                 let residual: Vec<f32> = rotated
                     .iter()
@@ -215,6 +225,8 @@ impl QuantizedKvCache {
                 let sign_bytes = qjl.sign_bytes();
                 let sign_off = (pos * self.n_kv_heads + head) * sign_bytes;
                 signs_buf[sign_off..sign_off + sign_bytes].copy_from_slice(&signs);
+                rnorm_buf[pos * self.n_kv_heads + head] =
+                    residual.iter().map(|r| r * r).sum::<f32>().sqrt();
             }
 
             // --- Compress V ---
@@ -274,12 +286,15 @@ impl QuantizedKvCache {
         }
         sum *= radius;
 
-        // QJL correction.
-        if let (Some(qjl), Some(signs_buf)) = (&self.qjl, &self.k_qjl_signs) {
+        // QJL correction (scaled by sqrt(pi*d/2) * ||r||).
+        if let (Some(qjl), Some(signs_buf), Some(rnorm_buf)) =
+            (&self.qjl, &self.k_qjl_signs, &self.k_residual_norm)
+        {
             let sign_bytes = qjl.sign_bytes();
             let sign_off = (pos * self.n_kv_heads + kv_head) * sign_bytes;
             let signs = &signs_buf[sign_off..sign_off + sign_bytes];
-            sum += qjl.correction_dot(signs, &rq);
+            let rnorm = rnorm_buf[pos * self.n_kv_heads + kv_head];
+            sum += qjl.correction_dot(signs, rnorm, &rq);
         }
 
         sum
@@ -376,6 +391,10 @@ impl QuantizedKvCache {
         } else {
             None
         };
+        let k_residual_norm = self
+            .k_residual_norm
+            .as_ref()
+            .map(|buf| buf[pos * self.n_kv_heads + head]);
         let v_residual_norm = self
             .v_residual_norm
             .as_ref()
@@ -387,6 +406,7 @@ impl QuantizedKvCache {
             k_radius,
             v_radius,
             qjl_signs,
+            k_residual_norm,
             v_residual_norm,
         }
     }
@@ -422,6 +442,9 @@ impl QuantizedKvCache {
             k_signs[k_off..k_off + ksb].copy_from_slice(ek);
             v_signs[v_off..v_off + vsb].copy_from_slice(ev);
         }
+        if let (Some(rnorm_buf), Some(rn)) = (&mut self.k_residual_norm, entry.k_residual_norm) {
+            rnorm_buf[pos * self.n_kv_heads + head] = rn;
+        }
         if let (Some(rnorm_buf), Some(rn)) = (&mut self.v_residual_norm, entry.v_residual_norm) {
             rnorm_buf[pos * self.n_kv_heads + head] = rn;
         }
@@ -453,15 +476,21 @@ impl QuantizedKvCache {
 
     /// Memory usage in bytes (compressed storage only, excludes rotation matrix).
     pub fn memory_bytes(&self) -> usize {
+        let entries = self.max_seq_len * self.n_kv_heads;
         let n_pairs = self.head_dim / 2;
-        let angle_bytes = 2 * self.max_seq_len * self.n_kv_heads * n_pairs; // k + v
-        let radius_bytes = 2 * self.max_seq_len * self.n_kv_heads * 4; // k + v, f32
-        let qjl_bytes = self
+        let angle_bytes = 2 * entries * n_pairs; // k + v
+        let radius_bytes = 2 * entries * 4; // k + v, f32
+        let k_qjl_bytes = self
             .qjl
             .as_ref()
-            .map(|q| 2 * self.max_seq_len * self.n_kv_heads * q.sign_bytes())
+            .map(|q| entries * (q.sign_bytes() + 4)) // signs + k_residual_norm f32
             .unwrap_or(0);
-        angle_bytes + radius_bytes + qjl_bytes
+        let v_qjl_bytes = self
+            .v_qjl
+            .as_ref()
+            .map(|q| entries * (q.sign_bytes() + 4)) // signs + v_residual_norm f32
+            .unwrap_or(0);
+        angle_bytes + radius_bytes + k_qjl_bytes + v_qjl_bytes
     }
 
     /// Equivalent f32 cache size for comparison.

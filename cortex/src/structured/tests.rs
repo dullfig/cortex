@@ -525,7 +525,7 @@ fn per_value_confidence_with(tok: &crate::tokenizer::Tokenizer) {
     let mut guide = Guide::json(Arc::clone(&index), Arc::new(compile(&schema).unwrap()), 400).unwrap();
     let n = index.n_vocab_for_tests();
     // Feed `bytes` as structure: the guide's own choice, model indifferent.
-    let mut walk = |guide: &mut Guide<Matcher>, bytes: &[u8]| {
+    let walk = |guide: &mut Guide<Matcher>, bytes: &[u8]| {
         let mut fed = 0;
         while fed < bytes.len() {
             let (t, k) = index.first_prefix_token_for_tests(&bytes[fed..]);
@@ -650,4 +650,160 @@ fn ending_normally_forces_nothing() {
     }
     assert!(g.is_complete());
     assert_eq!(g.forced_tokens(), 0);
+}
+
+/// Self-contained in-memory GPT-2 tokenizer covering all 256 single bytes
+/// plus a handful of multi-byte JSON tokens (`":0"`, `"true"`, `": "`), so
+/// `Guide` / `TokenIndex` tests always run even with no GGUF on disk.
+fn in_memory_json_tokenizer() -> crate::tokenizer::Tokenizer {
+    use crate::tokenizer::{TokenType, Tokenizer};
+    fn gpt2_byte_to_char(b: u8) -> char {
+        let mut bs: Vec<u8> = (33..=126).chain(161..=172).chain(174..=255).collect();
+        let mut cs: Vec<u32> = bs.iter().map(|&x| x as u32).collect();
+        let mut n = 0u32;
+        for byte in 0..=255u8 {
+            if !bs.contains(&byte) {
+                bs.push(byte);
+                cs.push(256 + n);
+                n += 1;
+            }
+        }
+        let idx = bs.iter().position(|&x| x == b).unwrap();
+        char::from_u32(cs[idx]).unwrap()
+    }
+    let encode_piece = |s: &[u8]| -> String { s.iter().map(|&b| gpt2_byte_to_char(b)).collect() };
+
+    let mut vocab = vec!["<|eos|>".to_string()];
+    let mut types = vec![TokenType::Control];
+    for b in 0..=255u8 {
+        vocab.push(gpt2_byte_to_char(b).to_string());
+        types.push(TokenType::Normal);
+    }
+    for extra in [b":0".as_slice(), b":true".as_slice(), b"true".as_slice(), b"{\"a\":".as_slice()] {
+        vocab.push(encode_piece(extra));
+        types.push(TokenType::Normal);
+    }
+    Tokenizer::from_parts_gpt2(vocab, types, 0, 0, &[]).unwrap()
+}
+
+#[test]
+fn lone_surrogates_rejected_and_valid_surrogate_pair_accepted() {
+    let root = Arc::new(compile(&json!({"type": "string"})).unwrap());
+    // Lone high surrogate: cannot close immediately with `"`.
+    let m = Matcher::new(Arc::clone(&root)).feed(br#""\uD800"#).unwrap();
+    assert!(m.feed(br#"""#).is_none(), "lone high surrogate must not close");
+    // Valid surrogate pair closes and parses under serde_json.
+    let ok = m.feed(br#"\uDC00""#).unwrap();
+    assert!(ok.is_complete());
+    assert!(serde_json::from_str::<serde_json::Value>(r#""\uD800\uDC00""#).is_ok());
+    // Shortest completion from inside `\uD8` produces valid JSON.
+    let mid = Matcher::new(Arc::clone(&root)).feed(br#""\uD8"#).unwrap();
+    let tail = mid.shortest_completion().expect("valid completion from high surrogate");
+    let full = format!(r#""\uD8{}"#, String::from_utf8(tail).unwrap());
+    assert!(serde_json::from_str::<serde_json::Value>(&full).is_ok(), "invalid completion: {full}");
+    // Lone low surrogate is rejected immediately.
+    assert!(Matcher::new(root).feed(br#""\uDC00"#).is_none());
+}
+
+#[test]
+fn schema_never_silently_drops_constraints() {
+    // Omitted `type` with array/string/object keywords compiles properly instead of Node::Any.
+    assert!(matches!(compile(&json!({"items": {"type": "integer"}, "minItems": 1})), Ok(Node::Array { min: 1, .. })));
+    assert!(matches!(compile(&json!({"maxLength": 5})), Ok(Node::String { max_len: Some(5) })));
+    assert!(matches!(compile(&json!({"additionalProperties": false})), Ok(Node::Object { .. })));
+    // Contradictory type + enum is rejected.
+    assert!(compile(&json!({"type": "string", "enum": ["a", 123]})).is_err());
+    // Valid type + enum is accepted.
+    assert!(compile(&json!({"type": "string", "enum": ["a", "b"]})).is_ok());
+    // Sibling constraints next to anyOf are rejected.
+    assert!(compile(&json!({"anyOf": [{"type": "string"}], "maxLength": 3})).is_err());
+}
+
+#[test]
+fn free_object_with_typed_additional_properties_closes_cleanly() {
+    let schema = json!({"type": "object", "additionalProperties": {"type": "string"}});
+    let root = Arc::new(compile(&schema).unwrap());
+    let m = Matcher::new(root).feed(br#"{"k""#).unwrap();
+    let tail = m.shortest_completion().expect("FreeObject with string values must have a completion");
+    let full = format!("{{\"k\"{}", String::from_utf8(tail).unwrap());
+    let parsed: serde_json::Value = serde_json::from_str(&full).expect("valid JSON");
+    assert!(parsed["k"].is_string(), "expected string value, got {parsed}");
+}
+
+#[test]
+fn is_closed_does_not_truncate_overlapping_anyof() {
+    let schema = json!({"anyOf": [{"type": "integer"}, {"const": 1}]});
+    let root = Arc::new(compile(&schema).unwrap());
+    let m = Matcher::new(root).feed(b"1").unwrap();
+    assert!(m.is_complete(), "1 is a complete value");
+    assert!(!m.is_closed(), "integer branch can still continue to 10/12");
+    assert!(m.feed(b"2").is_some_and(|m2| m2.is_complete()));
+}
+
+#[test]
+fn in_memory_guide_scores_one_byte_literals_colon_tokens_and_ignores_ws() {
+    let tok = in_memory_json_tokenizer();
+    let index = Arc::new(TokenIndex::new(&tok).unwrap());
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "a": {"enum": [1, 2]},
+            "b": {"type": "integer"},
+            "c": {"enum": [10, 12]}
+        },
+        "required": ["a", "b", "c"]
+    });
+    let mut guide = Guide::json(Arc::clone(&index), Arc::new(compile(&schema).unwrap()), 64).unwrap();
+    // Feed: `{"a":` then `1` (1-byte literal!), `,"b"` then `:0` (multi-byte colon+value!),
+    // `,"c":` then ` ` (pure whitespace with low prob — must NOT contaminate `/c`), then `1` then `2` (final literal byte!).
+    let t_open = index.first_token_for_tests(b"{\"a\":").unwrap();
+    let t_one = index.first_token_for_tests(b"1").unwrap();
+    let t_two = index.first_token_for_tests(b"2").unwrap();
+    let t_colon0 = index.first_token_for_tests(b":0").unwrap();
+    let t_space = index.first_token_for_tests(b" ").unwrap();
+
+    let feed_tok = |g: &mut Guide<Matcher>, t: u32, logit_val: f32| {
+        let mut logits = vec![0.0f32; tok.vocab_size()];
+        logits[t as usize] = logit_val;
+        let step = g.mask_logits(&mut logits);
+        g.accept(t, step).unwrap();
+    };
+    let feed_bytes = |g: &mut Guide<Matcher>, bytes: &[u8]| {
+        for &b in bytes {
+            let t = index.first_token_for_tests(&[b]).unwrap();
+            feed_tok(g, t, 20.0);
+        }
+    };
+
+    feed_tok(&mut guide, t_open, 20.0);
+    // 1-byte literal `1` with modest logit (prob ~ 0.5 vs `2` at same logit)
+    let mut logits = vec![0.0f32; tok.vocab_size()];
+    logits[t_one as usize] = 10.0;
+    logits[t_two as usize] = 10.0;
+    let step = guide.mask_logits(&mut logits);
+    guide.accept(t_one, step).unwrap();
+
+    feed_bytes(&mut guide, br#","b""#);
+    // Multi-byte `:0` token crosses colon straight into value `/b`
+    feed_tok(&mut guide, t_colon0, 15.0);
+
+    feed_bytes(&mut guide, br#","c":"#);
+    // Space after `:` with low probability must NOT contaminate `/c`
+    feed_tok(&mut guide, t_space, 0.0);
+    // First byte `1` confident, second (final) byte `2` 50/50 uncertain!
+    feed_tok(&mut guide, t_one, 20.0);
+    let mut logits = vec![0.0f32; tok.vocab_size()];
+    logits[t_one as usize] = 10.0;
+    logits[t_two as usize] = 10.0;
+    let step = guide.mask_logits(&mut logits);
+    guide.accept(t_two, step).unwrap();
+    feed_bytes(&mut guide, b"}");
+
+    let vc = guide.value_confidence();
+    assert!(vc.contains_key("/a"), "1-byte literal `/a` must be scored: {vc:?}");
+    assert!((vc["/a"] - 0.5).abs() < 0.05, "/a should be ~0.5, got {}", vc["/a"]);
+    assert!(vc.contains_key("/b"), "multi-byte `:0` token `/b` must be scored: {vc:?}");
+    assert!(vc["/b"] > 0.9, "/b should be confident, got {}", vc["/b"]);
+    assert!(vc.contains_key("/c"), "split literal `/c` must be scored: {vc:?}");
+    assert!((vc["/c"] - 0.5).abs() < 0.05, "final byte `2` (50/50) must be scored, not masked by ws: {}", vc["/c"]);
 }
