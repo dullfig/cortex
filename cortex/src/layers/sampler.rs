@@ -123,6 +123,73 @@ impl Sampler {
         self.sample_with_prob(logits).0
     }
 
+    /// Sample a token ID directly from pre-sorted descending top-K `(token_id, logit)`
+    /// candidates extracted on GPU (`topk_vocab_stage1`/`stage2`).
+    ///
+    /// Caller must ensure `repetition_penalty == 1.0` (or no penalty active) and
+    /// `1 <= config.top_k <= candidates.len()`. Avoids transferring and sorting
+    /// the full `[vocab_size]` logit vector on CPU every decode token.
+    pub fn sample_top_k_candidates(&mut self, candidates: &[(u32, f32)]) -> u32 {
+        assert!(!candidates.is_empty(), "top-k candidates must not be empty");
+        let k = if self.config.top_k > 0 {
+            self.config.top_k.min(candidates.len())
+        } else {
+            candidates.len()
+        };
+        let top = &candidates[..k];
+
+        // Greedy or non-finite safety fallback (pick highest finite candidate).
+        if greedy_temperature(self.config.temperature)
+            || k == 1
+            || top.iter().any(|(_, v)| v.is_nan() || *v == f32::INFINITY)
+            || !top.iter().any(|(_, v)| v.is_finite())
+        {
+            let best = top
+                .iter()
+                .copied()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id)
+                .unwrap_or(top[0].0);
+            self.record_token(best);
+            return best;
+        }
+
+        // Temperature scaling + numerically stable softmax over top-K.
+        let mut probs: Vec<f32> = top.iter().map(|(_, l)| l / self.config.temperature).collect();
+        softmax_inplace(&mut probs);
+
+        // Drop zero-probability tail entries.
+        let positive = probs.iter().take_while(|&&p| p > 0.0).count().max(1);
+        let mut n = positive;
+
+        // Top-p (nucleus) cutoff within the top-K candidates.
+        if self.config.top_p < 1.0 {
+            let mut cumulative = 0.0f32;
+            for (i, &p) in probs[..n].iter().enumerate() {
+                cumulative += p;
+                if cumulative >= self.config.top_p {
+                    n = i + 1;
+                    break;
+                }
+            }
+        }
+
+        let total: f32 = probs[..n].iter().sum();
+        let inv_total = if total > 0.0 { 1.0 / total } else { 1.0 };
+        let r = self.next_f32();
+        let mut cumulative = 0.0f32;
+        let mut chosen = top[n - 1].0;
+        for i in 0..n {
+            cumulative += probs[i] * inv_total;
+            if r < cumulative {
+                chosen = top[i].0;
+                break;
+            }
+        }
+        self.record_token(chosen);
+        chosen
+    }
+
     /// Record a token in the recent tokens ring buffer.
     fn record_token(&mut self, token: u32) {
         if self.config.repetition_window > 0 {

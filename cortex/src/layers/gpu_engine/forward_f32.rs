@@ -2,8 +2,16 @@
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DecodeReadback {
+    Argmax,
+    TopK,
+    Logits,
+}
+
 pub(super) enum LmHeadResult {
     Argmax(u32),
+    TopK(Vec<(u32, f32)>),
     Logits(Vec<f32>),
 }
 
@@ -1018,9 +1026,31 @@ impl GpuEngine {
         cache: &mut crate::layers::gpu_kv_cache::GpuKvCache,
         inject_deltas: &[Option<wgpu::Buffer>],
     ) -> Option<u32> {
-        match self.forward_with_cache_lm_head_inner(tokens, cache, inject_deltas, false)? {
+        match self.forward_with_cache_lm_head_inner(tokens, cache, inject_deltas, DecodeReadback::Argmax)? {
             LmHeadResult::Argmax(tok) => Some(tok),
-            LmHeadResult::Logits(_) => unreachable!(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// GPU top-64 fast-path: runs all blocks, final RMSNorm, LM head, and
+    /// exact 2-stage bitonic top-64 extraction inside one compute pass,
+    /// reading back only 512 bytes instead of `[vocab_size]` f32 logits.
+    ///
+    /// Returns `None` when the persistent 1-token `DecodeCache` cannot serve
+    /// the call (multi-token batch, active inject deltas, or non-resident LM
+    /// head); callers seamlessly fall back to full-logits readback.
+    pub fn forward_full_gpu_with_cache_inject_topk(
+        &self,
+        tokens: &[u32],
+        cache: &mut crate::layers::gpu_kv_cache::GpuKvCache,
+        inject_deltas: &[Option<wgpu::Buffer>],
+    ) -> Option<Vec<(u32, f32)>> {
+        if tokens.len() != 1 || !inject_deltas.is_empty() {
+            return None;
+        }
+        match self.forward_with_cache_lm_head_inner(tokens, cache, inject_deltas, DecodeReadback::TopK)? {
+            LmHeadResult::TopK(cands) => Some(cands),
+            _ => unreachable!(),
         }
     }
 
@@ -1042,9 +1072,9 @@ impl GpuEngine {
         cache: &mut crate::layers::gpu_kv_cache::GpuKvCache,
         inject_deltas: &[Option<wgpu::Buffer>],
     ) -> Option<Vec<f32>> {
-        match self.forward_with_cache_lm_head_inner(tokens, cache, inject_deltas, true)? {
+        match self.forward_with_cache_lm_head_inner(tokens, cache, inject_deltas, DecodeReadback::Logits)? {
             LmHeadResult::Logits(logits) => Some(logits),
-            LmHeadResult::Argmax(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 
@@ -1053,9 +1083,10 @@ impl GpuEngine {
         tokens: &[u32],
         cache: &mut crate::layers::gpu_kv_cache::GpuKvCache,
         inject_deltas: &[Option<wgpu::Buffer>],
-        want_logits: bool,
+        mode: DecodeReadback,
     ) -> Option<LmHeadResult> {
         let lm_head = self.lm_head.as_ref()?;
+        let want_logits = mode == DecodeReadback::Logits;
 
         let logits_bytes = (lm_head.vocab_size * std::mem::size_of::<f32>()) as u64;
         if want_logits && logits_bytes > self.gpu.host_readback_heap.available() {
@@ -1090,8 +1121,11 @@ impl GpuEngine {
                 .get_or_init(|| decode_cache::DecodeCache::try_build(self))
                 .as_ref()
             {
-                return Some(dc.run_token(self, tokens[0], cache, want_logits));
+                return Some(dc.run_token(self, tokens[0], cache, mode));
             }
+        }
+        if mode == DecodeReadback::TopK {
+            return None;
         }
 
         // Embedding (CPU, same as the returning_hidden path).

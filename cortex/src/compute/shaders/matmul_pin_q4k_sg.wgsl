@@ -1,7 +1,10 @@
 // Subgroup-accelerated decode-path matmul on packed Q4_K weights.
-// One 32-lane warp processes one 256-weight Q4_K super-block (32 code words)
-// per iteration: 100% coalesced weight reads (`base + 4 + lane`), warp-uniform
-// block headers, 2x activation reuse across (row_a, row_b) in main_pout.
+// One 32-lane warp processes 4 output rows simultaneously (16 rows/WG):
+//   - 4x activation (input_mat) reuse across rows in both main_fout and main_pout
+//   - 4x memory-level parallelism across independent weight rows
+//   - subgroupBroadcast header sharing (4 lanes read the 4 header words once
+//     instead of 32 lanes re-reading them)
+//   - 100% coalesced code reads (`base + 4 + lane`)
 // Zero workgroupBarrier()s and zero shared memory; requires subgroup_size == 32.
 
 struct Params { rows: u32, cols: u32, n_tokens: u32, _pad: u32 }
@@ -11,27 +14,45 @@ struct Params { rows: u32, cols: u32, n_tokens: u32, _pad: u32 }
 @group(0) @binding(2) var<storage, read_write> output_mat: array<u32>;
 @group(0) @binding(3) var<uniform> params: Params;
 
-fn scale_min(base: u32, sub: u32) -> vec2<f32> {
-    var sc: u32;
-    var mn: u32;
-    if (sub < 4u) {
-        sc = extractBits(weights[base + 1u], sub * 8u, 6u);
-        mn = extractBits(weights[base + 2u], sub * 8u, 6u);
+fn q4k_block_dot(
+    base: u32,
+    lane: u32,
+    c: u32,
+    x0: vec4<f32>,
+    x1: vec4<f32>,
+    sx0: f32,
+    sx1: f32,
+) -> f32 {
+    let hdr = weights[base + (lane & 3u)];
+    let h0 = subgroupBroadcast(hdr, 0u);
+    let h1 = subgroupBroadcast(hdr, 1u);
+    let h2 = subgroupBroadcast(hdr, 2u);
+    let h3 = subgroupBroadcast(hdr, 3u);
+    let dm = unpack2x16float(h0);
+
+    var sc0: u32;
+    var mn0: u32;
+    var sc1: u32;
+    var mn1: u32;
+    if (c < 2u) {
+        let sh0 = c * 16u;
+        let sh1 = sh0 + 8u;
+        sc0 = extractBits(h1, sh0, 6u);
+        mn0 = extractBits(h2, sh0, 6u);
+        sc1 = extractBits(h1, sh1, 6u);
+        mn1 = extractBits(h2, sh1, 6u);
     } else {
-        let s = sub - 4u;
-        let hi = extractBits(weights[base + 3u], s * 8u, 8u);
-        sc = (hi & 15u) | (extractBits(weights[base + 1u], s * 8u + 6u, 2u) << 4u);
-        mn = (hi >> 4u) | (extractBits(weights[base + 2u], s * 8u + 6u, 2u) << 4u);
+        let sh0 = (c - 2u) * 16u;
+        let sh1 = sh0 + 8u;
+        let hi0 = extractBits(h3, sh0, 8u);
+        let hi1 = extractBits(h3, sh1, 8u);
+        sc0 = (hi0 & 15u) | (extractBits(h1, sh0 + 6u, 2u) << 4u);
+        mn0 = (hi0 >> 4u) | (extractBits(h2, sh0 + 6u, 2u) << 4u);
+        sc1 = (hi1 & 15u) | (extractBits(h1, sh1 + 6u, 2u) << 4u);
+        mn1 = (hi1 >> 4u) | (extractBits(h2, sh1 + 6u, 2u) << 4u);
     }
-    return vec2<f32>(f32(sc), f32(mn));
-}
 
-fn q4k_block_dot(base: u32, lane: u32, c: u32, x0: vec4<f32>, x1: vec4<f32>, sx0: f32, sx1: f32) -> f32 {
-    let dm = unpack2x16float(weights[base]);
-    let sm0 = scale_min(base, 2u * c);
-    let sm1 = scale_min(base, 2u * c + 1u);
     let word = weights[base + 4u + lane];
-
     let q0 = vec4<f32>(
         f32(extractBits(word, 0u, 4u)), f32(extractBits(word, 8u, 4u)),
         f32(extractBits(word, 16u, 4u)), f32(extractBits(word, 24u, 4u)));
@@ -39,28 +60,32 @@ fn q4k_block_dot(base: u32, lane: u32, c: u32, x0: vec4<f32>, x1: vec4<f32>, sx0
         f32(extractBits(word, 4u, 4u)), f32(extractBits(word, 12u, 4u)),
         f32(extractBits(word, 20u, 4u)), f32(extractBits(word, 28u, 4u)));
 
-    return (dm.x * sm0.x * dot(q0, x0) - dm.y * sm0.y * sx0)
-         + (dm.x * sm1.x * dot(q1, x1) - dm.y * sm1.y * sx1);
+    return dm.x * (f32(sc0) * dot(q0, x0) + f32(sc1) * dot(q1, x1))
+         - dm.y * (f32(mn0) * sx0 + f32(mn1) * sx1);
 }
 
-@compute @workgroup_size(128)
-fn main_fout(
-    @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(workgroup_id) wid: vec3<u32>,
-) {
-    let warp = lid.x >> 5u;
-    let lane = lid.x & 31u;
-    let row = (wid.x + wid.y * 65535u) * 4u + warp;
-    let tok = wid.z;
-    if (row >= params.rows || tok >= params.n_tokens) { return; }
-
+fn compute_4rows(
+    r0: u32,
+    tok: u32,
+    lane: u32,
+    has1: bool,
+    has2: bool,
+    has3: bool,
+) -> vec4<f32> {
     let c = lane >> 3u;
     let l = (lane & 7u) << 2u;
     let n_blocks = params.cols >> 8u;
-    let row_base = row * n_blocks * 36u;
+    let row_stride = n_blocks * 36u;
+    let rb0 = r0 * row_stride;
+    let rb1 = select(rb0, (r0 + 1u) * row_stride, has1);
+    let rb2 = select(rb0, (r0 + 2u) * row_stride, has2);
+    let rb3 = select(rb0, (r0 + 3u) * row_stride, has3);
     let in_base = tok * (params.cols >> 1u);
 
-    var acc: f32 = 0.0;
+    var acc0: f32 = 0.0;
+    var acc1: f32 = 0.0;
+    var acc2: f32 = 0.0;
+    var acc3: f32 = 0.0;
     for (var blk: u32 = 0u; blk < n_blocks; blk = blk + 1u) {
         let p0 = in_base + (((blk << 8u) + (c << 6u) + l) >> 1u);
         let xa = unpack2x16float(input_mat[p0]);
@@ -71,12 +96,43 @@ fn main_fout(
         let x1 = vec4<f32>(xc.x, xc.y, xd.x, xd.y);
         let sx0 = (xa.x + xa.y) + (xb.x + xb.y);
         let sx1 = (xc.x + xc.y) + (xd.x + xd.y);
-        acc += q4k_block_dot(row_base + blk * 36u, lane, c, x0, x1, sx0, sx1);
+        let blk_off = blk * 36u;
+        acc0 += q4k_block_dot(rb0 + blk_off, lane, c, x0, x1, sx0, sx1);
+        acc1 += q4k_block_dot(rb1 + blk_off, lane, c, x0, x1, sx0, sx1);
+        acc2 += q4k_block_dot(rb2 + blk_off, lane, c, x0, x1, sx0, sx1);
+        acc3 += q4k_block_dot(rb3 + blk_off, lane, c, x0, x1, sx0, sx1);
     }
 
-    let total = subgroupAdd(acc);
+    return vec4<f32>(
+        subgroupAdd(acc0),
+        subgroupAdd(acc1),
+        subgroupAdd(acc2),
+        subgroupAdd(acc3),
+    );
+}
+
+@compute @workgroup_size(128)
+fn main_fout(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let warp = lid.x >> 5u;
+    let lane = lid.x & 31u;
+    let r0 = ((wid.x + wid.y * 65535u) * 4u + warp) * 4u;
+    let tok = wid.z;
+    if (r0 >= params.rows || tok >= params.n_tokens) { return; }
+
+    let has1 = (r0 + 1u) < params.rows;
+    let has2 = (r0 + 2u) < params.rows;
+    let has3 = (r0 + 3u) < params.rows;
+    let res = compute_4rows(r0, tok, lane, has1, has2, has3);
+
     if (lane == 0u) {
-        output_mat[tok * params.rows + row] = bitcast<u32>(total);
+        let base_out = tok * params.rows + r0;
+        output_mat[base_out] = bitcast<u32>(res.x);
+        if (has1) { output_mat[base_out + 1u] = bitcast<u32>(res.y); }
+        if (has2) { output_mat[base_out + 2u] = bitcast<u32>(res.z); }
+        if (has3) { output_mat[base_out + 3u] = bitcast<u32>(res.w); }
     }
 }
 
@@ -87,42 +143,22 @@ fn main_pout(
 ) {
     let warp = lid.x >> 5u;
     let lane = lid.x & 31u;
-    let row_pair = (wid.x + wid.y * 65535u) * 4u + warp;
+    let pair0 = ((wid.x + wid.y * 65535u) * 4u + warp) * 2u;
     let tok = wid.z;
-    let row_a = row_pair * 2u;
-    let row_b = row_a + 1u;
-    if (row_a >= params.rows || tok >= params.n_tokens) { return; }
+    let r0 = pair0 * 2u;
+    if (r0 >= params.rows || tok >= params.n_tokens) { return; }
 
-    let c = lane >> 3u;
-    let l = (lane & 7u) << 2u;
-    let n_blocks = params.cols >> 8u;
-    let row_base_a = row_a * n_blocks * 36u;
-    let row_base_b = row_b * n_blocks * 36u;
-    let in_base = tok * (params.cols >> 1u);
-    let has_b = row_b < params.rows;
+    let has1 = (r0 + 1u) < params.rows;
+    let has2 = (r0 + 2u) < params.rows;
+    let has3 = (r0 + 3u) < params.rows;
+    let res = compute_4rows(r0, tok, lane, has1, has2, has3);
 
-    var acc_a: f32 = 0.0;
-    var acc_b: f32 = 0.0;
-    for (var blk: u32 = 0u; blk < n_blocks; blk = blk + 1u) {
-        let p0 = in_base + (((blk << 8u) + (c << 6u) + l) >> 1u);
-        let xa = unpack2x16float(input_mat[p0]);
-        let xb = unpack2x16float(input_mat[p0 + 1u]);
-        let xc = unpack2x16float(input_mat[p0 + 16u]);
-        let xd = unpack2x16float(input_mat[p0 + 17u]);
-        let x0 = vec4<f32>(xa.x, xa.y, xb.x, xb.y);
-        let x1 = vec4<f32>(xc.x, xc.y, xd.x, xd.y);
-        let sx0 = (xa.x + xa.y) + (xb.x + xb.y);
-        let sx1 = (xc.x + xc.y) + (xd.x + xd.y);
-        acc_a += q4k_block_dot(row_base_a + blk * 36u, lane, c, x0, x1, sx0, sx1);
-        if (has_b) {
-            acc_b += q4k_block_dot(row_base_b + blk * 36u, lane, c, x0, x1, sx0, sx1);
-        }
-    }
-
-    let fa = subgroupAdd(acc_a);
-    let fb = subgroupAdd(acc_b);
     if (lane == 0u) {
         let out_stride = (params.rows + 1u) >> 1u;
-        output_mat[tok * out_stride + row_pair] = pack2x16float(vec2<f32>(fa, fb));
+        let base_out = tok * out_stride + pair0;
+        output_mat[base_out] = pack2x16float(vec2<f32>(res.x, select(0.0, res.y, has1)));
+        if (has2) {
+            output_mat[base_out + 1u] = pack2x16float(vec2<f32>(res.z, select(0.0, res.w, has3)));
+        }
     }
 }

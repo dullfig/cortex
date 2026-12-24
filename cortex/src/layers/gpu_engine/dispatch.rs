@@ -126,14 +126,29 @@ pub(super) struct ArgmaxVocabParams {
 }
 
 impl GpuEngine {
-    /// Compute `(dx, dy)` workgroup counts for decode matmul shaders.
-    /// Subgroup-32 shaders process 4 items (rows or row-pairs) per workgroup
-    /// (`@workgroup_size(32, 4, 1)`); legacy shaders process 1 item per WG.
-    pub(super) fn decode_matmul_groups(&self, items: usize) -> (u32, u32) {
+    /// Compute `(dx, dy)` workgroup counts for f32-output decode matmul shaders
+    /// (`matmul_pin` / `main_fout`). Subgroup-32 shaders process 16 rows per WG
+    /// (4 warps × 4 rows/warp); legacy shaders process 1 row per WG.
+    pub(super) fn decode_matmul_fout_groups(&self, rows: usize) -> (u32, u32) {
         let groups = if self.gpu.use_subgroup_32 {
-            (items + 3) / 4
+            (rows + 15) / 16
         } else {
-            items
+            rows
+        };
+        let dx = groups.min(65535) as u32;
+        let dy = ((groups + 65534) / 65535) as u32;
+        (dx, dy)
+    }
+
+    /// Compute `(dx, dy)` workgroup counts for packed-f16-output decode matmul
+    /// shaders (`matmul_pin_pout` / `main_pout`). Subgroup-32 shaders process
+    /// 8 row-pairs (= 16 rows) per WG (4 warps × 2 pairs/warp); legacy shaders
+    /// process 1 row-pair per WG.
+    pub(super) fn decode_matmul_pout_groups(&self, row_pairs: usize) -> (u32, u32) {
+        let groups = if self.gpu.use_subgroup_32 {
+            (row_pairs + 7) / 8
+        } else {
+            row_pairs
         };
         let dx = groups.min(65535) as u32;
         let dy = ((groups + 65534) / 65535) as u32;
@@ -610,7 +625,7 @@ impl GpuEngine {
             ],
         );
 
-        let (dx, dy) = self.decode_matmul_groups(float.out_features());
+        let (dx, dy) = self.decode_matmul_fout_groups(float.out_features());
         let dz = n_tokens as u32;
 
         pass.set_pipeline(pipeline);
@@ -696,7 +711,7 @@ impl GpuEngine {
         );
 
         let row_pairs = (float.out_features() + 1) / 2;
-        let (dx, dy) = self.decode_matmul_groups(row_pairs);
+        let (dx, dy) = self.decode_matmul_pout_groups(row_pairs);
         let dz = n_tokens as u32;
 
         pass.set_pipeline(pipeline);
@@ -884,7 +899,7 @@ impl GpuEngine {
                 ],
             );
             let row_pairs = (float.out_features() + 1) / 2;
-            let (dx, dy) = self.decode_matmul_groups(row_pairs);
+            let (dx, dy) = self.decode_matmul_pout_groups(row_pairs);
             let dz = n_tokens as u32;
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind, &[]);
@@ -1077,7 +1092,7 @@ impl GpuEngine {
         );
         // matmul_pin uses (wid.x + wid.y * 65535) row indexing — Qwen
         // 151k vocab requires dy > 1 in legacy mode (and fits in dx with sg32).
-        let (dx, dy) = self.decode_matmul_groups(lm_head.vocab_size);
+        let (dx, dy) = self.decode_matmul_fout_groups(lm_head.vocab_size);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(dx, dy, 1);

@@ -193,6 +193,17 @@ impl GpuKvCache {
         self.len = 0;
     }
 
+    /// Rewind the write cursor to `new_len` (`<= self.len`), preserving the
+    /// K/V entries in `[0..new_len)` for prefix reuse across turns.
+    pub fn truncate(&mut self, new_len: usize) {
+        assert!(
+            new_len <= self.len,
+            "GpuKvCache::truncate({new_len}) exceeds current len {}",
+            self.len,
+        );
+        self.len = new_len;
+    }
+
     /// Advance the write cursor by `n` tokens. Used by the orchestrator after
     /// a prefill-or-decode forward records writes into this cache.
     ///

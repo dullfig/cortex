@@ -823,6 +823,7 @@ pub(crate) fn generate_with_cache(
 ) -> Vec<u32> {
     let mut sampler = Sampler::new(sampler_config.clone(), seed);
     let greedy_gpu = lm_head_greedy_eligible(&sampler_config);
+    let topk_gpu = !greedy_gpu && lm_head_topk_eligible(&sampler_config);
 
     // Review #5: chunked prompt prefill. Advance the cache over all but
     // the last prompt token through the chunker (no readback; bounded by
@@ -851,6 +852,15 @@ pub(crate) fn generate_with_cache(
             last, cache, &[],
         ) {
             tok
+        } else {
+            let prefill_logits = engine.forward_full_gpu_with_cache(last, cache);
+            let vocab = engine.vocab_size();
+            let last_logits_start = (last.len() - 1) * vocab;
+            sampler.sample(&prefill_logits[last_logits_start..last_logits_start + vocab])
+        }
+    } else if topk_gpu {
+        if let Some(cands) = engine.forward_full_gpu_with_cache_inject_topk(last, cache, &[]) {
+            sampler.sample_top_k_candidates(&cands)
         } else {
             let prefill_logits = engine.forward_full_gpu_with_cache(last, cache);
             let vocab = engine.vocab_size();
@@ -892,6 +902,15 @@ pub(crate) fn generate_with_cache(
                 &[next_token], cache, &[],
             ) {
                 tok
+            } else {
+                let logits = engine.forward_full_gpu_with_cache(&[next_token], cache);
+                sampler.sample(&logits)
+            }
+        } else if topk_gpu {
+            if let Some(cands) = engine.forward_full_gpu_with_cache_inject_topk(
+                &[next_token], cache, &[],
+            ) {
+                sampler.sample_top_k_candidates(&cands)
             } else {
                 let logits = engine.forward_full_gpu_with_cache(&[next_token], cache);
                 sampler.sample(&logits)
@@ -1018,6 +1037,18 @@ pub(crate) fn lm_head_greedy_eligible(cfg: &SamplerConfig) -> bool {
     greedy && no_rep_penalty
 }
 
+/// GPU top-64 fast-path eligibility: when `1 <= top_k <= 64` and no
+/// repetition penalty is active, the GPU extracts the exact top-64
+/// `(token_id, logit)` pairs (512-byte readback instead of 512+ KB full
+/// vocab logits) and `Sampler::sample_top_k_candidates` samples from them.
+pub(crate) fn lm_head_topk_eligible(cfg: &SamplerConfig) -> bool {
+    if std::env::var("CORTEX_LM_HEAD").as_deref() == Ok("cpu") {
+        return false;
+    }
+    let no_rep_penalty = (cfg.repetition_penalty - 1.0).abs() < 1e-6;
+    cfg.top_k >= 1 && cfg.top_k <= 64 && no_rep_penalty
+}
+
 /// Stateless GPU generation with optional steer + inject support.
 /// Used whenever either set is non-empty — pure plain chat (no shims)
 /// stays on the cheaper `engine.generate()` CPU path.
@@ -1027,6 +1058,7 @@ pub(crate) fn lm_head_greedy_eligible(cfg: &SamplerConfig) -> bool {
 /// hidden, re-project on CPU, sample. Steers modify hidden after
 /// inject has shaped the forward — order matches the v1 spec's
 /// inject-then-gate-then-steer pipeline.
+#[allow(dead_code)]
 pub(crate) fn generate_stateless_gpu(
     engine: &GpuEngine,
     prompt_tokens: &[u32],
@@ -1041,58 +1073,109 @@ pub(crate) fn generate_stateless_gpu(
     // Review #24: polled once per decode step; true = the client is gone.
     should_stop: &dyn Fn() -> bool,
     // Structured output: masks every step's logits (`None` = free text).
-    mut guide: Option<Guide<Matcher>>,
+    guide: Option<Guide<Matcher>>,
 ) -> Result<(Vec<u32>, Option<serde_json::Value>), ::cortex::vram_heap::Error> {
     // Review #6: a refused VRAM budget is returned, not panicked, so the
     // handler can answer 503.
+    let _flush = cortex::layers::gpu_engine::PollFlush(engine);
     let mut cache = engine.try_create_gpu_kv_cache(max_seq_len)?;
+    let mut cached_tokens = Vec::new();
+    Ok(generate_stateless_gpu_with_cache(
+        engine,
+        &mut cache,
+        &mut cached_tokens,
+        prompt_tokens,
+        sampler_config,
+        seed,
+        eos,
+        stop_tokens,
+        max_tokens,
+        max_seq_len,
+        steers,
+        inject_deltas,
+        should_stop,
+        guide,
+    ))
+}
+
+/// Stateless GPU generation reusing a caller-provided `GpuKvCache` and its
+/// tracked prefix token log (`cached_tokens`) so multi-turn follow-ups skip
+/// re-prefilling unchanged conversation prefixes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_stateless_gpu_with_cache(
+    engine: &GpuEngine,
+    cache: &mut GpuKvCache,
+    cached_tokens: &mut Vec<u32>,
+    prompt_tokens: &[u32],
+    sampler_config: SamplerConfig,
+    seed: u64,
+    eos: u32,
+    stop_tokens: &[u32],
+    max_tokens: usize,
+    max_seq_len: usize,
+    steers: &[Arc<RegisteredShim>],
+    inject_deltas: &[Option<wgpu::Buffer>],
+    should_stop: &dyn Fn() -> bool,
+    mut guide: Option<Guide<Matcher>>,
+) -> (Vec<u32>, Option<serde_json::Value>) {
+    let allow_prefix = inject_deltas.is_empty();
+    let n = prompt_tokens.len();
+    let effective_max = max_tokens.min(max_seq_len.saturating_sub(n));
+    if n == 0 || effective_max == 0 {
+        return (Vec::new(), None);
+    }
+
+    let max_reuse = n.saturating_sub(1);
+    let prefix = if allow_prefix && max_reuse > 0 && cached_tokens.len() == cache.seq_len() {
+        cached_tokens
+            .iter()
+            .zip(prompt_tokens[..max_reuse].iter())
+            .take_while(|(a, b)| a == b)
+            .count()
+    } else {
+        0
+    };
+    cache.truncate(prefix);
+    cached_tokens.truncate(prefix);
+    if prefix > 0 {
+        tracing::info!(prefix_reused = prefix, prompt_len = n, "stateless KV prefix cache hit");
+    }
+
     let mut sampler = Sampler::new(sampler_config.clone(), seed);
     let embed_dim = engine.embed_dim();
     let has_steers = !steers.is_empty();
-    // Greedy GPU LM-head fast path is incompatible with steers (steers
-    // mutate hidden BEFORE the projection, so we still need the full
-    // hidden readback for them).
-    // Structured output needs the logits (to mask them): no greedy argmax
-    // on the GPU.
+    // Greedy / top-64 GPU LM-head fast paths are incompatible with steers
+    // (steers mutate hidden BEFORE the projection) and structured output
+    // (the guide needs full logits to mask disallowed tokens).
     let greedy_gpu = !has_steers && guide.is_none() && lm_head_greedy_eligible(&sampler_config);
+    let topk_gpu = !has_steers && guide.is_none() && !greedy_gpu && lm_head_topk_eligible(&sampler_config);
 
-    // Review #4/#5: this prefill was unchunked — a 4300-token stateless
-    // prompt blew Lane B (and, past 4095 tokens, wgpu's dispatch limit).
-    // Advance all but the last prompt token in chunker-sized pieces with
-    // the inject-aware forward (discarding the hidden so inject deltas
-    // still apply to every prefix token), then run the existing 1-token
-    // prefill below on the last token — steer/greedy/projection code is
-    // unchanged.
-    let n = prompt_tokens.len();
-    // Clamp generation to remaining KV-cache room so stateless requests never
-    // panic on cache overflow when prompt + max_tokens > max_seq_len.
-    let effective_max = max_tokens.min(max_seq_len.saturating_sub(n));
-    if n == 0 || effective_max == 0 {
-        return Ok((Vec::new(), None));
-    }
-    // Flush deferred GPU buffer destruction when the temporary KV cache drops.
-    let _flush = cortex::layers::gpu_engine::PollFlush(engine);
-    if n > 1 {
-        let mut rest = &prompt_tokens[..n - 1];
+    if n - 1 > prefix {
+        let mut rest = &prompt_tokens[prefix..n - 1];
         while !rest.is_empty() {
             if should_stop() {
                 tracing::info!("stateless generation cancelled during prefill");
-                return Ok((Vec::new(), guide.as_ref().map(structured_report)));
+                if !allow_prefix {
+                    cache.clear();
+                    cached_tokens.clear();
+                }
+                return (Vec::new(), guide.as_ref().map(structured_report));
             }
             let chunk = engine.safe_prefill_chunk_size(cache.seq_len()).min(rest.len());
             engine.forward_full_gpu_with_cache_inject_advance_only(
-                &rest[..chunk], &mut cache, inject_deltas,
+                &rest[..chunk], cache, inject_deltas,
             );
+            if allow_prefix {
+                cached_tokens.extend_from_slice(&rest[..chunk]);
+            }
             rest = &rest[chunk..];
         }
     }
     let prompt_tokens = &prompt_tokens[n - 1..];
 
-    // Prefill: get [n_prompt * embed_dim] hidden (with inject), take
-    // last token's slice, apply steers (if any), project, sample.
     let mut next_token = if has_steers {
         let mut prefill_hidden = engine.forward_full_gpu_with_cache_inject_returning_hidden(
-            prompt_tokens, &mut cache, inject_deltas,
+            prompt_tokens, cache, inject_deltas,
         );
         let last_off = (prompt_tokens.len() - 1) * embed_dim;
         let last_slice = &mut prefill_hidden[last_off..last_off + embed_dim];
@@ -1100,30 +1183,39 @@ pub(crate) fn generate_stateless_gpu(
         let last_logits = engine.cpu().finalize_logits(last_slice, 1);
         sampler.sample(&last_logits)
     } else if greedy_gpu {
-        // GPU greedy: forward + LM head + argmax all on device, 4-byte
-        // readback. Falls back to the CPU path if lm_head isn't resident.
         if let Some(tok) = engine.forward_full_gpu_with_cache_inject_argmax_greedy(
-            prompt_tokens, &mut cache, inject_deltas,
+            prompt_tokens, cache, inject_deltas,
         ) {
             tok
         } else {
             let prefill_hidden = engine.forward_full_gpu_with_cache_inject_returning_hidden(
-                prompt_tokens, &mut cache, inject_deltas,
+                prompt_tokens, cache, inject_deltas,
             );
             let last_off = (prompt_tokens.len() - 1) * embed_dim;
             let last_slice = &prefill_hidden[last_off..last_off + embed_dim];
             let last_logits = engine.cpu().finalize_logits(last_slice, 1);
             sampler.sample(&last_logits)
         }
+    } else if topk_gpu {
+        if let Some(cands) = engine.forward_full_gpu_with_cache_inject_topk(
+            prompt_tokens, cache, inject_deltas,
+        ) {
+            sampler.sample_top_k_candidates(&cands)
+        } else {
+            let mut last_logits = engine.forward_full_gpu_with_cache_inject(
+                prompt_tokens, cache, inject_deltas,
+            );
+            guided_sample(&mut sampler, &mut guide, &mut last_logits, eos)
+        }
     } else {
-        // `prompt_tokens` is the final 1 token after chunked advance_only
-        // prefill; `forward_full_gpu_with_cache_inject` runs the resident
-        // GPU LM head in the same submit (falling back to CPU if absent).
         let mut last_logits = engine.forward_full_gpu_with_cache_inject(
-            prompt_tokens, &mut cache, inject_deltas,
+            prompt_tokens, cache, inject_deltas,
         );
         guided_sample(&mut sampler, &mut guide, &mut last_logits, eos)
     };
+    if allow_prefix {
+        cached_tokens.extend_from_slice(prompt_tokens);
+    }
 
     let is_stop = |tok: u32, guide_active: bool| -> bool {
         if guide_active { tok == eos } else { stop_tokens.contains(&tok) }
@@ -1131,12 +1223,15 @@ pub(crate) fn generate_stateless_gpu(
 
     let mut out: Vec<u32> = Vec::new();
     if is_stop(next_token, guide.is_some()) {
-        return Ok((out, guide.as_ref().map(structured_report)));
+        if !allow_prefix {
+            cache.clear();
+            cached_tokens.clear();
+        }
+        return (out, guide.as_ref().map(structured_report));
     }
     out.push(next_token);
 
     for _ in 1..effective_max {
-        // Review #24: stop at the step boundary once the client is gone.
         if should_stop() {
             tracing::info!(generated = out.len(), "generation cancelled: client disconnected");
             break;
@@ -1145,39 +1240,55 @@ pub(crate) fn generate_stateless_gpu(
             break;
         }
         test_hook_panic_after(out.len());
+        let fed_tok = next_token;
         next_token = if has_steers {
             let mut hidden = engine.forward_full_gpu_with_cache_inject_returning_hidden(
-                &[next_token], &mut cache, inject_deltas,
+                &[fed_tok], cache, inject_deltas,
             );
             apply_steers_inplace(steers, &mut hidden);
             let logits = engine.cpu().finalize_logits(&hidden, 1);
             sampler.sample(&logits)
         } else if greedy_gpu {
             if let Some(tok) = engine.forward_full_gpu_with_cache_inject_argmax_greedy(
-                &[next_token], &mut cache, inject_deltas,
+                &[fed_tok], cache, inject_deltas,
             ) {
                 tok
             } else {
                 let logits = engine.forward_full_gpu_with_cache_inject(
-                    &[next_token], &mut cache, inject_deltas,
+                    &[fed_tok], cache, inject_deltas,
+                );
+                sampler.sample(&logits)
+            }
+        } else if topk_gpu {
+            if let Some(cands) = engine.forward_full_gpu_with_cache_inject_topk(
+                &[fed_tok], cache, inject_deltas,
+            ) {
+                sampler.sample_top_k_candidates(&cands)
+            } else {
+                let logits = engine.forward_full_gpu_with_cache_inject(
+                    &[fed_tok], cache, inject_deltas,
                 );
                 sampler.sample(&logits)
             }
         } else {
-            // Decode: n_tokens=1, so forward_full_gpu_with_cache_inject's
-            // internal finalize_logits is already only one token — no
-            // wasted projection here. Keep the simple direct-logits path.
             let mut logits = engine.forward_full_gpu_with_cache_inject(
-                &[next_token], &mut cache, inject_deltas,
+                &[fed_tok], cache, inject_deltas,
             );
             guided_sample(&mut sampler, &mut guide, &mut logits, eos)
         };
+        if allow_prefix {
+            cached_tokens.push(fed_tok);
+        }
         if is_stop(next_token, guide.is_some()) {
             break;
         }
         out.push(next_token);
     }
-    Ok((out, guide.as_ref().map(structured_report)))
+    if !allow_prefix {
+        cache.clear();
+        cached_tokens.clear();
+    }
+    (out, guide.as_ref().map(structured_report))
 }
 
 /// Longest `timeout_ms` accepted: 24 hours.
@@ -2387,11 +2498,13 @@ async fn chat_completions_inner(
         );
         let generated = run_generation(move || {
             let _permit = permit;
-            generate_stateless_gpu(
-                &st.engine, &prompt, sampler_config, seed, eos,
+            let mut kv = st.checkout_stateless_kv()?;
+            let (cache, cached_tokens) = kv.split_mut();
+            Ok::<_, ::cortex::vram_heap::Error>(generate_stateless_gpu_with_cache(
+                &st.engine, cache, cached_tokens, &prompt, sampler_config, seed, eos,
                 st.tokenizer.stop_token_ids(),
                 max_tokens, st.max_seq_len, &steers, &injects, &stop, None,
-            )
+            ))
         })
         .await?
         .map_err(vram_exhausted_err)?
@@ -2417,11 +2530,13 @@ async fn chat_completions_inner(
         let guide = structured.as_ref().map(|n| structured_guide(&state, n, budget)).transpose()?;
         let generated = run_generation(move || {
             let _permit = permit;
-            generate_stateless_gpu(
-                &st.engine, &prompt, sampler_config, seed, eos,
+            let mut kv = st.checkout_stateless_kv()?;
+            let (cache, cached_tokens) = kv.split_mut();
+            Ok::<_, ::cortex::vram_heap::Error>(generate_stateless_gpu_with_cache(
+                &st.engine, cache, cached_tokens, &prompt, sampler_config, seed, eos,
                 st.tokenizer.stop_token_ids(),
                 max_tokens, st.max_seq_len, &[], &[], &stop, guide,
-            )
+            ))
         })
         .await?
         .map_err(vram_exhausted_err)?;
@@ -2592,12 +2707,10 @@ pub(crate) async fn chat_completions_stream(
     let state_for_gen = state.clone();
     let steers_for_gen = active_steers;
     let inject_for_gen = inject_deltas;
-    // Review #6: allocate the per-request cache here, in async context, so
-    // a refused VRAM budget is a clean 503 instead of a panic swallowed
-    // inside spawn_blocking (which the client saw as a bare [DONE]).
+    // Reuse the single persistent stateless KV cache (allocated lazily once
+    // and returned on drop) to avoid per-request 272–544 MB Vulkan heap churn.
     let mut cache = state
-        .engine
-        .try_create_gpu_kv_cache(state.max_seq_len)
+        .checkout_stateless_kv()
         .map_err(vram_exhausted_err)?;
     // Structured output: the guide plans its close against the tokens this
     // stream can really produce (max_tokens, or the context left).
@@ -2607,15 +2720,14 @@ pub(crate) async fn chat_completions_stream(
     let rt_handle = tokio::runtime::Handle::current();
     let gen_handle = tokio::task::spawn_blocking(move || {
         let _gpu_permit = gpu_permit; // held until this task returns or unwinds
-        let _flush = cortex::layers::gpu_engine::PollFlush(&state_for_gen.engine);
         let mut telemetry = telemetry; // dropped here: records the stream's outcome
         let mut sampler = Sampler::new(sampler_config.clone(), seed);
         let embed_dim = state_for_gen.engine.embed_dim();
         let has_steers = !steers_for_gen.is_empty();
-        // Greedy GPU LM-head fast path is incompatible with steers
-        // (which mutate hidden BEFORE the projection — they still need
-        // the full hidden readback).
+        // Greedy / top-64 GPU LM-head fast paths are incompatible with steers
+        // and structured output.
         let greedy_gpu = !has_steers && guide.is_none() && lm_head_greedy_eligible(&sampler_config);
+        let topk_gpu = !has_steers && guide.is_none() && !greedy_gpu && lm_head_topk_eligible(&sampler_config);
 
         // Send a message to the SSE channel with bounded backpressure AND
         // `timeout_ms` enforcement so a stalled TCP reader can never hold
@@ -2635,13 +2747,16 @@ pub(crate) async fn chat_completions_stream(
         };
         let deadline_exceeded = || deadline.is_some_and(|dl| Instant::now() >= dl);
 
-        // Review #4/#5: chunked, inject-aware prompt prefill (see
-        // generate_stateless_gpu) — advance all but the last token in
-        // chunker-sized pieces, then the 1-token prefill below runs on
-        // the last token unchanged.
+        // Review #4/#5: chunked, inject-aware prompt prefill with automatic
+        // KV prefix reuse across multi-turn stateless conversations.
+        let allow_prefix = inject_for_gen.is_empty();
         let n = prompt_tokens.len();
-        if n > 1 {
-            let mut rest = &prompt_tokens[..n - 1];
+        let prefix = cache.prepare_prefix(&prompt_tokens, allow_prefix);
+        if prefix > 0 {
+            tracing::info!(prefix_reused = prefix, prompt_len = n, "stateless KV prefix cache hit");
+        }
+        if n > 1 && n - 1 > prefix {
+            let mut rest = &prompt_tokens[prefix..n - 1];
             while !rest.is_empty() {
                 // Review #24: a gone or timed-out client stops the prefill at the next chunk.
                 if tx.is_closed() || deadline_exceeded() {
@@ -2652,6 +2767,9 @@ pub(crate) async fn chat_completions_stream(
                             tx.send(StreamMessage::Error("request timeout_ms elapsed during prefill".into())),
                         ));
                     }
+                    if !allow_prefix {
+                        cache.invalidate_prefix();
+                    }
                     tracing::info!("stream cancelled during prefill");
                     return;
                 }
@@ -2660,8 +2778,11 @@ pub(crate) async fn chat_completions_stream(
                     .safe_prefill_chunk_size(cache.seq_len())
                     .min(rest.len());
                 state_for_gen.engine.forward_full_gpu_with_cache_inject_advance_only(
-                    &rest[..chunk], &mut cache, &inject_for_gen,
+                    &rest[..chunk], cache.cache_mut(), &inject_for_gen,
                 );
+                if allow_prefix {
+                    cache.record_fed(&rest[..chunk]);
+                }
                 rest = &rest[chunk..];
             }
         }
@@ -2698,6 +2819,17 @@ pub(crate) async fn chat_completions_stream(
                 let last_logits = state_for_gen.engine.cpu().finalize_logits(last_slice, 1);
                 sampler.sample(&last_logits)
             }
+        } else if topk_gpu {
+            if let Some(cands) = state_for_gen.engine.forward_full_gpu_with_cache_inject_topk(
+                &prompt_tokens, &mut cache, &inject_for_gen,
+            ) {
+                sampler.sample_top_k_candidates(&cands)
+            } else {
+                let mut last_logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
+                    prompt_tokens, &mut cache, &inject_for_gen,
+                );
+                guided_sample(&mut sampler, &mut guide, &mut last_logits, eos)
+            }
         } else {
             // `prompt_tokens` is the final 1 token after chunked advance_only
             // prefill; `forward_full_gpu_with_cache_inject` runs the resident
@@ -2707,6 +2839,9 @@ pub(crate) async fn chat_completions_stream(
             );
             guided_sample(&mut sampler, &mut guide, &mut last_logits, eos)
         };
+        if allow_prefix {
+            cache.record_fed(prompt_tokens);
+        }
 
         let mut generated: Vec<u32> = Vec::new();
         let mut emitted_text = String::new();
@@ -2807,30 +2942,45 @@ pub(crate) async fn chat_completions_stream(
                         break;
                     }
                     test_hook_panic_after(generated.len());
+                    let fed_tok = next_token;
                     next_token = if has_steers {
                         let mut hidden = state_for_gen.engine.forward_full_gpu_with_cache_inject_returning_hidden(
-                            &[next_token], &mut cache, &inject_for_gen,
+                            &[fed_tok], &mut cache, &inject_for_gen,
                         );
                         apply_steers_inplace(&steers_for_gen, &mut hidden);
                         let logits = state_for_gen.engine.cpu().finalize_logits(&hidden, 1);
                         sampler.sample(&logits)
                     } else if greedy_gpu {
                         if let Some(tok) = state_for_gen.engine.forward_full_gpu_with_cache_inject_argmax_greedy(
-                            &[next_token], &mut cache, &inject_for_gen,
+                            &[fed_tok], &mut cache, &inject_for_gen,
                         ) {
                             tok
                         } else {
                             let logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
-                                &[next_token], &mut cache, &inject_for_gen,
+                                &[fed_tok], &mut cache, &inject_for_gen,
+                            );
+                            sampler.sample(&logits)
+                        }
+                    } else if topk_gpu {
+                        if let Some(cands) = state_for_gen.engine.forward_full_gpu_with_cache_inject_topk(
+                            &[fed_tok], &mut cache, &inject_for_gen,
+                        ) {
+                            sampler.sample_top_k_candidates(&cands)
+                        } else {
+                            let logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
+                                &[fed_tok], &mut cache, &inject_for_gen,
                             );
                             sampler.sample(&logits)
                         }
                     } else {
                         let mut logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
-                            &[next_token], &mut cache, &inject_for_gen,
+                            &[fed_tok], &mut cache, &inject_for_gen,
                         );
                         guided_sample(&mut sampler, &mut guide, &mut logits, eos)
                     };
+                    if allow_prefix {
+                        cache.record_fed(&[fed_tok]);
+                    }
                     if is_stop(next_token, guide.is_some()) {
                         break;
                     }

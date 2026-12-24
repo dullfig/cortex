@@ -21,7 +21,7 @@ use super::dispatch::{
     AddInplaceBatchParams, ArgmaxVocabParams, AttnDecodeParams, KvWriteBatchParams,
     RmsNormBatchParams, RopeBatchParams, SiluMulBatchParams,
 };
-use super::forward_f32::LmHeadResult;
+use super::forward_f32::{DecodeReadback, LmHeadResult};
 use super::{wait_for_gpu, GpuEngine, UnmapOnDrop};
 use crate::compute::wgpu_backend::{GpuDevice, PARAMS_POOL_SLOT_BYTES};
 use crate::layers::gpu_floatlinear::GpuFloatLinear;
@@ -34,6 +34,11 @@ const DYN_SLOT_ROPE_K: u64 = PARAMS_POOL_SLOT_BYTES;
 const DYN_SLOT_KV_WRITE: u64 = PARAMS_POOL_SLOT_BYTES * 2;
 const DYN_SLOT_ATTN_DECODE: u64 = PARAMS_POOL_SLOT_BYTES * 3;
 const DYN_PARAMS_BYTES: usize = SLOT_BYTES * 4;
+const TOPK_K: usize = 64;
+const TOPK_GROUPS: usize = 64;
+const TOPK_CAND_BYTES: usize = 8; // { val: f32, idx: u32 }
+const TOPK_OUT_BYTES: u64 = (TOPK_K * TOPK_CAND_BYTES) as u64; // 512 B
+const TOPK_PARTIAL_BYTES: u64 = (TOPK_GROUPS * TOPK_K * TOPK_CAND_BYTES) as u64; // 32 KB
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -96,6 +101,7 @@ pub(super) struct DecodeCache {
     attn_out: wgpu::Buffer,
     logits: wgpu::Buffer,
     token_id: wgpu::Buffer,
+    topk_out: wgpu::Buffer,
     // Keep alive for the static bind groups that reference them.
     _normed: wgpu::Buffer,
     _projected: wgpu::Buffer,
@@ -103,11 +109,13 @@ pub(super) struct DecodeCache {
     _up: wgpu::Buffer,
     _activated: wgpu::Buffer,
     _final_normed: wgpu::Buffer,
+    _topk_partial: wgpu::Buffer,
     _static_params: wgpu::Buffer,
     // Per-token dynamic uniform buffer (4 × 256 B slots).
     dyn_params: wgpu::Buffer,
     // Persistent host-visible readback staging buffers.
     readback_id: wgpu::Buffer,
+    readback_topk: wgpu::Buffer,
     readback_logits: wgpu::Buffer,
 
     // Model dimensions & dispatch counts shared across layers.
@@ -130,6 +138,8 @@ pub(super) struct DecodeCache {
     final_norm: DispatchStep,
     lm_head: DispatchStep,
     argmax: DispatchStep,
+    topk_stage1: DispatchStep,
+    topk_stage2: DispatchStep,
 
     // Serializes execution over the shared 1-token buffers and caches the
     // per-GpuKvCache bind groups (rebuilt only when `cache.id()` changes).
@@ -299,6 +309,8 @@ impl DecodeCache {
         let final_normed = make_storage(dev, (embed_dim * 2) as u64, "decode_cache.final_normed", false, false);
         let logits = make_storage(dev, logits_bytes, "decode_cache.logits", true, false);
         let token_id = make_storage(dev, 16, "decode_cache.token_id", true, false);
+        let topk_partial = make_storage(dev, TOPK_PARTIAL_BYTES, "decode_cache.topk_partial", false, false);
+        let topk_out = make_storage(dev, TOPK_OUT_BYTES, "decode_cache.topk_out", true, false);
 
         let dyn_params = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("decode_cache.dyn_params"),
@@ -310,6 +322,14 @@ impl DecodeCache {
         let readback_id = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("decode_cache.readback_id"),
             size: wgpu::MAP_ALIGNMENT,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let readback_topk_size =
+            ((TOPK_OUT_BYTES + wgpu::MAP_ALIGNMENT - 1) / wgpu::MAP_ALIGNMENT) * wgpu::MAP_ALIGNMENT;
+        let readback_topk = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("decode_cache.readback_topk"),
+            size: readback_topk_size.max(wgpu::MAP_ALIGNMENT),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -356,12 +376,12 @@ impl DecodeCache {
         let static_params = pb.finish(dev);
 
         // Pre-compute dispatch dimensions.
-        let (q_dx, q_dy) = engine.decode_matmul_groups((q_dim + 1) / 2);
-        let (kv_dx, kv_dy) = engine.decode_matmul_groups((kv_dim + 1) / 2);
-        let (o_dx, o_dy) = engine.decode_matmul_groups((embed_dim + 1) / 2);
-        let (gu_dx, gu_dy) = engine.decode_matmul_groups((intermediate + 1) / 2);
-        let (down_dx, down_dy) = engine.decode_matmul_groups((embed_dim + 1) / 2);
-        let (lm_dx, lm_dy) = engine.decode_matmul_groups(vocab_size);
+        let (q_dx, q_dy) = engine.decode_matmul_pout_groups((q_dim + 1) / 2);
+        let (kv_dx, kv_dy) = engine.decode_matmul_pout_groups((kv_dim + 1) / 2);
+        let (o_dx, o_dy) = engine.decode_matmul_pout_groups((embed_dim + 1) / 2);
+        let (gu_dx, gu_dy) = engine.decode_matmul_pout_groups((intermediate + 1) / 2);
+        let (down_dx, down_dy) = engine.decode_matmul_pout_groups((embed_dim + 1) / 2);
+        let (lm_dx, lm_dy) = engine.decode_matmul_fout_groups(vocab_size);
         let q_bias_dx = ((q_dim / 2) as u32 + 255) / 256;
         let kv_bias_dx = ((kv_dim / 2) as u32 + 255) / 256;
         let add_dx = ((embed_dim / 2) as u32 + 255) / 256;
@@ -548,6 +568,31 @@ impl DecodeCache {
             dx: 1,
             dy: 1,
         };
+        let topk_stage1 = DispatchStep {
+            pipeline: pipes.topk_vocab_stage1.clone(),
+            bind_group: engine.gpu.make_bind_group_with(
+                &pipes.topk_vocab_stage1,
+                vec![
+                    logits.as_entire_binding(),
+                    topk_partial.as_entire_binding(),
+                    slot_binding(&static_params, off_argmax),
+                ],
+            ),
+            dx: TOPK_GROUPS as u32,
+            dy: 1,
+        };
+        let topk_stage2 = DispatchStep {
+            pipeline: pipes.topk_vocab_stage2.clone(),
+            bind_group: engine.gpu.make_bind_group_with(
+                &pipes.topk_vocab_stage2,
+                vec![
+                    topk_partial.as_entire_binding(),
+                    topk_out.as_entire_binding(),
+                ],
+            ),
+            dx: 1,
+            dy: 1,
+        };
 
         tracing::info!(
             n_layers = layers.len(),
@@ -568,15 +613,18 @@ impl DecodeCache {
             attn_out,
             logits,
             token_id,
+            topk_out,
             _normed: normed,
             _projected: projected,
             _gate: gate,
             _up: up,
             _activated: activated,
             _final_normed: final_normed,
+            _topk_partial: topk_partial,
             _static_params: static_params,
             dyn_params,
             readback_id,
+            readback_topk,
             readback_logits,
             n_heads,
             n_kv_heads,
@@ -595,6 +643,8 @@ impl DecodeCache {
             final_norm,
             lm_head: lm_head_step,
             argmax,
+            topk_stage1,
+            topk_stage2,
             kv_binds: Mutex::new(None),
         })
     }
@@ -640,7 +690,7 @@ impl DecodeCache {
         engine: &GpuEngine,
         token: u32,
         cache: &mut GpuKvCache,
-        want_logits: bool,
+        mode: DecodeReadback,
     ) -> LmHeadResult {
         let gpu = &engine.gpu;
         let start_pos = cache.seq_len();
@@ -757,46 +807,163 @@ impl DecodeCache {
 
             self.final_norm.record(&mut pass);
             self.lm_head.record(&mut pass);
-            if !want_logits {
-                self.argmax.record(&mut pass);
+            match mode {
+                DecodeReadback::Argmax => self.argmax.record(&mut pass),
+                DecodeReadback::TopK => {
+                    self.topk_stage1.record(&mut pass);
+                    self.topk_stage2.record(&mut pass);
+                }
+                DecodeReadback::Logits => {}
             }
         }
 
         let logits_bytes = (self.vocab_size * std::mem::size_of::<f32>()) as u64;
-        if want_logits {
-            encoder.copy_buffer_to_buffer(&self.logits, 0, &self.readback_logits, 0, logits_bytes);
-        } else {
-            encoder.copy_buffer_to_buffer(&self.token_id, 0, &self.readback_id, 0, 4);
+        match mode {
+            DecodeReadback::Logits => {
+                encoder.copy_buffer_to_buffer(&self.logits, 0, &self.readback_logits, 0, logits_bytes);
+            }
+            DecodeReadback::TopK => {
+                encoder.copy_buffer_to_buffer(&self.topk_out, 0, &self.readback_topk, 0, TOPK_OUT_BYTES);
+            }
+            DecodeReadback::Argmax => {
+                encoder.copy_buffer_to_buffer(&self.token_id, 0, &self.readback_id, 0, 4);
+            }
         }
 
         gpu.queue.submit(Some(encoder.finish()));
 
-        let result = if want_logits {
-            let slice = self.readback_logits.slice(0..logits_bytes);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).ok(); });
-            let _unmap = UnmapOnDrop(&self.readback_logits);
-            wait_for_gpu(gpu, "decode_cache.logits");
-            rx.recv().expect("decode_cache readback channel closed").expect("decode_cache map failed");
-            let view = slice.get_mapped_range();
-            let logits_vec: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
-            drop(view);
-            LmHeadResult::Logits(logits_vec)
-        } else {
-            let slice = self.readback_id.slice(0..4);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).ok(); });
-            let _unmap = UnmapOnDrop(&self.readback_id);
-            wait_for_gpu(gpu, "decode_cache.argmax");
-            rx.recv().expect("decode_cache readback channel closed").expect("decode_cache map failed");
-            let view = slice.get_mapped_range();
-            let id = u32::from_le_bytes([view[0], view[1], view[2], view[3]]);
-            drop(view);
-            LmHeadResult::Argmax(id)
+        let result = match mode {
+            DecodeReadback::Logits => {
+                let slice = self.readback_logits.slice(0..logits_bytes);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).ok(); });
+                let _unmap = UnmapOnDrop(&self.readback_logits);
+                wait_for_gpu(gpu, "decode_cache.logits");
+                rx.recv().expect("decode_cache readback channel closed").expect("decode_cache map failed");
+                let view = slice.get_mapped_range();
+                let logits_vec: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
+                drop(view);
+                LmHeadResult::Logits(logits_vec)
+            }
+            DecodeReadback::TopK => {
+                let slice = self.readback_topk.slice(0..TOPK_OUT_BYTES);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).ok(); });
+                let _unmap = UnmapOnDrop(&self.readback_topk);
+                wait_for_gpu(gpu, "decode_cache.topk");
+                rx.recv().expect("decode_cache readback channel closed").expect("decode_cache map failed");
+                let view = slice.get_mapped_range();
+                let mut pairs = Vec::with_capacity(TOPK_K.min(self.vocab_size));
+                for chunk in view.chunks_exact(8) {
+                    let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let idx = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                    if idx != u32::MAX && (idx as usize) < self.vocab_size {
+                        pairs.push((idx, val));
+                    }
+                }
+                drop(view);
+                LmHeadResult::TopK(pairs)
+            }
+            DecodeReadback::Argmax => {
+                let slice = self.readback_id.slice(0..4);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).ok(); });
+                let _unmap = UnmapOnDrop(&self.readback_id);
+                wait_for_gpu(gpu, "decode_cache.argmax");
+                rx.recv().expect("decode_cache readback channel closed").expect("decode_cache map failed");
+                let view = slice.get_mapped_range();
+                let id = u32::from_le_bytes([view[0], view[1], view[2], view[3]]);
+                drop(view);
+                LmHeadResult::Argmax(id)
+            }
         };
 
         drop(kv_guard);
         cache.advance(1);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topk_vocab_gpu_matches_cpu_exact() {
+        let Some(gpu) = GpuDevice::try_new() else { return };
+
+        for vocab in [37usize, 4097usize, 131_072usize] {
+            let mut logits = Vec::with_capacity(vocab);
+            let mut s: u64 = 0x1234_5678_9ABC_DEF0 ^ (vocab as u64);
+            for i in 0..vocab {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let v = (((s >> 33) as i32) % 20000 - 10000) as f32 * 0.01;
+                logits.push(v);
+                // Inject deliberate ties among top values
+                if i == 11 || i == vocab.saturating_sub(5) {
+                    *logits.last_mut().unwrap() = 123.5;
+                }
+            }
+
+            let logits_buf = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("topk_test.logits"),
+                contents: bytemuck::cast_slice(&logits),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let partial_buf = make_storage(&gpu.device, TOPK_PARTIAL_BYTES, "topk_test.partial", false, false);
+            let out_buf = make_storage(&gpu.device, TOPK_OUT_BYTES, "topk_test.out", true, false);
+            let stg = gpu.create_staging_buffer(TOPK_OUT_BYTES);
+            let params = gpu.create_params_buffer(&ArgmaxVocabParams { n: vocab as u32, _pad: 0 });
+
+            let bg1 = gpu.make_bind_group_with(&gpu.pipelines.topk_vocab_stage1, vec![
+                logits_buf.as_entire_binding(),
+                partial_buf.as_entire_binding(),
+                params.as_entire_binding(),
+            ]);
+            let bg2 = gpu.make_bind_group_with(&gpu.pipelines.topk_vocab_stage2, vec![
+                partial_buf.as_entire_binding(),
+                out_buf.as_entire_binding(),
+            ]);
+
+            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+                pass.set_pipeline(&gpu.pipelines.topk_vocab_stage1);
+                pass.set_bind_group(0, &bg1, &[]);
+                pass.dispatch_workgroups(TOPK_GROUPS as u32, 1, 1);
+                pass.set_pipeline(&gpu.pipelines.topk_vocab_stage2);
+                pass.set_bind_group(0, &bg2, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&out_buf, 0, &stg, 0, TOPK_OUT_BYTES);
+            gpu.queue.submit(Some(enc.finish()));
+
+            let sl = stg.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            sl.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).ok(); });
+            gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            rx.recv().unwrap().unwrap();
+            let view = sl.get_mapped_range();
+            let mut gpu_top = Vec::new();
+            for c in view.chunks_exact(8) {
+                let val = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                let idx = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                if idx != u32::MAX {
+                    gpu_top.push((idx, val));
+                }
+            }
+            drop(view);
+            stg.unmap();
+
+            let mut cpu_top: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+            cpu_top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            cpu_top.truncate(TOPK_K.min(vocab));
+
+            assert_eq!(gpu_top.len(), cpu_top.len(), "vocab={vocab}");
+            for (rank, (g, c)) in gpu_top.iter().zip(&cpu_top).enumerate() {
+                assert_eq!(g.0, c.0, "vocab={vocab} rank={rank}: idx gpu={g:?} cpu={c:?}");
+                assert_eq!(g.1.to_bits(), c.1.to_bits(), "vocab={vocab} rank={rank}: val gpu={g:?} cpu={c:?}");
+            }
+        }
     }
 }

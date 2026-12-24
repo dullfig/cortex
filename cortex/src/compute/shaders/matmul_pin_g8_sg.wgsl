@@ -1,7 +1,7 @@
-// Subgroup-accelerated decode-path matmul on packed G8 weights (Q6_K, Q8_0, Q5_0).
-// 4 lanes per 16-weight G8 group (8 groups = 128 weights per warp step):
-// consecutive lanes read consecutive u32 code words and packed f16 inputs
-// (coalesced), with 2x activation reuse across (row_a, row_b) in main_pout.
+// Subgroup-accelerated decode-path matmul on packed G8 weights (Q8_0, Q5_0).
+// One 32-lane warp processes 4 output rows simultaneously (16 rows/WG):
+// 4 lanes per 16-weight G8 group (8 groups = 128 weights per warp step),
+// 4x activation reuse across rows, and 4x memory-level parallelism.
 // Zero workgroupBarrier()s and zero shared memory; requires subgroup_size == 32.
 
 struct Params { rows: u32, cols: u32, n_tokens: u32, _pad: u32 }
@@ -24,6 +24,52 @@ fn inputs4(p: u32) -> vec4<f32> {
     return vec4<f32>(a.x, a.y, b.x, b.y);
 }
 
+fn compute_4rows(
+    r0: u32,
+    tok: u32,
+    lane: u32,
+    has1: bool,
+    has2: bool,
+    has3: bool,
+) -> vec4<f32> {
+    let sub = lane & 3u;
+    let g_off = lane >> 2u;
+    let groups = params.cols >> 4u;
+    let row_stride = groups * 5u;
+    let rb0 = r0 * row_stride;
+    let rb1 = select(rb0, (r0 + 1u) * row_stride, has1);
+    let rb2 = select(rb0, (r0 + 2u) * row_stride, has2);
+    let rb3 = select(rb0, (r0 + 3u) * row_stride, has3);
+    let in_base = tok * (params.cols >> 1u);
+
+    var acc0: f32 = 0.0;
+    var acc1: f32 = 0.0;
+    var acc2: f32 = 0.0;
+    var acc3: f32 = 0.0;
+    var g = g_off;
+    while (g < groups) {
+        let p = in_base + (g << 3u) + (sub << 1u);
+        let x = inputs4(p);
+        let goff = g * 5u;
+        let b0 = rb0 + goff;
+        let b1 = rb1 + goff;
+        let b2 = rb2 + goff;
+        let b3 = rb3 + goff;
+        acc0 = fma(bitcast<f32>(weights[b0 + 4u]), dot(codes4(weights[b0 + sub]), x), acc0);
+        acc1 = fma(bitcast<f32>(weights[b1 + 4u]), dot(codes4(weights[b1 + sub]), x), acc1);
+        acc2 = fma(bitcast<f32>(weights[b2 + 4u]), dot(codes4(weights[b2 + sub]), x), acc2);
+        acc3 = fma(bitcast<f32>(weights[b3 + 4u]), dot(codes4(weights[b3 + sub]), x), acc3);
+        g += 8u;
+    }
+
+    return vec4<f32>(
+        subgroupAdd(acc0),
+        subgroupAdd(acc1),
+        subgroupAdd(acc2),
+        subgroupAdd(acc3),
+    );
+}
+
 @compute @workgroup_size(128)
 fn main_fout(
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -31,30 +77,21 @@ fn main_fout(
 ) {
     let warp = lid.x >> 5u;
     let lane = lid.x & 31u;
-    let row = (wid.x + wid.y * 65535u) * 4u + warp;
+    let r0 = ((wid.x + wid.y * 65535u) * 4u + warp) * 4u;
     let tok = wid.z;
-    if (row >= params.rows || tok >= params.n_tokens) { return; }
+    if (r0 >= params.rows || tok >= params.n_tokens) { return; }
 
-    let sub = lane & 3u;
-    let g_off = lane >> 2u;
-    let groups = params.cols >> 4u;
-    let row_base = row * groups * 5u;
-    let in_base = tok * (params.cols >> 1u);
+    let has1 = (r0 + 1u) < params.rows;
+    let has2 = (r0 + 2u) < params.rows;
+    let has3 = (r0 + 3u) < params.rows;
+    let res = compute_4rows(r0, tok, lane, has1, has2, has3);
 
-    var acc: f32 = 0.0;
-    var g = g_off;
-    while (g < groups) {
-        let base = row_base + g * 5u;
-        let p = in_base + (g << 3u) + (sub << 1u);
-        let x = inputs4(p);
-        let scale = bitcast<f32>(weights[base + 4u]);
-        acc = fma(scale, dot(codes4(weights[base + sub]), x), acc);
-        g += 8u;
-    }
-
-    let total = subgroupAdd(acc);
     if (lane == 0u) {
-        output_mat[tok * params.rows + row] = bitcast<u32>(total);
+        let base_out = tok * params.rows + r0;
+        output_mat[base_out] = bitcast<u32>(res.x);
+        if (has1) { output_mat[base_out + 1u] = bitcast<u32>(res.y); }
+        if (has2) { output_mat[base_out + 2u] = bitcast<u32>(res.z); }
+        if (has3) { output_mat[base_out + 3u] = bitcast<u32>(res.w); }
     }
 }
 
@@ -65,39 +102,22 @@ fn main_pout(
 ) {
     let warp = lid.x >> 5u;
     let lane = lid.x & 31u;
-    let row_pair = (wid.x + wid.y * 65535u) * 4u + warp;
+    let pair0 = ((wid.x + wid.y * 65535u) * 4u + warp) * 2u;
     let tok = wid.z;
-    let row_a = row_pair * 2u;
-    let row_b = row_a + 1u;
-    if (row_a >= params.rows || tok >= params.n_tokens) { return; }
+    let r0 = pair0 * 2u;
+    if (r0 >= params.rows || tok >= params.n_tokens) { return; }
 
-    let sub = lane & 3u;
-    let g_off = lane >> 2u;
-    let groups = params.cols >> 4u;
-    let row_base_a = row_a * groups * 5u;
-    let row_base_b = row_b * groups * 5u;
-    let in_base = tok * (params.cols >> 1u);
-    let has_b = row_b < params.rows;
+    let has1 = (r0 + 1u) < params.rows;
+    let has2 = (r0 + 2u) < params.rows;
+    let has3 = (r0 + 3u) < params.rows;
+    let res = compute_4rows(r0, tok, lane, has1, has2, has3);
 
-    var acc_a: f32 = 0.0;
-    var acc_b: f32 = 0.0;
-    var g = g_off;
-    while (g < groups) {
-        let p = in_base + (g << 3u) + (sub << 1u);
-        let x = inputs4(p);
-        let base_a = row_base_a + g * 5u;
-        acc_a = fma(bitcast<f32>(weights[base_a + 4u]), dot(codes4(weights[base_a + sub]), x), acc_a);
-        if (has_b) {
-            let base_b = row_base_b + g * 5u;
-            acc_b = fma(bitcast<f32>(weights[base_b + 4u]), dot(codes4(weights[base_b + sub]), x), acc_b);
-        }
-        g += 8u;
-    }
-
-    let fa = subgroupAdd(acc_a);
-    let fb = subgroupAdd(acc_b);
     if (lane == 0u) {
         let out_stride = (params.rows + 1u) >> 1u;
-        output_mat[tok * out_stride + row_pair] = pack2x16float(vec2<f32>(fa, fb));
+        let base_out = tok * out_stride + pair0;
+        output_mat[base_out] = pack2x16float(vec2<f32>(res.x, select(0.0, res.y, has1)));
+        if (has2) {
+            output_mat[base_out + 1u] = pack2x16float(vec2<f32>(res.z, select(0.0, res.w, has3)));
+        }
     }
 }

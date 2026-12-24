@@ -280,7 +280,7 @@ mod tests {
         let gpu = Arc::new(gpu);
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../models/Llama-3.2-3B-Instruct-Q4_K_M.gguf");
         let Ok(gguf) = crate::gguf::GgufFile::open(path) else { return };
-        for (name, want) in [("blk.0.attn_q.weight", GpuWeightFormat::Q4K), ("blk.0.attn_v.weight", GpuWeightFormat::G8)] {
+        for (name, want) in [("blk.0.attn_q.weight", GpuWeightFormat::Q4K), ("blk.0.attn_v.weight", GpuWeightFormat::Q6K)] {
             let info = gguf.tensor_info(name).unwrap().clone();
             let (rows, cols) = (info.shape[0], info.shape[1]);
             let raw = gguf.read_tensor_data_pub(&info).unwrap();
@@ -318,6 +318,136 @@ mod tests {
         // Each row is [1.0, 1.0] · [1.0, 1.0] = 2.0 (within f16 tolerance).
         for (i, v) in out.iter().enumerate() {
             assert!((v - 2.0).abs() < 1e-2, "row {i}: got {v}");
+        }
+    }
+
+    #[test]
+    fn q6k_synthetic_gpu_decode_kernels_match_cpu() {
+        let Some(gpu) = GpuDevice::try_new() else { return };
+        let gpu = Arc::new(gpu);
+
+        // Odd rows (37) exercises partial 4-row-per-warp tail masks (has1/has2/has3).
+        let (rows, cols) = (37usize, 512usize);
+        let n_blocks = rows * (cols / 256);
+        let mut raw = vec![0u8; n_blocks * 210];
+        let mut s: u64 = 0xCAFE_BABE_1234_5678;
+        for b in &mut raw {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (s >> 33) as u8;
+        }
+        // Set modest finite f16 d scales (0.005..0.02).
+        for (i, blk) in raw.chunks_exact_mut(210).enumerate() {
+            let v = 0.005f32 + (i % 17) as f32 * 0.0008;
+            let bits = half::f16::from_f32(v).to_bits().to_le_bytes();
+            blk[208] = bits[0];
+            blk[209] = bits[1];
+        }
+
+        let packed = crate::ops::gpu_quant::pack(crate::gguf::GgmlType::Q6_K, &raw, rows, cols).unwrap();
+        assert_eq!(packed.format, crate::ops::gpu_quant::GpuQuantFormat::Q6K);
+        let ref_w = crate::ops::dequant::dequant_q6_k(&raw, rows * cols);
+
+        let input: Vec<f32> = (0..cols).map(|i| ((i * 7919 % 1000) as f32 - 500.0) * 0.003).collect();
+        let cpu_out: Vec<f32> = (0..rows)
+            .map(|r| {
+                ref_w[r * cols..(r + 1) * cols]
+                    .iter()
+                    .zip(&input)
+                    .map(|(w, x)| w * x)
+                    .sum::<f32>()
+            })
+            .collect();
+        let scale = cpu_out.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+
+        let layer = GpuFloatLinear::from_packed(gpu.clone(), packed);
+        assert_eq!(layer.format(), GpuWeightFormat::Q6K);
+
+        // 1. Generic Q6K_DECODE path (matvec)
+        let matvec_out = layer.forward(&input);
+        for (i, (g, c)) in matvec_out.iter().zip(&cpu_out).enumerate() {
+            assert!((g - c).abs() <= 2e-3 * scale, "Q6K matvec row {i}: gpu={g} cpu={c}");
+        }
+
+        // 2. Subgroup-32 decode kernels (main_fout + main_pout)
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct P { rows: u32, cols: u32, n_tokens: u32, _pad: u32 }
+        let in_packed = GpuDevice::pack_f16(&input);
+        let in_buf = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("q6k_test.in"),
+            contents: bytemuck::cast_slice(&in_packed),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let params_buf = gpu.create_params_buffer(&P { rows: rows as u32, cols: cols as u32, n_tokens: 1, _pad: 0 });
+        let out_f32_bytes = (rows * 4) as u64;
+        let out_f32 = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("q6k_test.fout"),
+            size: out_f32_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let row_pairs = (rows + 1) / 2;
+        let out_p_bytes = (row_pairs * 4) as u64;
+        let out_p = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("q6k_test.pout"),
+            size: out_p_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let stg_f = gpu.create_staging_buffer(out_f32_bytes);
+        let stg_p = gpu.create_staging_buffer(out_p_bytes);
+
+        let set = gpu.pipelines.matmuls(GpuWeightFormat::Q6K);
+        let bg_f = gpu.make_bind_group_with(&set.matmul_pin, vec![
+            layer.weight_buffer().binding(), in_buf.as_entire_binding(),
+            out_f32.as_entire_binding(), params_buf.as_entire_binding(),
+        ]);
+        let bg_p = gpu.make_bind_group_with(&set.matmul_pin_pout, vec![
+            layer.weight_buffer().binding(), in_buf.as_entire_binding(),
+            out_p.as_entire_binding(), params_buf.as_entire_binding(),
+        ]);
+        let groups_f = if gpu.use_subgroup_32 { (rows + 15) / 16 } else { rows } as u32;
+        let groups_p = if gpu.use_subgroup_32 { (row_pairs + 7) / 8 } else { row_pairs } as u32;
+
+        let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+            pass.set_pipeline(&set.matmul_pin);
+            pass.set_bind_group(0, &bg_f, &[]);
+            pass.dispatch_workgroups(groups_f, 1, 1);
+            pass.set_pipeline(&set.matmul_pin_pout);
+            pass.set_bind_group(0, &bg_p, &[]);
+            pass.dispatch_workgroups(groups_p, 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&out_f32, 0, &stg_f, 0, out_f32_bytes);
+        enc.copy_buffer_to_buffer(&out_p, 0, &stg_p, 0, out_p_bytes);
+        gpu.queue.submit(Some(enc.finish()));
+
+        let read_u32s = |stg: &wgpu::Buffer| -> Vec<u32> {
+            let sl = stg.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            sl.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).ok(); });
+            gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            rx.recv().unwrap().unwrap();
+            let v = bytemuck::cast_slice(&sl.get_mapped_range()).to_vec();
+            stg.unmap();
+            v
+        };
+        let fout_u32 = read_u32s(&stg_f);
+        let fout: Vec<f32> = fout_u32.iter().map(|&u| f32::from_bits(u)).collect();
+        let pout_u32 = read_u32s(&stg_p);
+        let pout: Vec<f32> = pout_u32
+            .iter()
+            .flat_map(|&u| [
+                half::f16::from_bits((u & 0xFFFF) as u16).to_f32(),
+                half::f16::from_bits((u >> 16) as u16).to_f32(),
+            ])
+            .take(rows)
+            .collect();
+
+        for i in 0..rows {
+            assert!((fout[i] - cpu_out[i]).abs() <= 5e-3 * scale, "Q6K main_fout row {i}: gpu={} cpu={}", fout[i], cpu_out[i]);
+            assert!((pout[i] - cpu_out[i]).abs() <= 1e-2 * scale, "Q6K main_pout row {i}: gpu={} cpu={}", pout[i], cpu_out[i]);
         }
     }
 }

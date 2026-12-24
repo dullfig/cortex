@@ -483,6 +483,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         next_cache_version: std::sync::atomic::AtomicU64::new(0),
         gpu_gate: GpuGate::new(),
         composition: Mutex::new(None),
+        stateless_kv: std::sync::Mutex::new(None),
         model_name: model_name.clone(),
         weights_sha256,
         weights_file,

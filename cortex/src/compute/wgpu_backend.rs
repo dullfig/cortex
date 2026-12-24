@@ -206,6 +206,7 @@ pub struct Pipelines {
     /// Matmul kernels per weight format (F16 shares the fields below).
     pub f16_set: MatmulSet,
     pub q4k_set: MatmulSet,
+    pub q6k_set: MatmulSet,
     pub g8_set: MatmulSet,
     // Single-token (decode). Only matvec + the polar oneshots survive —
     // others are dispatched only via *_batch variants in production.
@@ -292,6 +293,9 @@ pub struct Pipelines {
     /// Used by the GPU LM-head greedy decode path to produce a 4-byte
     /// token id without reading back the full vocab logits.
     pub argmax_vocab: wgpu::ComputePipeline,
+    /// Two-stage exact GPU top-64 extraction over vocab logits (stochastic decode fast path).
+    pub topk_vocab_stage1: wgpu::ComputePipeline,
+    pub topk_vocab_stage2: wgpu::ComputePipeline,
     /// QJL (Quantized Johnson-Lindenstrauss) encoder for K residuals.
     /// One u32 word of sign bits per (pos, head) entry. Dispatched
     /// after `kv_compress_polar` when a polar cache has QJL enabled.
@@ -321,6 +325,7 @@ impl Pipelines {
         match format {
             GpuWeightFormat::F16 => &self.f16_set,
             GpuWeightFormat::Q4K => &self.q4k_set,
+            GpuWeightFormat::Q6K => &self.q6k_set,
             GpuWeightFormat::G8 => &self.g8_set,
         }
     }
@@ -362,6 +367,7 @@ impl Pipelines {
             let tag = match fmt {
                 GpuWeightFormat::F16 => "",
                 GpuWeightFormat::Q4K => ".q4k",
+                GpuWeightFormat::Q6K => ".q6k",
                 GpuWeightFormat::G8 => ".g8",
             };
             let w = &["weights"];
@@ -372,17 +378,19 @@ impl Pipelines {
             // are hand-written, not generated: they multiply raw codes and
             // apply each block's scale once (see matmul_pin_q4k.wgsl).
             // When the device exposes 32-wide subgroups (NVIDIA/Apple/etc.),
-            // use the warp-per-row subgroup shaders (coalesced, zero barriers).
+            // use the warp-per-4-rows subgroup shaders (coalesced, zero barriers).
             let fast_decode = if use_subgroup_32 {
                 match fmt {
                     GpuWeightFormat::F16 => Some(include_str!("shaders/matmul_pin_f16_sg.wgsl")),
                     GpuWeightFormat::Q4K => Some(include_str!("shaders/matmul_pin_q4k_sg.wgsl")),
+                    GpuWeightFormat::Q6K => Some(include_str!("shaders/matmul_pin_q6k_sg.wgsl")),
                     GpuWeightFormat::G8 => Some(include_str!("shaders/matmul_pin_g8_sg.wgsl")),
                 }
             } else {
                 match fmt {
                     GpuWeightFormat::F16 => None,
                     GpuWeightFormat::Q4K => Some(include_str!("shaders/matmul_pin_q4k.wgsl")),
+                    GpuWeightFormat::Q6K => None,
                     GpuWeightFormat::G8 => Some(include_str!("shaders/matmul_pin_g8.wgsl")),
                 }
             };
@@ -410,11 +418,13 @@ impl Pipelines {
         };
         let f16_set = build_set(GpuWeightFormat::F16);
         let q4k_set = build_set(GpuWeightFormat::Q4K);
+        let q6k_set = build_set(GpuWeightFormat::Q6K);
         let g8_set = build_set(GpuWeightFormat::G8);
 
         Self {
             f16_set: f16_set.clone(),
             q4k_set,
+            q6k_set,
             g8_set,
             // Single-token
             matvec: f16_set.matvec.clone(),
@@ -451,10 +461,16 @@ impl Pipelines {
             attn_score_batch: make(include_str!("shaders/attn_score_batch.wgsl"), "attn_score_batch"),
             softmax_batch: make(include_str!("shaders/softmax_batch.wgsl"), "softmax_batch"),
             attn_value_batch: make(include_str!("shaders/attn_value_batch.wgsl"), "attn_value_batch"),
-            attn_decode: make(include_str!("shaders/attn_decode.wgsl"), "attn_decode"),
+            attn_decode: if use_subgroup_32 {
+                make(include_str!("shaders/attn_decode_sg.wgsl"), "attn_decode.sg")
+            } else {
+                make(include_str!("shaders/attn_decode.wgsl"), "attn_decode")
+            },
             attn_fused_batch: make(include_str!("shaders/attn_fused_batch.wgsl"), "attn_fused_batch"),
             bias_add_batch: make(include_str!("shaders/bias_add_batch.wgsl"), "bias_add_batch"),
             argmax_vocab: make(include_str!("shaders/argmax_vocab.wgsl"), "argmax_vocab"),
+            topk_vocab_stage1: make(include_str!("shaders/topk_vocab_stage1.wgsl"), "topk_vocab_stage1"),
+            topk_vocab_stage2: make(include_str!("shaders/topk_vocab_stage2.wgsl"), "topk_vocab_stage2"),
             kv_qjl_encode: make(include_str!("shaders/kv_qjl_encode.wgsl"), "kv_qjl_encode"),
             attn_score_polar_qjl_batch: make(include_str!("shaders/attn_score_polar_qjl_batch.wgsl"), "attn_score_polar_qjl_batch"),
             kv_qjl_encode_v: make(include_str!("shaders/kv_qjl_encode_v.wgsl"), "kv_qjl_encode_v"),
