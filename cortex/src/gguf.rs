@@ -328,6 +328,10 @@ pub struct ModelConfig {
     pub expert_count: Option<u32>,
     /// Number of experts activated per token (top-k routing, default 2).
     pub expert_used_count: Option<u32>,
+    /// Explicit per-head key/query dimension (`{arch}.attention.key_length`).
+    /// `None` defaults to `embedding_dim / n_heads`. Models like Mistral Nemo
+    /// (embed=5120, heads=32, key_length=128) set this explicitly.
+    pub key_length: Option<u32>,
 }
 
 /// Upper bound on `block_count` / `expert_count` accepted at load. Real
@@ -336,9 +340,10 @@ pub struct ModelConfig {
 pub const MAX_LAYERS: u32 = 1024;
 
 impl ModelConfig {
+    /// Per-head dimension: explicit `attention.key_length` when present, else
     /// `embedding_length / head_count`. Only meaningful after `validate()`.
     pub fn head_dim(&self) -> u32 {
-        self.embedding_dim / self.n_heads.max(1)
+        self.key_length.unwrap_or_else(|| self.embedding_dim / self.n_heads.max(1))
     }
 
     /// Review #17: everything the loader or the forward pass would divide
@@ -365,21 +370,37 @@ impl ModelConfig {
         if self.embedding_dim == 0 {
             return bad("embedding_length", self.embedding_dim, "must be >= 1");
         }
-        if self.embedding_dim % self.n_heads != 0 {
-            return bad(
-                "embedding_length",
-                format!("{} (head_count {})", self.embedding_dim, self.n_heads),
-                "must be a multiple of head_count",
-            );
-        }
-        let head_dim = self.embedding_dim / self.n_heads;
-        if head_dim % 4 != 0 {
-            return bad(
-                "embedding_length",
-                format!("{} (head_dim {head_dim})", self.embedding_dim),
-                "head_dim must be a multiple of 4 (packed-f16 RoPE)",
-            );
-        }
+        let head_dim = match self.key_length {
+            Some(kd) => {
+                if kd == 0 || kd % 4 != 0 {
+                    return bad(
+                        "attention.key_length",
+                        kd,
+                        "must be a non-zero multiple of 4 (packed-f16 RoPE)",
+                    );
+                }
+                kd
+            }
+            None => {
+                if self.embedding_dim % self.n_heads != 0 {
+                    return bad(
+                        "embedding_length",
+                        format!("{} (head_count {})", self.embedding_dim, self.n_heads),
+                        "must be a multiple of head_count",
+                    );
+                }
+                let hd = self.embedding_dim / self.n_heads;
+                if hd % 4 != 0 {
+                    return bad(
+                        "embedding_length",
+                        format!("{} (head_dim {hd})", self.embedding_dim),
+                        "head_dim must be a multiple of 4 (packed-f16 RoPE)",
+                    );
+                }
+                hd
+            }
+        };
+        let _ = head_dim;
         if self.n_layers == 0 || self.n_layers > MAX_LAYERS {
             return bad("block_count", self.n_layers, "must be in 1..=1024");
         }
@@ -976,6 +997,7 @@ impl GgufFile {
         // MoE fields (optional — absent for dense models)
         let expert_count = get_u32("expert_count").ok();
         let expert_used_count = get_u32("expert_used_count").ok();
+        let key_length = get_u32("attention.key_length").ok();
 
         Ok(ModelConfig {
             vocab_size,
@@ -992,6 +1014,7 @@ impl GgufFile {
             model_name,
             expert_count,
             expert_used_count,
+            key_length,
         })
     }
 
@@ -1552,6 +1575,7 @@ pub(crate) mod tests {
             model_name: None,
             expert_count: None,
             expert_used_count: None,
+            key_length: None,
         }
     }
 

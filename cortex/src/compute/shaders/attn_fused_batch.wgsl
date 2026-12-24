@@ -109,13 +109,16 @@ fn main(
         // (64 u32 per thread, simple stride). Same for V.
         for (var jj: u32 = 0u; jj < B_K; jj = jj + 1u) {
             let t = t_start + jj;
-            // Clamp out-of-range positions to a safe slot (0). They'll
-            // be masked to -1e30 below so the values never reach
-            // softmax.
-            let t_clamped = min(t, params.max_seq - 1u);
-            let kv_row_u32 = t_clamped * kv_dim_half + kv_h * head_dim_half;
-            k_tile[jj * HEAD_DIM_HALF + tid] = k_cache[kv_row_u32 + tid];
-            v_tile[jj * HEAD_DIM_HALF + tid] = v_cache[kv_row_u32 + tid];
+            if (t < seq_len) {
+                let kv_row_u32 = t * kv_dim_half + kv_h * head_dim_half;
+                k_tile[jj * HEAD_DIM_HALF + tid] = k_cache[kv_row_u32 + tid];
+                v_tile[jj * HEAD_DIM_HALF + tid] = v_cache[kv_row_u32 + tid];
+            } else {
+                // Zero masked slots so 0.0 * NaN from uninitialized v_cache
+                // bytes can never poison the output accumulator.
+                k_tile[jj * HEAD_DIM_HALF + tid] = 0u;
+                v_tile[jj * HEAD_DIM_HALF + tid] = 0u;
+            }
         }
         workgroupBarrier();
 

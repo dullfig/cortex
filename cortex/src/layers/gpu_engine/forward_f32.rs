@@ -2,6 +2,11 @@
 
 use super::*;
 
+pub(super) enum LmHeadResult {
+    Argmax(u32),
+    Logits(Vec<f32>),
+}
+
 impl GpuEngine {
     /// Forward pass with GPU-native final RMSNorm. Embedding lookup and
     /// transformer blocks still run on CPU; output projection runs on CPU.
@@ -445,9 +450,7 @@ impl GpuEngine {
         tokens: &[u32],
         cache: &mut crate::layers::gpu_kv_cache::GpuKvCache,
     ) -> Vec<f32> {
-        let n_tokens = tokens.len();
-        let normed = self.forward_full_gpu_with_cache_inject_returning_hidden(tokens, cache, &[]);
-        self.cpu.finalize_logits(&normed, n_tokens)
+        self.forward_full_gpu_with_cache_inject(tokens, cache, &[])
     }
 
     /// `forward_full_gpu_with_cache` plus injection-phase deltas.
@@ -455,12 +458,24 @@ impl GpuEngine {
     /// `n_layers()` with `Some(buf)` for each layer that carries a
     /// summed `[embed_dim]` f32 hidden_delta. Each present buffer is
     /// broadcast-added into hidden at that block's entrance.
+    ///
+    /// For single-token forwards (decode and 1-token prefill tails), runs
+    /// the resident GPU LM head in the same command encoder and reads back
+    /// `[vocab_size]` f32 logits in one submit instead of falling back to
+    /// CPU Rayon or a second `GpuFloatLinear::forward` submit.
     pub fn forward_full_gpu_with_cache_inject(
         &self,
         tokens: &[u32],
         cache: &mut crate::layers::gpu_kv_cache::GpuKvCache,
         inject_deltas: &[Option<wgpu::Buffer>],
     ) -> Vec<f32> {
+        if tokens.len() == 1 {
+            if let Some(logits) = self.forward_full_gpu_with_cache_inject_last_logits(
+                tokens, cache, inject_deltas,
+            ) {
+                return logits;
+            }
+        }
         let n_tokens = tokens.len();
         let normed = self.forward_full_gpu_with_cache_inject_returning_hidden(
             tokens, cache, inject_deltas,
@@ -511,11 +526,30 @@ impl GpuEngine {
         tokens: &[u32],
         cache: &mut crate::layers::gpu_kv_cache::GpuKvCache,
     ) {
+        self.forward_full_gpu_with_cache_inject_advance_only(tokens, cache, &[]);
+    }
+
+    /// Inject-aware fire-and-forget prefill chunk forward: applies any
+    /// per-layer `inject_deltas`, writes K/V into `cache`, and advances
+    /// the cache cursor without computing final RMSNorm or waiting for a
+    /// CPU readback.
+    pub fn forward_full_gpu_with_cache_inject_advance_only(
+        &self,
+        tokens: &[u32],
+        cache: &mut crate::layers::gpu_kv_cache::GpuKvCache,
+        inject_deltas: &[Option<wgpu::Buffer>],
+    ) {
         let n_tokens = tokens.len();
         assert!(n_tokens > 0, "must have at least one token");
 
         let n_layers = self.cpu.n_layers();
         assert_eq!(n_layers, cache.n_layers(), "cache layer count mismatch");
+        if !inject_deltas.is_empty() {
+            assert_eq!(
+                inject_deltas.len(), n_layers,
+                "inject_deltas must be empty or have length n_layers ({})", n_layers,
+            );
+        }
 
         let attn0 = self.cpu.blocks()[0].attention();
         assert_eq!(cache.n_kv_heads(), attn0.n_kv_heads(), "cache n_kv_heads mismatch");
@@ -574,13 +608,14 @@ impl GpuEngine {
         let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("forward_advance_only.encoder"),
         });
-        let skip_block_forward = std::env::var("CORTEX_SKIP_BLOCK_FORWARD").as_deref() == Ok("1");
+        let skip_block_forward = self.env.skip_block_forward;
         if !skip_block_forward {
             for i in 0..n_layers {
                 let target = (cache.k_layer(i), cache.v_layer(i));
+                let inject = inject_deltas.get(i).and_then(|opt| opt.as_ref());
                 self.forward_block_gpu_inner(
                     &mut encoder, i, BufRange::of(&hidden_buf), n_tokens, start_pos, &scratch,
-                    None, Some(target), None, None,
+                    None, Some(target), None, inject,
                 );
             }
         }
@@ -595,7 +630,7 @@ impl GpuEngine {
         // (otherwise the next call's submit blocks behind ours). Gated:
         // CORTEX_SYNC_AFTER_ADVANCE=1 to enable. Default off (back-compat).
         let t_poll_start = std::time::Instant::now();
-        if std::env::var("CORTEX_SYNC_AFTER_ADVANCE").as_deref() == Ok("1") {
+        if self.env.sync_after_advance {
             self.gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         }
         let t_poll = t_poll_start.elapsed();
@@ -604,7 +639,7 @@ impl GpuEngine {
         // K/V writes via the wgpu queue's in-order guarantee.
         cache.advance(n_tokens);
         let t_total = t_start.elapsed();
-        tracing::info!(
+        tracing::debug!(
             n_tokens, start_pos, attn_max_seq,
             alloc_us = t_alloc.as_micros() as u64,
             record_us = t_record.as_micros() as u64,
@@ -713,16 +748,32 @@ impl GpuEngine {
         // indices (begin + end), so an upper bound for the pass region
         // is n_markers + 2 * (5 passes/block × n_layers + 1 for final_norm).
         let pass_region_upper: u32 = n_markers + 2 * (5 * (n_layers as u32) + 1);
-        let timer_active = self.timer.as_ref().map(|t| pass_region_upper <= t.capacity).unwrap_or(false);
+        // Timestamp profiling is opt-in (`CORTEX_GPU_TIMESTAMPS=1`). Leaving it
+        // unconditionally on forced a second map_async + wait_for_gpu + 3 info
+        // logs on every non-greedy / structured / steered token.
+        let timer_active = self.env.gpu_timestamps
+            && self.timer.as_ref().map(|t| pass_region_upper <= t.capacity).unwrap_or(false);
 
-        // Activate per-pass timer for the prefill, starting at index n_markers
-        // so we don't collide with the per-block markers.
-        if timer_active {
+        // RAII guard ensures `pass_timer` is always cleared even if a forward
+        // panics mid-recording, preventing subsequent unrelated forwards from
+        // writing stray timestamps into `query_set`.
+        struct ClearPassTimer<'a>(&'a std::sync::Mutex<Option<PassTimerState>>);
+        impl Drop for ClearPassTimer<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.0.lock() {
+                    *guard = None;
+                }
+            }
+        }
+        let _pass_timer_guard = if timer_active {
             *self.pass_timer.lock().unwrap() = Some(PassTimerState {
                 next_idx: n_markers,
                 labels: Vec::with_capacity(pass_region_upper as usize / 2),
             });
-        }
+            Some(ClearPassTimer(&self.pass_timer))
+        } else {
+            None
+        };
 
         let t_pre_record = t_start.elapsed();
         if let (true, Some(t)) = (timer_active, self.timer.as_ref()) {
@@ -732,7 +783,7 @@ impl GpuEngine {
         // a packed-sized capture buffer per layer, captures hidden_buf
         // after each block, reads back after submit, counts Inf/NaN per
         // layer. Gated on CORTEX_DEBUG_HIDDEN_FINITE.
-        let debug_finite = std::env::var("CORTEX_DEBUG_HIDDEN_FINITE").is_ok();
+        let debug_finite = self.env.debug_hidden_finite;
         // C3: hidden_buf is PACKED f16 (2 per u32), half the f32 size.
         // (The stale "Option E: f32" comment misled the trace into
         // reading raw bytes as f32 floats — every other 2-byte slice
@@ -933,7 +984,7 @@ impl GpuEngine {
         // first and then re-projects.
         cache.advance(n_tokens);
         let t_total = t_start.elapsed();
-        tracing::info!(
+        tracing::debug!(
             n_tokens, start_pos, attn_max_seq,
             embed_us = t_embed.as_micros() as u64,
             io_alloc_us = t_io_alloc.as_micros() as u64,
@@ -951,10 +1002,10 @@ impl GpuEngine {
     /// `forward_full_gpu_with_cache_inject_returning_hidden`, then
     /// projects ONLY the last token through the LM head and runs
     /// argmax — all on GPU, with a 4-byte readback instead of the
-    /// usual ~1.2 MB logits readback.
+    /// usual ~600 KB logits readback.
     ///
     /// Returns `None` if the LM-head isn't GPU-resident (engine init
-    /// couldn't materialize a packed-f16 buffer for the projection)
+    /// couldn't materialize a packed buffer for the projection)
     /// — callers should fall through to the CPU sampler path.
     /// Otherwise returns `Some(token_id)`.
     ///
@@ -967,7 +1018,49 @@ impl GpuEngine {
         cache: &mut crate::layers::gpu_kv_cache::GpuKvCache,
         inject_deltas: &[Option<wgpu::Buffer>],
     ) -> Option<u32> {
+        match self.forward_with_cache_lm_head_inner(tokens, cache, inject_deltas, false)? {
+            LmHeadResult::Argmax(tok) => Some(tok),
+            LmHeadResult::Logits(_) => unreachable!(),
+        }
+    }
+
+    /// GPU logits fast-path: runs all blocks, final RMSNorm, and the
+    /// resident GPU LM head for ONLY the last token in a single command
+    /// encoder + submit, reading back `[vocab_size]` f32 logits via the
+    /// budgeted `host_readback_heap`.
+    ///
+    /// Used by stochastic sampling (`temperature > 0`), structured output
+    /// (`response_format`), and any caller that needs full logits without
+    /// falling back to CPU Rayon (`TiedEmbedding`) or an unpooled second
+    /// GPU submit (`GpuFloatLinear::forward`).
+    ///
+    /// Returns `None` if the LM head isn't GPU-resident or the readback
+    /// heap lacks room for `vocab_size * 4` bytes.
+    pub fn forward_full_gpu_with_cache_inject_last_logits(
+        &self,
+        tokens: &[u32],
+        cache: &mut crate::layers::gpu_kv_cache::GpuKvCache,
+        inject_deltas: &[Option<wgpu::Buffer>],
+    ) -> Option<Vec<f32>> {
+        match self.forward_with_cache_lm_head_inner(tokens, cache, inject_deltas, true)? {
+            LmHeadResult::Logits(logits) => Some(logits),
+            LmHeadResult::Argmax(_) => unreachable!(),
+        }
+    }
+
+    fn forward_with_cache_lm_head_inner(
+        &self,
+        tokens: &[u32],
+        cache: &mut crate::layers::gpu_kv_cache::GpuKvCache,
+        inject_deltas: &[Option<wgpu::Buffer>],
+        want_logits: bool,
+    ) -> Option<LmHeadResult> {
         let lm_head = self.lm_head.as_ref()?;
+
+        let logits_bytes = (lm_head.vocab_size * std::mem::size_of::<f32>()) as u64;
+        if want_logits && logits_bytes > self.gpu.host_readback_heap.available() {
+            return None;
+        }
 
         let n_tokens = tokens.len();
         assert!(n_tokens > 0, "must have at least one token");
@@ -986,6 +1079,21 @@ impl GpuEngine {
             start_pos, n_tokens, cache.max_seq_len(),
         );
 
+        // Fast path: persistent single-pass 1-token decode graph (0 bind group
+        // allocations on repeat tokens, 2 queue.write_buffer calls, 1 pass).
+        if n_tokens == 1
+            && inject_deltas.is_empty()
+            && start_pos + 1 <= self.rope_max_seq
+        {
+            if let Some(dc) = self
+                .decode_cache
+                .get_or_init(|| decode_cache::DecodeCache::try_build(self))
+                .as_ref()
+            {
+                return Some(dc.run_token(self, tokens[0], cache, want_logits));
+            }
+        }
+
         // Embedding (CPU, same as the returning_hidden path).
         let embed_data = self.cpu.embedding_data();
         let vocab_size = self.cpu.vocab_size();
@@ -998,16 +1106,15 @@ impl GpuEngine {
 
         let packed_bytes = (hidden_init.len() * 2) as u64;
         let hidden_packed = GpuDevice::pack_f16(&hidden_init);
-        // Review #23/#31: hidden on Lane A, normed on Lane B, the argmax
-        // scratch (last-token row, logits, token id) on Lane C — the
-        // chunker's `fixed_c` term — and the 4-byte readback on the span.
-        let hidden_buf = lane_alloc(&self.gpu.transient_heap_a, packed_bytes, "forward_with_cache_argmax.hidden");
+        // Review #23/#31: hidden on Lane A, normed on Lane B, LM-head logits
+        // on Lane C (`fixed_c` term), readback on host_readback_heap.
+        let hidden_buf = lane_alloc(&self.gpu.transient_heap_a, packed_bytes, "forward_with_cache_lm.hidden");
         hidden_buf.write(&self.gpu.queue, bytemuck::cast_slice(&hidden_packed));
-        let normed_buf = lane_alloc(&self.gpu.transient_heap_b, packed_bytes, "forward_with_cache_argmax.normed");
+        let normed_buf = lane_alloc(&self.gpu.transient_heap_b, packed_bytes, "forward_with_cache_lm.normed");
 
         let intermediate = self.cpu.blocks()[0].ffn().as_any()
             .downcast_ref::<crate::layers::swiglu::SwiGLU>()
-            .unwrap_or_else(|| panic!("forward_with_cache_argmax requires SwiGLU FFN"))
+            .unwrap_or_else(|| panic!("forward_with_cache_lm_head requires SwiGLU FFN"))
             .intermediate_size();
 
         let attn_max_seq = start_pos + n_tokens;
@@ -1024,27 +1131,30 @@ impl GpuEngine {
             );
         }
 
-        // Lanes: the LM-head dispatch reads last_token and writes logits;
-        // the argmax dispatch reads logits and writes token_id. Each pair
-        // MUST sit in different lanes: two slices of one heap backing
-        // buffer bound read-only + read-write in one dispatch is a wgpu
-        // validation error (conflicting usages). Hence A / C / B.
-        // Last-token slice buffer (packed f16, [embed_dim/2] u32s).
+        // Lanes: when n_tokens == 1, normed_buf (Lane B) is already the sole
+        // packed row and distinct from logits_buf (Lane C) — skip the extra
+        // Lane A copy. For n_tokens > 1, copy the last token's packed row out
+        // of normed_buf (Lane B) into last_token_buf (Lane A) so the LM-head
+        // binding starts at offset 0 of a single row.
         let last_token_bytes = (self.embed_dim * 2) as u64;
-        let last_token_buf = lane_alloc(&self.gpu.transient_heap_a, last_token_bytes, "forward_with_cache_argmax.last_token_packed");
-        // Vocab-sized f32 logits buffer.
-        let logits_bytes = (lm_head.vocab_size * std::mem::size_of::<f32>()) as u64;
-        let logits_buf = lane_alloc(&self.gpu.transient_heap_c, logits_bytes, "forward_with_cache_argmax.logits");
-        // 4-byte argmax output + its readback region.
-        let token_id_buf = lane_alloc(&self.gpu.transient_heap_b, 4, "forward_with_cache_argmax.token_id");
-        let readback = ReadbackSpan::allocate(&self.gpu, &[4], "forward_with_cache_argmax.readback");
+        let last_token_buf = if n_tokens > 1 {
+            Some(lane_alloc(&self.gpu.transient_heap_a, last_token_bytes, "forward_with_cache_lm.last_token_packed"))
+        } else {
+            None
+        };
+        let logits_buf = lane_alloc(&self.gpu.transient_heap_c, logits_bytes, "forward_with_cache_lm.logits");
+        let token_id_buf = if want_logits {
+            None
+        } else {
+            Some(lane_alloc(&self.gpu.transient_heap_b, 4, "forward_with_cache_lm.token_id"))
+        };
+        let readback_len = if want_logits { logits_bytes } else { 4 };
+        let readback = ReadbackSpan::allocate(&self.gpu, &[readback_len], "forward_with_cache_lm.readback");
 
         let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("forward_with_cache_argmax.encoder"),
+            label: Some("forward_with_cache_lm.encoder"),
         });
 
-        // All N blocks. Same call shape as the returning_hidden path
-        // minus the per-block hidden-state finite capture.
         for i in 0..n_layers {
             let target = (cache.k_layer(i), cache.v_layer(i));
             let inject = inject_deltas.get(i).and_then(|opt| opt.as_ref());
@@ -1057,7 +1167,7 @@ impl GpuEngine {
         // Final norm: packed → packed.
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("forward_with_cache_argmax.final_norm.pass"),
+                label: Some("forward_with_cache_lm.final_norm.pass"),
                 timestamp_writes: None,
             });
             self.dispatch_rmsnorm_packed_to_packed_in_pass(
@@ -1066,52 +1176,61 @@ impl GpuEngine {
             );
         }
 
-        // Copy the last token's packed row out of normed_buf.
-        // normed_buf layout: [n_tokens, embed_dim/2] u32, so the last
-        // token starts at byte offset (n_tokens-1) * embed_dim * 2.
-        let last_token_offset = ((n_tokens - 1) * self.embed_dim * 2) as u64;
-        encoder.copy_buffer_to_buffer(
-            normed_buf.buffer(), normed_buf.offset() + last_token_offset,
-            last_token_buf.buffer(), last_token_buf.offset(),
-            last_token_bytes,
-        );
+        if let Some(ref last_buf) = last_token_buf {
+            let last_token_offset = ((n_tokens - 1) * self.embed_dim * 2) as u64;
+            encoder.copy_buffer_to_buffer(
+                normed_buf.buffer(), normed_buf.offset() + last_token_offset,
+                last_buf.buffer(), last_buf.offset(),
+                last_token_bytes,
+            );
+        }
 
         // LM-head matmul: 1 × vocab_size logits.
         {
+            let lm_in = match last_token_buf.as_ref() {
+                Some(b) => b.binding(),
+                None => normed_buf.binding(),
+            };
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("forward_with_cache_argmax.lm_head.pass"),
+                label: Some("forward_with_cache_lm.lm_head.pass"),
                 timestamp_writes: None,
             });
             self.dispatch_lm_head_matmul_pin_in_pass(
-                &mut pass, lm_head, last_token_buf.binding(), logits_buf.binding(),
+                &mut pass, lm_head, lm_in, logits_buf.binding(),
             );
         }
 
-        // Argmax → 4-byte token id.
-        {
+        if let Some(ref id_buf) = token_id_buf {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("forward_with_cache_argmax.argmax.pass"),
+                label: Some("forward_with_cache_lm.argmax.pass"),
                 timestamp_writes: None,
             });
             self.dispatch_argmax_vocab_in_pass(
-                &mut pass, logits_buf.binding(), token_id_buf.binding(), lm_head.vocab_size,
+                &mut pass, logits_buf.binding(), id_buf.binding(), lm_head.vocab_size,
             );
-        }
-        {
+            drop(pass);
             let (dst, off) = readback.dst(0);
-            encoder.copy_buffer_to_buffer(token_id_buf.buffer(), token_id_buf.offset(), dst, off, 4);
+            encoder.copy_buffer_to_buffer(id_buf.buffer(), id_buf.offset(), dst, off, 4);
+        } else {
+            let (dst, off) = readback.dst(0);
+            encoder.copy_buffer_to_buffer(logits_buf.buffer(), logits_buf.offset(), dst, off, logits_bytes);
         }
 
         self.gpu.queue.submit(Some(encoder.finish()));
 
-        // 4-byte readback (vs ~1.2 MB on the legacy path for Qwen 3B).
-        let token_id = readback.read(&self.gpu, |m| {
-            let d = m.region(0);
-            u32::from_le_bytes([d[0], d[1], d[2], d[3]])
-        });
+        let result = if want_logits {
+            let logits = readback.read(&self.gpu, |m| m.f32s(0));
+            LmHeadResult::Logits(logits)
+        } else {
+            let token_id = readback.read(&self.gpu, |m| {
+                let d = m.region(0);
+                u32::from_le_bytes([d[0], d[1], d[2], d[3]])
+            });
+            LmHeadResult::Argmax(token_id)
+        };
 
         cache.advance(n_tokens);
-        Some(token_id)
+        Some(result)
     }
 
     /// **Phase 1 close — full forward on GPU.** Embedding lookup runs CPU
@@ -1362,7 +1481,7 @@ impl GpuEngine {
             // the rigorous "real-representation, de-roped scoring" version.
             // Server-wide flag — only set it on a retrieval diagnostic
             // deployment.
-            if std::env::var("CORTEX_RETRIEVE_OFFSET_ZERO").is_err() {
+            if !self.env.retrieve_offset_zero {
                 self.dispatch_rope_packed_in_pass(
                     &mut pass, scratch.q.binding(), self.rope_cos_buf.binding(), self.rope_sin_buf.binding(),
                     n_heads, head_dim, start_pos, n_tokens,

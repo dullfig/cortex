@@ -175,10 +175,7 @@ impl GpuEngine {
         // CORTEX_POLAR_CHUNK_LAYERS; default 9 yields 4 submits for
         // Qwen 36-layer. Set 0 (or >= n_layers) to revert to the
         // original single-submit behavior for A/B / regression testing.
-        let chunk_layers: usize = std::env::var("CORTEX_POLAR_CHUNK_LAYERS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(9);
+        let chunk_layers: usize = self.env.polar_chunk_layers;
         let single_submit = chunk_layers == 0 || chunk_layers >= n_layers;
 
         // Per-submit diagnostic (gated on CORTEX_POLAR_TRACE_DIAG=1).
@@ -186,7 +183,7 @@ impl GpuEngine {
         // queue.submit, the LAST tracing line tells us WHICH chunk +
         // layer range was being submitted. First-chunk failure → a
         // specific shader; last-chunk failure → cumulative-in-flight.
-        let diag = std::env::var("CORTEX_POLAR_TRACE_DIAG").as_deref() == Ok("1");
+        let diag = self.env.polar_trace_diag;
 
         let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("forward_polar_traced.encoder.0"),
@@ -681,7 +678,7 @@ impl GpuEngine {
         // so the query is encoded position-free, matching the
         // position-free corpus prefill — scores become pure content
         // dots. See the f32 inner forward for the full rationale + caveat.
-        if std::env::var("CORTEX_RETRIEVE_OFFSET_ZERO").is_err() {
+        if !self.env.retrieve_offset_zero {
             self.dispatch_rope_packed_into(
                 encoder, scratch.q.binding(), self.rope_cos_buf.binding(), self.rope_sin_buf.binding(),
                 n_heads, head_dim, start_pos, n_tokens,
@@ -737,6 +734,9 @@ impl GpuEngine {
                     .binding(),
                 polar_cache.k_qjl_projection_layer(block_idx)
                     .expect("k_qjl_projection_layer must exist when n_qjl_proj > 0")
+                    .binding(),
+                polar_cache.k_qjl_rnorm_layer(block_idx)
+                    .expect("k_qjl_rnorm_layer must exist when n_qjl_proj > 0")
                     .binding(),
                 polar_cache.lut_buffer().binding(),
                 n_heads, n_kv_heads, head_dim, start_pos, n_tokens, attn_max_seq,

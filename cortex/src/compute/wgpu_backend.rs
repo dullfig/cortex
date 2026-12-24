@@ -277,6 +277,10 @@ pub struct Pipelines {
     pub attn_score_batch: wgpu::ComputePipeline,
     pub softmax_batch: wgpu::ComputePipeline,
     pub attn_value_batch: wgpu::ComputePipeline,
+    /// Single-pass decode attention (`n_tokens == 1`, `head_dim <= 256`).
+    /// Collapses score + softmax + value into one dispatch with split-K V
+    /// accumulation.
+    pub attn_decode: wgpu::ComputePipeline,
     /// Fused score+softmax+value (FlashAttention-1, online softmax).
     /// Replaces the 3-shader path for production chat completion.
     /// The 3-shader path stays compiled because it's needed by the
@@ -322,7 +326,7 @@ impl Pipelines {
     }
 
     /// Compile all compute pipelines from embedded shader sources.
-    pub fn compile(device: &wgpu::Device) -> Self {
+    pub fn compile(device: &wgpu::Device, use_subgroup_32: bool) -> Self {
         let make = |src: &str, label: &str| -> wgpu::ComputePipeline {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
@@ -367,13 +371,26 @@ impl Pipelines {
             // Phase 3: the decode kernels (n_tokens < 16) on packed weights
             // are hand-written, not generated: they multiply raw codes and
             // apply each block's scale once (see matmul_pin_q4k.wgsl).
-            let fast_decode = match fmt {
-                GpuWeightFormat::F16 => None,
-                GpuWeightFormat::Q4K => Some(include_str!("shaders/matmul_pin_q4k.wgsl")),
-                GpuWeightFormat::G8 => Some(include_str!("shaders/matmul_pin_g8.wgsl")),
+            // When the device exposes 32-wide subgroups (NVIDIA/Apple/etc.),
+            // use the warp-per-row subgroup shaders (coalesced, zero barriers).
+            let fast_decode = if use_subgroup_32 {
+                match fmt {
+                    GpuWeightFormat::F16 => Some(include_str!("shaders/matmul_pin_f16_sg.wgsl")),
+                    GpuWeightFormat::Q4K => Some(include_str!("shaders/matmul_pin_q4k_sg.wgsl")),
+                    GpuWeightFormat::G8 => Some(include_str!("shaders/matmul_pin_g8_sg.wgsl")),
+                }
+            } else {
+                match fmt {
+                    GpuWeightFormat::F16 => None,
+                    GpuWeightFormat::Q4K => Some(include_str!("shaders/matmul_pin_q4k.wgsl")),
+                    GpuWeightFormat::G8 => Some(include_str!("shaders/matmul_pin_g8.wgsl")),
+                }
             };
             let pin = |label: &str, entry: &str, generated: &str| match fast_decode {
-                Some(fast) => make_with_entry(fast, &format!("{label}{tag}.fast"), entry),
+                Some(fast) => {
+                    let suffix = if use_subgroup_32 { ".sg" } else { ".fast" };
+                    make_with_entry(fast, &format!("{label}{tag}{suffix}"), entry)
+                }
                 None => v(generated, w, label),
             };
             MatmulSet {
@@ -434,6 +451,7 @@ impl Pipelines {
             attn_score_batch: make(include_str!("shaders/attn_score_batch.wgsl"), "attn_score_batch"),
             softmax_batch: make(include_str!("shaders/softmax_batch.wgsl"), "softmax_batch"),
             attn_value_batch: make(include_str!("shaders/attn_value_batch.wgsl"), "attn_value_batch"),
+            attn_decode: make(include_str!("shaders/attn_decode.wgsl"), "attn_decode"),
             attn_fused_batch: make(include_str!("shaders/attn_fused_batch.wgsl"), "attn_fused_batch"),
             bias_add_batch: make(include_str!("shaders/bias_add_batch.wgsl"), "bias_add_batch"),
             argmax_vocab: make(include_str!("shaders/argmax_vocab.wgsl"), "argmax_vocab"),
@@ -526,8 +544,30 @@ pub const PARAMS_POOL_SLOT_COUNT: usize = 16384;
 /// per-slot lifetime tracking — e.g. memex's KV-cache slot reuse or
 /// ternary-rs's quantized-tensor allocation patterns where slots
 /// outlive a single function-scope.
+/// A sub-range handle into `ParamsBufferPool`'s single backing uniform buffer.
+/// Exposes `as_entire_binding()` matching `wgpu::Buffer` so existing dispatch
+/// call sites need no changes while avoiding 16,384 distinct `wgpu::Buffer`
+/// handles in wgpu-core's tracker.
+#[derive(Clone)]
+pub struct ParamsBinding {
+    pub(crate) buffer: wgpu::Buffer,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+
+impl ParamsBinding {
+    pub fn as_entire_binding(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.buffer,
+            offset: self.offset,
+            size: wgpu::BufferSize::new(self.size),
+        })
+    }
+}
+
 pub struct ParamsBufferPool {
-    slots: Vec<wgpu::Buffer>,
+    buffer: wgpu::Buffer,
+    slot_count: usize,
     next: std::sync::atomic::AtomicUsize,
 }
 
@@ -549,28 +589,35 @@ pub struct ParamsPoolStats {
 
 impl ParamsBufferPool {
     pub fn new(device: &wgpu::Device) -> Self {
-        let slots = (0..PARAMS_POOL_SLOT_COUNT)
-            .map(|i| device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("params_pool[{i}]")),
-                size: PARAMS_POOL_SLOT_BYTES,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }))
-            .collect();
+        let min_align = device.limits().min_uniform_buffer_offset_alignment as u64;
+        assert!(
+            PARAMS_POOL_SLOT_BYTES % min_align == 0,
+            "PARAMS_POOL_SLOT_BYTES ({PARAMS_POOL_SLOT_BYTES}) must be a multiple of \
+             min_uniform_buffer_offset_alignment ({min_align})",
+        );
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("params_pool"),
+            size: PARAMS_POOL_SLOT_COUNT as u64 * PARAMS_POOL_SLOT_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Self {
-            slots,
+            buffer,
+            slot_count: PARAMS_POOL_SLOT_COUNT,
             next: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    /// Hand out the next slot in round-robin order. Returned wgpu::Buffer
-    /// is a refcounted handle to a pool-resident allocation — Drop just
-    /// decrements the refcount; the underlying buffer lives until the
-    /// pool itself drops (which is at GpuDevice tear-down).
-    pub fn next_slot(&self) -> wgpu::Buffer {
+    /// Hand out the next 256-byte slot in round-robin order from the single
+    /// backing uniform buffer.
+    pub fn next_slot(&self) -> ParamsBinding {
         let idx = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % self.slots.len();
-        self.slots[idx].clone()
+            % self.slot_count;
+        ParamsBinding {
+            buffer: self.buffer.clone(),
+            offset: idx as u64 * PARAMS_POOL_SLOT_BYTES,
+            size: PARAMS_POOL_SLOT_BYTES,
+        }
     }
 
     /// Pool usage snapshot. Reads the atomic counter only (no
@@ -578,7 +625,7 @@ impl ParamsBufferPool {
     /// lifecycle precludes a `live_count` field).
     pub fn stats(&self) -> ParamsPoolStats {
         let total = self.next.load(std::sync::atomic::Ordering::Relaxed);
-        let slot_count = self.slots.len();
+        let slot_count = self.slot_count;
         ParamsPoolStats {
             total_acquired: total,
             wrap_count: total / slot_count,
@@ -617,6 +664,9 @@ pub struct GpuDevice {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub pipelines: Pipelines,
+    /// True when the device supports WGSL `subgroups` with fixed subgroup
+    /// size == 32 (NVIDIA/Apple/etc.), enabling warp-per-row decode matmuls.
+    pub use_subgroup_32: bool,
     pub params_pool: ParamsBufferPool,
     /// Device VRAM budget (Phase M). Detected through the Vulkan
     /// backend at startup (fallback: CORTEX_VRAM_TOTAL_MB, default
@@ -644,7 +694,13 @@ pub struct GpuDevice {
     /// loader's estimate of the model's GPU weights plus slack
     /// (`weights_heap_mb`); without a model, the smaller of 7 GB and
     /// half the budget. CORTEX_VRAM_HEAP_WEIGHTS_MB overrides.
+    /// Primary static weights slab (slab 0 of `weights_slabs`). New weight
+    /// allocations should go through [`Self::allocate_weight_static`] so
+    /// 14B–70B models exceeding `device.limits().max_buffer_size` span
+    /// multiple slabs transparently.
     pub weights_heap: Arc<::vram_heap::VramHeap>,
+    /// All static weight slabs (`>= 1` entry, each capped at `max_buffer_size`).
+    pub weights_slabs: Vec<Arc<::vram_heap::VramHeap>>,
     /// Host-visible readback heap. Use for staging buffers that
     /// receive `copy_buffer_to_buffer` destinations and then get
     /// host-mapped for read. Capture-staging buffers in retrieval
@@ -794,8 +850,21 @@ impl GpuDevice {
             tracing::info!("GPU timestamp queries NOT enabled on the device");
         }
 
-        let pipelines = Pipelines::compile(&device);
-        tracing::info!("compiled 37 GPU compute pipelines");
+        let use_subgroup_32 = if std::env::var("CORTEX_DISABLE_SUBGROUP").as_deref() == Ok("1") {
+            false
+        } else if dev_features.contains(wgpu::Features::SUBGROUP) {
+            Self::probe_subgroup_32(&device, &queue)
+        } else {
+            false
+        };
+        tracing::info!(
+            use_subgroup_32,
+            has_subgroup_feature = dev_features.contains(wgpu::Features::SUBGROUP),
+            "subgroup decode matmul selection",
+        );
+
+        let pipelines = Pipelines::compile(&device, use_subgroup_32);
+        tracing::info!(use_subgroup_32, "compiled GPU compute pipelines");
 
         let params_pool = ParamsBufferPool::new(&device);
         tracing::info!(
@@ -903,13 +972,40 @@ impl GpuDevice {
             heap_c_mb * 1024 * 1024,
             "cortex.transient.c",
         ).expect("vram-heap C construction failed");
-        let weights_heap = ::vram_heap::VramHeap::new_in_budget(
-            &device,
-            &vram_budget,
-            ::vram_heap::MemoryTier::DeviceLocal,
-            heap_weights_mb * 1024 * 1024,
-            "cortex.weights",
-        ).expect("vram-heap weights construction failed");
+        let max_slab_bytes = device.limits().max_buffer_size;
+        let total_weights_bytes = heap_weights_mb * 1024 * 1024;
+        let mut weights_slabs: Vec<Arc<::vram_heap::VramHeap>> = Vec::new();
+        let mut remaining_weights = total_weights_bytes;
+        let mut slab_idx = 0usize;
+        while remaining_weights > 0 {
+            let cap = remaining_weights.min(max_slab_bytes);
+            let label = if slab_idx == 0 {
+                "cortex.weights".to_string()
+            } else {
+                format!("cortex.weights.{slab_idx}")
+            };
+            weights_slabs.push(
+                ::vram_heap::VramHeap::new_in_budget(
+                    &device,
+                    &vram_budget,
+                    ::vram_heap::MemoryTier::DeviceLocal,
+                    cap,
+                    &label,
+                )
+                .expect("vram-heap weights construction failed"),
+            );
+            remaining_weights -= cap;
+            slab_idx += 1;
+        }
+        if weights_slabs.len() > 1 {
+            tracing::info!(
+                slabs = weights_slabs.len(),
+                max_slab_mb = max_slab_bytes >> 20,
+                total_weights_mb = heap_weights_mb,
+                "partitioned weights heap across multiple slabs to respect max_buffer_size",
+            );
+        }
+        let weights_heap = Arc::clone(&weights_slabs[0]);
         // HostReadback is host-visible system RAM, not device VRAM —
         // deliberately NOT budgeted.
         let host_readback_heap = ::vram_heap::VramHeap::new(
@@ -934,13 +1030,13 @@ impl GpuDevice {
         // their VRAM would form a cycle and never be freed (the parity
         // suite builds one `GpuDevice` per test and found exactly that).
         {
-            let heaps = [
+            let mut heaps = vec![
                 Arc::downgrade(&transient_heap_a),
                 Arc::downgrade(&transient_heap_b),
                 Arc::downgrade(&transient_heap_c),
-                Arc::downgrade(&weights_heap),
                 Arc::downgrade(&host_readback_heap),
             ];
+            heaps.extend(weights_slabs.iter().map(Arc::downgrade));
             let budget = Arc::downgrade(&vram_budget);
             device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
                 for heap in heaps.iter().filter_map(|w| w.upgrade()) {
@@ -979,10 +1075,121 @@ impl GpuDevice {
         }
 
         Some(Self {
-            device, queue, pipelines, params_pool, vram_budget,
-            transient_heap_a, transient_heap_b, transient_heap_c, weights_heap, host_readback_heap,
-            profile, device_lost,
+            device, queue, pipelines, use_subgroup_32, params_pool, vram_budget,
+            transient_heap_a, transient_heap_b, transient_heap_c, weights_heap, weights_slabs,
+            host_readback_heap, profile, device_lost,
         })
+    }
+
+    /// Allocate a static weight buffer across the pre-allocated weight slabs.
+    /// Automatically spills to subsequent slabs for 14B–70B models whose total
+    /// weight footprint exceeds `device.limits().max_buffer_size`.
+    pub fn allocate_weight_static(
+        &self,
+        size: u64,
+        align: u64,
+        label: &str,
+    ) -> Result<::vram_heap::VramAllocation, ::vram_heap::Error> {
+        let mut last_err = None;
+        for slab in &self.weights_slabs {
+            match slab.allocate_static(size, align, label) {
+                Ok(alloc) => return Ok(alloc),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.expect("weights_slabs is non-empty"))
+    }
+
+    /// Probe live subgroup geometry for `@workgroup_size(32, 4, 1)` on a
+    /// device with `Features::SUBGROUP`. Returns true iff `subgroup_size == 32`,
+    /// `subgroupAdd(1u) == 32` for `lid.y == 0`, and `subgroup_invocation_id == lid.x`.
+    fn probe_subgroup_32(device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        const PROBE_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(128)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+) {
+    let warp = lid.x >> 5u;
+    let lane = lid.x & 31u;
+    if (lid.x == 0u) {
+        out[0] = sg_size;
+    }
+    if (warp == 0u) {
+        let s = subgroupAdd(1u);
+        if (lane == 0u) {
+            out[1] = s;
+        }
+        if (sg_lane != lane) {
+            out[2] = 1u;
+        }
+    }
+}
+"#;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("subgroup_32_probe"),
+            source: wgpu::ShaderSource::Wgsl(PROBE_WGSL.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("subgroup_32_probe"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let storage = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("subgroup_32_probe.out"),
+                contents: &[0u8; 16],
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            },
+        );
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("subgroup_32_probe.staging"),
+            size: 16,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let layout = pipeline.get_bind_group_layout(0);
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: storage.as_entire_binding(),
+            }],
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("subgroup_32_probe"),
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("subgroup_32_probe"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&storage, 0, &staging, 0, 16);
+        queue.submit(Some(enc.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).ok(); });
+        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        if rx.recv().ok().and_then(|r| r.ok()).is_none() {
+            return false;
+        }
+        let view = slice.get_mapped_range();
+        let vals: &[u32] = bytemuck::cast_slice(&view);
+        let ok = vals[0] == 32 && vals[1] == 32 && vals[2] == 0;
+        drop(view);
+        staging.unmap();
+        ok
     }
 
     /// Create a bind group from a pipeline and a list of buffers.
@@ -1072,7 +1279,7 @@ impl GpuDevice {
     /// #7) — a second forward cannot interleave slot acquisitions with a
     /// still-in-flight one. (An earlier version of this comment claimed
     /// the cache-pool mutex provided that serialization; it never did.)
-    pub fn create_params_buffer<T: bytemuck::Pod>(&self, params: &T) -> wgpu::Buffer {
+    pub fn create_params_buffer<T: bytemuck::Pod>(&self, params: &T) -> ParamsBinding {
         let size = std::mem::size_of::<T>() as u64;
         assert!(
             size <= PARAMS_POOL_SLOT_BYTES,
@@ -1080,9 +1287,9 @@ impl GpuDevice {
              bump the constant or split the struct",
             size, PARAMS_POOL_SLOT_BYTES,
         );
-        let buf = self.params_pool.next_slot();
-        self.queue.write_buffer(&buf, 0, bytemuck::bytes_of(params));
-        buf
+        let binding = self.params_pool.next_slot();
+        self.queue.write_buffer(&binding.buffer, binding.offset, bytemuck::bytes_of(params));
+        binding
     }
 
     /// Create a storage buffer with initial data.
@@ -1134,11 +1341,12 @@ impl GpuDevice {
     /// gauges. Each `stats()` call holds the heap's internal lock for
     /// microseconds; safe to call from a periodic task.
     pub fn vram_heap_usage(&self) -> [(VramHeapId, u64); 5] {
+        let weights_used: u64 = self.weights_slabs.iter().map(|s| s.stats().used_payload).sum();
         [
             (VramHeapId::TransientA, self.transient_heap_a.stats().used_payload),
             (VramHeapId::TransientB, self.transient_heap_b.stats().used_payload),
             (VramHeapId::TransientC, self.transient_heap_c.stats().used_payload),
-            (VramHeapId::Weights, self.weights_heap.stats().used_payload),
+            (VramHeapId::Weights, weights_used),
             (VramHeapId::HostReadback, self.host_readback_heap.stats().used_payload),
         ]
     }
@@ -1207,7 +1415,7 @@ mod tests {
         let Ok(loaded) = crate::loader::load_model(&path) else { panic!("load failed") };
         let Some(gpu) = loaded.gpu.clone() else { return };
         let _engine = crate::layers::gpu_engine::GpuEngine::with_max_seq(loaded.model, gpu.clone(), 32768);
-        let used = gpu.weights_heap.stats().used_size;
+        let used: u64 = gpu.weights_slabs.iter().map(|s| s.stats().used_size).sum();
         eprintln!("weights heap: estimate {} MB, used {} MB", estimate >> 20, used >> 20);
         assert!(estimate >= used, "estimate {estimate} < used {used}");
         assert!(estimate <= used + used / 5 + 160 * 1024 * 1024, "estimate {estimate} far above used {used}");

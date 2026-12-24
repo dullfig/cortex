@@ -58,7 +58,7 @@ impl GpuFloatLinear {
         let packed = GpuDevice::pack_f16(tensor.data());
         let bytes = bytemuck::cast_slice(&packed);
 
-        let weight_buf = gpu.weights_heap.allocate_static(
+        let weight_buf = gpu.allocate_weight_static(
             bytes.len() as u64,
             ::vram_heap::STORAGE_BUFFER_OFFSET_ALIGNMENT_NVIDIA,
             "gpu_floatlinear.weights",
@@ -76,7 +76,7 @@ impl GpuFloatLinear {
     /// When `weights_heap` has no room (same as `from_float_tensor`).
     pub fn from_packed(gpu: Arc<GpuDevice>, packed: PackedWeights) -> Self {
         let bytes: &[u8] = bytemuck::cast_slice(&packed.words);
-        let weight_buf = gpu.weights_heap.allocate_static(
+        let weight_buf = gpu.allocate_weight_static(
             bytes.len() as u64,
             ::vram_heap::STORAGE_BUFFER_OFFSET_ALIGNMENT_NVIDIA,
             "gpu_floatlinear.weights.packed",
