@@ -13,9 +13,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use cortex::layers::kv_cache::ModelKvCache;
 use cortex::layers::model::TransformerModel;
-use cortex::layers::sampler::SamplerConfig;
+use cortex::layers::sampler::{Sampler, SamplerConfig};
 use cortex::{ModelConfig, Tokenizer};
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -133,20 +132,28 @@ pub enum LocalError {
 // CortexLocal — the in-process provider
 // ---------------------------------------------------------------------------
 
+enum LocalBackend {
+    #[cfg(feature = "gpu")]
+    Gpu {
+        engine: cortex::layers::gpu_engine::GpuEngine,
+        /// Serializes GPU forwards against shared transient lanes and
+        /// `ParamsBufferPool` so `CortexLocal` remains safe under concurrent callers.
+        gate: Mutex<()>,
+    },
+    Cpu(TransformerModel),
+}
+
 /// In-process cortex inference engine.
 ///
 /// Loads a GGUF model once, then serves completions directly — no HTTP, no
-/// serialization overhead. Designed to slot into AgentOS as a `LlmClient`
-/// variant alongside `OpenAiClient` and `AnthropicClient`.
+/// serialization overhead. Uses `GpuEngine` when a discrete GPU is available
+/// (falling back to CPU `TransformerModel` otherwise).
 pub struct CortexLocal {
-    model: TransformerModel,
+    backend: LocalBackend,
     tokenizer: Tokenizer,
-    #[allow(dead_code)] // used when persistent KV cache is wired
+    #[allow(dead_code)]
     config: ModelConfig,
     model_name: String,
-    #[allow(dead_code)]
-    cache: Mutex<ModelKvCache>,
-    #[allow(dead_code)]
     max_seq_len: usize,
     /// Structured output's token index, built on first use.
     token_index: std::sync::OnceLock<Result<Arc<cortex::structured::TokenIndex>, String>>,
@@ -164,16 +171,41 @@ impl CortexLocal {
             .clone()
             .unwrap_or_else(|| "cortex-local".to_string());
 
-        let cache = loaded.model.create_kv_cache(max_seq_len);
-
-        info!(model = %model_name, max_seq_len, "cortex-local ready");
+        #[cfg(feature = "gpu")]
+        let backend = match loaded.gpu {
+            Some(gpu) => {
+                let engine = cortex::layers::gpu_engine::GpuEngine::with_max_seq(
+                    loaded.model,
+                    gpu,
+                    max_seq_len,
+                );
+                info!(
+                    model = %model_name,
+                    max_seq_len,
+                    lm_head = ?engine.lm_head_format(),
+                    "cortex-local ready (GpuEngine)"
+                );
+                LocalBackend::Gpu {
+                    engine,
+                    gate: Mutex::new(()),
+                }
+            }
+            None => {
+                info!(model = %model_name, max_seq_len, "cortex-local ready (CPU)");
+                LocalBackend::Cpu(loaded.model)
+            }
+        };
+        #[cfg(not(feature = "gpu"))]
+        let backend = {
+            info!(model = %model_name, max_seq_len, "cortex-local ready (CPU)");
+            LocalBackend::Cpu(loaded.model)
+        };
 
         Ok(Self {
-            model: loaded.model,
+            backend,
             tokenizer: loaded.tokenizer,
             config: loaded.config,
             model_name,
-            cache: Mutex::new(cache),
             max_seq_len,
             token_index: std::sync::OnceLock::new(),
         })
@@ -231,6 +263,19 @@ impl CortexLocal {
         let seed = rand_seed();
         let max_tokens = req.max_tokens as usize;
 
+        if prompt_tokens.is_empty() {
+            return Err(LocalError::InvalidRequest("prompt produced no tokens".into()));
+        }
+        if prompt_tokens.len() > self.max_seq_len {
+            return Err(LocalError::InvalidRequest(format!(
+                "prompt length {} exceeds max_seq_len {}",
+                prompt_tokens.len(),
+                self.max_seq_len
+            )));
+        }
+        let room = self.max_seq_len - prompt_tokens.len();
+        let effective_max_tokens = max_tokens.min(room);
+
         let mut guide = match &structured {
             Some(root) => {
                 let index = self
@@ -239,36 +284,67 @@ impl CortexLocal {
                     .as_ref()
                     .map_err(|e| LocalError::InvalidRequest(format!("response_format is not available for this model: {e}")))?;
                 Some(
-                    Guide::json(Arc::clone(index), Arc::clone(root), max_tokens)
+                    Guide::json(Arc::clone(index), Arc::clone(root), effective_max_tokens)
                         .map_err(|e| LocalError::InvalidRequest(format!("response_format: {e}")))?,
                 )
             }
             None => None,
         };
-        let output_tokens = self.model.generate_with(
-            &prompt_tokens, max_tokens, sampler_config, seed, Some(eos),
-            |sampler, logits| match guide.as_mut() {
-                None => sampler.sample(logits),
-                Some(g) => {
-                    let step = g.mask_logits(logits);
-                    let t = sampler.sample(logits);
-                    // A token the guide rejects (a bug) ends the output.
-                    if g.accept(t, step).is_ok() { t } else { eos }
+
+        let generated_vec: Vec<u32> = if effective_max_tokens == 0 {
+            Vec::new()
+        } else {
+            match &self.backend {
+                #[cfg(feature = "gpu")]
+                LocalBackend::Gpu { engine, gate } => {
+                    let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+                    Self::generate_gpu(
+                        engine,
+                        &self.tokenizer,
+                        &prompt_tokens,
+                        effective_max_tokens,
+                        sampler_config,
+                        seed,
+                        &mut guide,
+                    )?
                 }
-            },
-        );
+                LocalBackend::Cpu(model) => {
+                    let output_tokens = model.generate_with(
+                        &prompt_tokens,
+                        effective_max_tokens,
+                        sampler_config,
+                        seed,
+                        Some(eos),
+                        |sampler, logits| match guide.as_mut() {
+                            None => sampler.sample(logits),
+                            Some(g) => {
+                                let step = g.mask_logits(logits);
+                                let t = sampler.sample(logits);
+                                // A token the guide rejects (a bug) ends the output.
+                                if g.accept(t, step).is_ok() { t } else { eos }
+                            }
+                        },
+                    );
+                    output_tokens[prompt_tokens.len()..].to_vec()
+                }
+            }
+        };
         let structured_report = guide.as_ref().map(|g| g.report(LOW_CONFIDENCE_THRESHOLD));
 
-        let generated = &output_tokens[prompt_tokens.len()..];
+        let generated = &generated_vec[..];
         let completion_len = generated.len() as u32;
         let text = self.tokenizer.decode(generated);
 
-        let (finish_reason, response_msg) = self.build_response_message(
+        let forced_trunc = guide.as_ref().is_some_and(|g| g.forced_tokens() > 0);
+        let (mut finish_reason, response_msg) = self.build_response_message(
             &text,
             completion_len,
-            req.max_tokens,
+            effective_max_tokens as u32,
             req.tools.is_some(),
         );
+        if forced_trunc && finish_reason == "stop" {
+            finish_reason = "length".to_string();
+        }
 
         Ok(ChatResponse {
             id: format!("cortex-{}", &uuid::Uuid::new_v4().to_string()[..12]),
@@ -304,6 +380,111 @@ impl CortexLocal {
     }
 
     // -- Internal helpers --
+
+    #[cfg(feature = "gpu")]
+    fn generate_gpu(
+        engine: &cortex::layers::gpu_engine::GpuEngine,
+        tokenizer: &Tokenizer,
+        prompt_tokens: &[u32],
+        max_tokens: usize,
+        sampler_config: SamplerConfig,
+        seed: u64,
+        guide: &mut Option<cortex::structured::Guide<cortex::structured::Matcher>>,
+    ) -> Result<Vec<u32>, LocalError> {
+        let eos = tokenizer.eos_token_id();
+        let is_stop = |tok: u32, guide_active: bool| -> bool {
+            if guide_active { tok == eos } else { tokenizer.is_stop_token(tok) }
+        };
+        let attn0 = engine.cpu().blocks()[0].attention();
+        let needed_seq = (prompt_tokens.len() + max_tokens).max(1);
+        let mut cache = cortex::layers::gpu_kv_cache::GpuKvCache::try_new(
+            Arc::clone(engine.gpu()),
+            engine.cpu().n_layers(),
+            attn0.n_kv_heads(),
+            attn0.head_dim(),
+            needed_seq,
+        )
+        .map_err(|e| LocalError::Inference(format!("VRAM exhausted allocating KV cache: {e}")))?;
+
+        let mut sampler = Sampler::new(sampler_config.clone(), seed);
+        let greedy_gpu = guide.is_none()
+            && (sampler_config.temperature <= 0.0 || sampler_config.top_k == 1)
+            && (sampler_config.repetition_penalty - 1.0).abs() < f32::EPSILON;
+
+        let sample_step = |sampler: &mut Sampler,
+                           guide: &mut Option<cortex::structured::Guide<cortex::structured::Matcher>>,
+                           logits: &mut [f32]| -> u32 {
+            match guide.as_mut() {
+                None => sampler.sample(logits),
+                Some(g) => {
+                    let step = g.mask_logits(logits);
+                    let t = sampler.sample(logits);
+                    if g.accept(t, step).is_ok() { t } else { eos }
+                }
+            }
+        };
+
+        // Chunked prefill of all but the final prompt token (no readback / sync).
+        let n = prompt_tokens.len();
+        if n > 1 {
+            let mut rest = &prompt_tokens[..n - 1];
+            while !rest.is_empty() {
+                let chunk = engine.safe_prefill_chunk_size(cache.seq_len()).min(rest.len());
+                engine.forward_full_gpu_with_cache_advance_only(&rest[..chunk], &mut cache);
+                rest = &rest[chunk..];
+            }
+        }
+        let last = &prompt_tokens[n - 1..];
+
+        let mut next_token = if greedy_gpu {
+            if let Some(tok) = engine.forward_full_gpu_with_cache_inject_argmax_greedy(last, &mut cache, &[]) {
+                tok
+            } else {
+                let mut logits = engine.forward_full_gpu_with_cache(last, &mut cache);
+                sample_step(&mut sampler, guide, &mut logits)
+            }
+        } else {
+            let mut logits = engine.forward_full_gpu_with_cache(last, &mut cache);
+            sample_step(&mut sampler, guide, &mut logits)
+        };
+
+        let mut out = Vec::new();
+        if !is_stop(next_token, guide.is_some()) {
+            out.push(next_token);
+            for _ in 1..max_tokens {
+                if cache.seq_len() >= cache.max_seq_len() {
+                    break;
+                }
+                next_token = if greedy_gpu {
+                    if let Some(tok) = engine.forward_full_gpu_with_cache_inject_argmax_greedy(
+                        &[next_token], &mut cache, &[],
+                    ) {
+                        tok
+                    } else {
+                        let mut logits = engine.forward_full_gpu_with_cache(&[next_token], &mut cache);
+                        sample_step(&mut sampler, guide, &mut logits)
+                    }
+                } else {
+                    let mut logits = engine.forward_full_gpu_with_cache(&[next_token], &mut cache);
+                    sample_step(&mut sampler, guide, &mut logits)
+                };
+                if is_stop(next_token, guide.is_some()) {
+                    break;
+                }
+                out.push(next_token);
+            }
+        }
+
+        // Release temporary KV cache and flush wgpu deferred destruction so
+        // rapid back-to-back calls do not outrun VRAM reclamation.
+        drop(cache);
+        let _ = engine.gpu().device.poll(cortex::wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+
+        Ok(out)
+    }
 
     fn apply_chat_template(
         &self,

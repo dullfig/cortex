@@ -135,6 +135,14 @@ pub(crate) struct GpuGate {
     waiting: AtomicU64,
 }
 
+struct WaitingGuard<'a>(&'a AtomicU64);
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl GpuGate {
     pub(crate) fn new() -> Self {
         Self { sem: Arc::new(tokio::sync::Semaphore::new(1)), waiting: AtomicU64::new(0) }
@@ -142,12 +150,16 @@ impl GpuGate {
 
     /// Wait for the GPU. The returned permit is owned so it can be moved
     /// into a `spawn_blocking` closure; it is released on drop.
+    /// Cancel-safe: if this future is dropped while queued (client disconnect
+    /// or `timeout_ms`), `WaitingGuard` still decrements `waiting`.
     pub(crate) async fn admit(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.waiting.fetch_add(1, Ordering::Relaxed);
-        let permit = self.sem.clone().acquire_owned().await
-            .expect("gpu_gate semaphore is never closed");
-        self.waiting.fetch_sub(1, Ordering::Relaxed);
-        permit
+        let _guard = WaitingGuard(&self.waiting);
+        self.sem
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("gpu_gate semaphore is never closed")
     }
 
     pub(crate) fn waiting(&self) -> u64 {
@@ -356,6 +368,21 @@ mod witness_tests {
         ).await.expect("second admit never completed").unwrap();
         assert_eq!(waiting_seen_inside, 0);
         assert_eq!(gate.waiting(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gpu_gate_waiting_decrements_when_waiter_is_cancelled() {
+        let gate = Arc::new(GpuGate::new());
+        let first = gate.admit().await;
+
+        let g2 = gate.clone();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            g2.admit(),
+        ).await;
+        assert!(res.is_err(), "queued admit should time out while permit is held");
+        assert_eq!(gate.waiting(), 0, "waiting gauge must not leak on cancel/timeout");
+        drop(first);
     }
 
     #[test]

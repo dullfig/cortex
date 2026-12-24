@@ -56,6 +56,26 @@ pub(crate) fn apply_chat_template(
     let mut owned: Vec<(String, String)> = Vec::with_capacity(messages.len() + 1);
     for msg in messages {
         let mut content = msg.content.clone().unwrap_or_default();
+        // Preserve assistant tool_calls in multi-turn conversations so the
+        // model sees what it previously called.
+        if msg.role == "assistant" {
+            if let Some(ref calls) = msg.tool_calls {
+                for call in calls {
+                    if !content.is_empty() {
+                        content.push('\n');
+                    }
+                    let args_val: serde_json::Value = serde_json::from_str(&call.function.arguments)
+                        .unwrap_or_else(|_| serde_json::Value::String(call.function.arguments.clone()));
+                    let obj = serde_json::json!({
+                        "tool_call": {
+                            "name": call.function.name,
+                            "arguments": args_val,
+                        }
+                    });
+                    content.push_str(&obj.to_string());
+                }
+            }
+        }
         // For tool result messages, include the tool_call_id context
         if msg.role == "tool" {
             if let Some(ref id) = msg.tool_call_id {
@@ -65,11 +85,20 @@ pub(crate) fn apply_chat_template(
         owned.push((msg.role.clone(), content));
     }
 
-    // If tools are provided, inject their definitions as a system turn so
-    // the model knows what's available. The tool JSON is client data.
+    // If tools are provided, merge their definitions into the leading system
+    // turn (or prepend one at index 0) to respect ChatML/Llama3 turn ordering.
     if let Some(tools) = tools {
         if !tools.is_empty() {
-            owned.push(("system".to_string(), tool_instructions(tools)));
+            let instr = tool_instructions(tools);
+            match owned.first_mut().filter(|(role, _)| role == "system") {
+                Some((_, sys)) => {
+                    if !sys.is_empty() {
+                        sys.push_str("\n\n");
+                    }
+                    sys.push_str(&instr);
+                }
+                None => owned.insert(0, ("system".to_string(), instr)),
+            }
         }
     }
 
@@ -217,28 +246,160 @@ pub(crate) fn sanitize_temperature(t: f32) -> Result<Option<f32>, ()> {
 }
 
 /// Build the request's `SamplerConfig`, or the 400 for a bad temperature.
+#[cfg(test)]
 pub(crate) fn sampler_config_for(
     temperature: f32,
 ) -> Result<SamplerConfig, (StatusCode, Json<serde_json::Value>)> {
-    match sanitize_temperature(temperature) {
-        Err(()) => Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": {
-                    "type": "invalid_temperature",
-                    "message": "temperature must be a finite number >= 0",
-                    "temperature": temperature.to_string(),
-                }
-            })),
-        )),
-        Ok(None) => Ok(SamplerConfig::greedy()),
-        Ok(Some(t)) => Ok(SamplerConfig {
+    sampler_config_with_params(temperature, None, None, None)
+}
+
+/// Build `SamplerConfig` from all OpenAI-compatible sampling fields on
+/// `ChatRequest` (`temperature`, `top_p`, `top_k`, `repetition_penalty`).
+pub(crate) fn sampler_config_with_params(
+    temperature: f32,
+    top_p: Option<f32>,
+    top_k: Option<usize>,
+    repetition_penalty: Option<f32>,
+) -> Result<SamplerConfig, (StatusCode, Json<serde_json::Value>)> {
+    let temp = sanitize_temperature(temperature).map_err(|()| (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "error": {
+                "type": "invalid_temperature",
+                "message": "temperature must be a finite number >= 0",
+                "temperature": temperature.to_string(),
+            }
+        })),
+    ))?;
+    let p = match top_p {
+        None => 0.95,
+        Some(v) if v.is_finite() && v > 0.0 && v <= 1.0 => v,
+        Some(v) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "invalid_top_p",
+                        "message": "top_p must be a finite number in (0, 1]",
+                        "top_p": v.to_string(),
+                    }
+                })),
+            ));
+        }
+    };
+    let k = match top_k {
+        None => 40,
+        Some(v) if v >= 1 => v,
+        Some(v) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "invalid_top_k",
+                        "message": "top_k must be >= 1",
+                        "top_k": v,
+                    }
+                })),
+            ));
+        }
+    };
+    let rep = match repetition_penalty {
+        None => 1.0,
+        Some(v) if v.is_finite() && v > 0.0 => v,
+        Some(v) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "invalid_repetition_penalty",
+                        "message": "repetition_penalty must be a finite number > 0",
+                        "repetition_penalty": v.to_string(),
+                    }
+                })),
+            ));
+        }
+    };
+    match temp {
+        None => Ok(SamplerConfig {
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            repetition_penalty: rep,
+            ..Default::default()
+        }),
+        Some(t) => Ok(SamplerConfig {
             temperature: t,
-            top_k: 40,
-            top_p: 0.95,
+            top_k: k,
+            top_p: p,
+            repetition_penalty: rep,
             ..Default::default()
         }),
     }
+}
+
+/// Validate caller-provided `stop` sequences (up to 16 non-empty strings,
+/// each <= 256 bytes).
+pub(crate) fn validate_stop_sequences(
+    stop: Option<StopParam>,
+) -> Result<Vec<String>, (StatusCode, Json<serde_json::Value>)> {
+    const MAX_STOPS: usize = 16;
+    const MAX_STOP_BYTES: usize = 256;
+    let Some(param) = stop else { return Ok(Vec::new()) };
+    let seqs = param.into_vec();
+    if seqs.len() > MAX_STOPS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "invalid_stop",
+                    "message": format!("at most {MAX_STOPS} stop sequences are supported"),
+                }
+            })),
+        ));
+    }
+    for s in &seqs {
+        if s.is_empty() || s.len() > MAX_STOP_BYTES {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "invalid_stop",
+                        "message": format!("each stop sequence must be 1..={MAX_STOP_BYTES} bytes"),
+                    }
+                })),
+            ));
+        }
+    }
+    Ok(seqs)
+}
+
+/// Byte offset of the earliest matching stop sequence in `text`, if any.
+pub(crate) fn find_earliest_stop(text: &str, stops: &[String]) -> Option<usize> {
+    stops.iter().filter_map(|s| text.find(s.as_str())).min()
+}
+
+/// Prefix of `s` leaving at least `holdback_bytes` bytes buffered at the tail
+/// (rounded down to a UTF-8 char boundary), so partial stop sequences are
+/// never flushed to a streaming client.
+pub(crate) fn safe_prefix_before_holdback(s: &str, holdback_bytes: usize) -> &str {
+    if holdback_bytes == 0 {
+        return s;
+    }
+    if s.len() <= holdback_bytes {
+        return "";
+    }
+    let mut cut = s.len() - holdback_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &s[..cut]
+}
+
+fn unix_timestamp_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Largest integer every JSON reader holds exactly (2^53 - 1): drawn seeds
@@ -581,29 +742,42 @@ pub(crate) fn cache_pool_full_err(
     )
 }
 
-/// Try to parse tool calls from generated text.
+/// Try to parse one or more tool calls from generated text.
 ///
-/// Looks for `{"tool_call": {"name": "...", "arguments": {...}}}` patterns.
+/// Scans balanced JSON objects for `{"tool_call": {"name": "...", "arguments": {...}}}`
+/// regardless of surrounding prose or JSON whitespace / pretty-printing.
 pub(crate) fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
-    // Try to find a tool_call JSON object in the output
-    if let Some(start) = text.find("{\"tool_call\"") {
+    let mut calls = Vec::new();
+    let mut offset = 0usize;
+    while offset < text.len() {
+        let Some(rel) = text[offset..].find('{') else { break };
+        let start = offset + rel;
         if let Some(obj) = extract_json_object(&text[start..]) {
+            let obj_len = obj.len();
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&obj) {
                 if let Some(tc) = parsed.get("tool_call") {
-                    let name = tc.get("name")?.as_str()?.to_string();
-                    let arguments = tc.get("arguments")
-                        .map(|a| serde_json::to_string(a).unwrap_or_default())
-                        .unwrap_or_default();
-                    return Some(vec![ToolCall {
-                        id: format!("call_{}", &uuid::Uuid::new_v4().to_string()[..8]),
-                        call_type: "function".to_string(),
-                        function: ToolCallFunction { name, arguments },
-                    }]);
+                    if let Some(name) = tc.get("name").and_then(|v| v.as_str()) {
+                        let arguments = tc
+                            .get("arguments")
+                            .map(|a| serde_json::to_string(a).unwrap_or_default())
+                            .unwrap_or_default();
+                        calls.push(ToolCall {
+                            id: format!("call_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+                            call_type: "function".to_string(),
+                            function: ToolCallFunction {
+                                name: name.to_string(),
+                                arguments,
+                            },
+                        });
+                        offset = start + obj_len;
+                        continue;
+                    }
                 }
             }
         }
+        offset = start + 1;
     }
-    None
+    if calls.is_empty() { None } else { Some(calls) }
 }
 
 /// Extract a balanced JSON object starting from the first `{`.
@@ -840,7 +1014,7 @@ pub(crate) fn lm_head_greedy_eligible(cfg: &SamplerConfig) -> bool {
         return false;
     }
     let greedy = cfg.temperature <= 0.0 || cfg.top_k == 1;
-    let no_rep_penalty = cfg.repetition_penalty <= 1.0;
+    let no_rep_penalty = (cfg.repetition_penalty - 1.0).abs() < 1e-6;
     greedy && no_rep_penalty
 }
 
@@ -859,6 +1033,7 @@ pub(crate) fn generate_stateless_gpu(
     sampler_config: SamplerConfig,
     seed: u64,
     eos: u32,
+    stop_tokens: &[u32],
     max_tokens: usize,
     max_seq_len: usize,
     steers: &[Arc<RegisteredShim>],
@@ -889,14 +1064,23 @@ pub(crate) fn generate_stateless_gpu(
     // prefill below on the last token — steer/greedy/projection code is
     // unchanged.
     let n = prompt_tokens.len();
-    if n == 0 || max_tokens == 0 {
+    // Clamp generation to remaining KV-cache room so stateless requests never
+    // panic on cache overflow when prompt + max_tokens > max_seq_len.
+    let effective_max = max_tokens.min(max_seq_len.saturating_sub(n));
+    if n == 0 || effective_max == 0 {
         return Ok((Vec::new(), None));
     }
+    // Flush deferred GPU buffer destruction when the temporary KV cache drops.
+    let _flush = cortex::layers::gpu_engine::PollFlush(engine);
     if n > 1 {
         let mut rest = &prompt_tokens[..n - 1];
         while !rest.is_empty() {
+            if should_stop() {
+                tracing::info!("stateless generation cancelled during prefill");
+                return Ok((Vec::new(), guide.as_ref().map(structured_report)));
+            }
             let chunk = engine.safe_prefill_chunk_size(cache.seq_len()).min(rest.len());
-            let _ = engine.forward_full_gpu_with_cache_inject_returning_hidden(
+            engine.forward_full_gpu_with_cache_inject_advance_only(
                 &rest[..chunk], &mut cache, inject_deltas,
             );
             rest = &rest[chunk..];
@@ -932,29 +1116,32 @@ pub(crate) fn generate_stateless_gpu(
             sampler.sample(&last_logits)
         }
     } else {
-        // Read hidden, project only the LAST token's slice through the
-        // LM head. The previous version called forward_full_gpu_with_cache_inject
-        // which runs finalize_logits on ALL n_tokens of prefill hidden
-        // — wasteful since only the last token feeds the sampler.
-        let prefill_hidden = engine.forward_full_gpu_with_cache_inject_returning_hidden(
+        // `prompt_tokens` is the final 1 token after chunked advance_only
+        // prefill; `forward_full_gpu_with_cache_inject` runs the resident
+        // GPU LM head in the same submit (falling back to CPU if absent).
+        let mut last_logits = engine.forward_full_gpu_with_cache_inject(
             prompt_tokens, &mut cache, inject_deltas,
         );
-        let last_off = (prompt_tokens.len() - 1) * embed_dim;
-        let last_slice = &prefill_hidden[last_off..last_off + embed_dim];
-        let mut last_logits = engine.cpu().finalize_logits(last_slice, 1);
         guided_sample(&mut sampler, &mut guide, &mut last_logits, eos)
     };
 
+    let is_stop = |tok: u32, guide_active: bool| -> bool {
+        if guide_active { tok == eos } else { stop_tokens.contains(&tok) }
+    };
+
     let mut out: Vec<u32> = Vec::new();
-    if next_token == eos {
+    if is_stop(next_token, guide.is_some()) {
         return Ok((out, guide.as_ref().map(structured_report)));
     }
     out.push(next_token);
 
-    for _ in 1..max_tokens {
+    for _ in 1..effective_max {
         // Review #24: stop at the step boundary once the client is gone.
         if should_stop() {
             tracing::info!(generated = out.len(), "generation cancelled: client disconnected");
+            break;
+        }
+        if cache.seq_len() >= cache.max_seq_len() {
             break;
         }
         test_hook_panic_after(out.len());
@@ -985,7 +1172,7 @@ pub(crate) fn generate_stateless_gpu(
             );
             guided_sample(&mut sampler, &mut guide, &mut logits, eos)
         };
-        if next_token == eos {
+        if is_stop(next_token, guide.is_some()) {
             break;
         }
         out.push(next_token);
@@ -1038,21 +1225,25 @@ pub(crate) async fn chat_completions(
     Json(req): Json<ChatRequest>,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     match request_deadline(req.timeout_ms)? {
-        None => chat_completions_inner(state, req).await,
-        Some(d) => match tokio::time::timeout(d, chat_completions_inner(state.clone(), req)).await {
-            Ok(r) => r,
-            Err(_) => {
-                state.metrics.record_timeout();
-                tracing::info!(timeout_ms = d.as_millis() as u64, "request timed out; generation stopped");
-                Err(request_timeout_err(d.as_millis()))
+        None => chat_completions_inner(state, req, None).await,
+        Some(d) => {
+            let deadline = Some(Instant::now() + d);
+            match tokio::time::timeout(d, chat_completions_inner(state.clone(), req, deadline)).await {
+                Ok(r) => r,
+                Err(_) => {
+                    state.metrics.record_timeout();
+                    tracing::info!(timeout_ms = d.as_millis() as u64, "request timed out; generation stopped");
+                    Err(request_timeout_err(d.as_millis()))
+                }
             }
-        },
+        }
     }
 }
 
 async fn chat_completions_inner(
     state: Arc<ServerState>,
     req: ChatRequest,
+    deadline: Option<Instant>,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     // Telemetry: stamp on entry, mark success at each Ok return path.
     // Drop records duration + endpoint counter regardless. Streaming
@@ -1080,10 +1271,57 @@ async fn chat_completions_inner(
     // Structured output: v1 constrains stateless chat without tools, shims,
     // cached shards or retrieve mode; other combinations are a clear 400.
     let structured = parse_response_format(&req.response_format)?;
+    // Validate sampling params, stop sequences, and feature gates BEFORE
+    // tokenizing or waiting on gpu_gate so bad 400 requests fail immediately.
+    let is_retrieve = req.mode.as_deref() == Some("retrieve");
+    let sampler_top_k = if is_retrieve { None } else { req.top_k };
+    let sampler_config = sampler_config_with_params(
+        req.temperature,
+        req.top_p,
+        sampler_top_k,
+        req.repetition_penalty,
+    )?;
+    let stop_sequences = validate_stop_sequences(req.stop.clone())?;
+
+    let uses_cache = req.cache_shards.as_ref().is_some_and(|v| !v.is_empty()) || req.cache_id.is_some();
+    if uses_cache && !state.cache_enabled {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "feature_disabled",
+                    "message": "cache_shards requires --enable-cache. This deployment is stateless only.",
+                }
+            })),
+        ));
+    }
+    if is_retrieve && !state.retrieve_enabled {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "feature_disabled",
+                    "message": "mode 'retrieve' requires --enable-retrieve. This deployment is generation only.",
+                }
+            })),
+        ));
+    }
+    if req.stream && (uses_cache || is_retrieve || req.tools.is_some()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "unsupported",
+                    "message": "stream=true currently supports stateless generate only \
+                                (no cache_shards / cache_id, no tools, not retrieve mode). \
+                                Cached + streaming is a planned follow-up.",
+                }
+            })),
+        ));
+    }
     if structured.is_some() {
-        let uses_cache = req.cache_shards.as_ref().is_some_and(|v| !v.is_empty()) || req.cache_id.is_some();
         if uses_cache
-            || req.mode.as_deref() == Some("retrieve")
+            || is_retrieve
             || req.tools.is_some()
             || !req.gate_shims.is_empty()
             || !req.steer_shims.is_empty()
@@ -1100,15 +1338,18 @@ async fn chat_completions_inner(
         (Some(_), Some(rf)) => with_structured_instruction(&req.messages, &structured_instruction(rf)),
         _ => req.messages.clone(),
     };
-    let prompt_tokens = apply_chat_template(
-        &messages,
-        req.tools.as_deref(),
-        &state.tokenizer,
-    );
+    let prompt_tokens = tokio::task::block_in_place(|| {
+        apply_chat_template(&messages, req.tools.as_deref(), &state.tokenizer)
+    });
     // Review #5: one check here covers stateless, streaming (dispatched
     // below with these tokens), gate/inject and the cached paths.
     check_prompt_len(prompt_tokens.len(), state.max_seq_len)?;
-    state.metrics.record_tokens(prompt_tokens.len() as u64, 0);
+    if is_retrieve {
+        check_prompt_len(
+            prompt_tokens.len(),
+            state.max_seq_len.min(state.engine.max_single_dispatch_tokens()),
+        )?;
+    }
 
     // Gate-phase dispatch (#6a). Per `project_cortex_v1_shim_api.md`, the
     // gate fires once after a prefill that *is* the work computing its
@@ -1217,6 +1458,9 @@ async fn chat_completions_inner(
             state.max_seq_len.min(state.engine.max_hidden_capture_tokens(0)),
         )?;
     }
+    // Count prompt tokens only after pre-GPU validations have succeeded so
+    // rejected 400/404 requests do not inflate prompt token metrics.
+    state.metrics.record_tokens(prompt_tokens.len() as u64, 0);
     // Review #7: one GPU region at a time. Everything below that touches the
     // engine — the shim prefill, retrieve trace forwards, cached / composed
     // / stateless generation — runs under this permit; every pool lock in
@@ -1275,8 +1519,11 @@ async fn chat_completions_inner(
         _telemetry.mark_success();
         return Ok(Json(serde_json::to_value(ChatResponse {
             id: format!("cortex-{}", &uuid::Uuid::new_v4().to_string()[..12]),
+            object: "chat.completion",
+            created: unix_timestamp_now(),
             model: state.model_name.clone(),
             choices: vec![Choice {
+                index: 0,
                 message: ChatMessage {
                     role: "assistant".to_string(),
                     content: Some(String::new()),
@@ -1288,6 +1535,7 @@ async fn chat_completions_inner(
             usage: Usage {
                 prompt_tokens: prompt_tokens.len() as u32,
                 completion_tokens: 0,
+                total_tokens: prompt_tokens.len() as u32,
             },
             metadata: Some(metadata),
             cortex: None,
@@ -1354,36 +1602,27 @@ async fn chat_completions_inner(
     }
 
     // Streaming dispatch. Stateless (no cache_shards / cache_id), no tools,
-    // not in retrieve mode — those combinations are explicit follow-ups.
+    // not in retrieve mode — validated up front before gpu_gate.
     if req.stream {
-        let stream_uses_cache = req.cache_shards.as_ref().map(|v| !v.is_empty()).unwrap_or(false)
-            || req.cache_id.is_some();
-        let mode_is_retrieve = req.mode.as_deref() == Some("retrieve");
-        if stream_uses_cache || mode_is_retrieve || req.tools.is_some() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": {
-                        "type": "unsupported",
-                        "message": "stream=true currently supports stateless generate only \
-                                    (no cache_shards / cache_id, no tools, not retrieve mode). \
-                                    Cached + streaming is a planned follow-up.",
-                    }
-                })),
-            ));
-        }
         // Review #24: the request timer travels with the stream; success is
         // marked when the stream finishes, not at handoff.
         return chat_completions_stream(
-            state, req, prompt_tokens, gate_metadata, active_steers, inject_deltas, gpu_permit, _telemetry,
-        ).await;
+            state,
+            req,
+            prompt_tokens,
+            sampler_config,
+            stop_sequences,
+            deadline,
+            gate_metadata,
+            active_steers,
+            inject_deltas,
+            gpu_permit,
+            _telemetry,
+        )
+        .await;
     }
 
     let prompt_len = prompt_tokens.len() as u32;
-
-    // Review #3: reject NaN/inf/negative (400) and floor tiny values so
-    // `logit / temperature` can never overflow into a NaN sampler panic.
-    let sampler_config = sampler_config_for(req.temperature)?;
 
     let eos = state.tokenizer.eos_token_id();
     let seed = req.seed.unwrap_or_else(|| rand_seed() & MAX_JSON_SAFE_SEED);
@@ -1401,52 +1640,17 @@ async fn chat_completions_inner(
         .or_else(|| req.cache_id.map(|id| vec![id]))
         .unwrap_or_default();
 
-    // Gate: if cache_shards provided but cache is not enabled, reject.
-    if !shards.is_empty() && !state.cache_enabled {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": {
-                    "type": "feature_disabled",
-                    "message": "cache_shards requires --enable-cache. This deployment is stateless only.",
-                }
-            })),
-        ));
-    }
-
     // ---------------------------------------------------------------
     // RETRIEVAL MODE: return top-K attention positions instead of
     // generating tokens. Uses forward_traced over composed shard
     // tokens + prompt tokens. Returns early with a RetrievalResponse.
     // ---------------------------------------------------------------
-    let is_retrieve = req.mode.as_deref() == Some("retrieve");
     // Review #26: the retrieve path drops per-forward captures and the
     // composition; flush wgpu's deferred-destroy queue when this handler
     // ends — including an early `?` return or an unwind, which the explicit
     // happy-path `poll_wait` it replaces never covered. The GPU permit was
     // taken above, so the flush runs while the gate is still held.
     let _flush = is_retrieve.then(|| cortex::layers::gpu_engine::PollFlush(&state.engine));
-
-    // Review #4: the traced retrieve forward is unchunked; bound the query
-    // by the wgpu dispatch limit here (400) — the engine asserts as backstop.
-    if is_retrieve {
-        check_prompt_len(
-            prompt_tokens.len(),
-            state.max_seq_len.min(state.engine.max_single_dispatch_tokens()),
-        )?;
-    }
-
-    if is_retrieve && !state.retrieve_enabled {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": {
-                    "type": "feature_disabled",
-                    "message": "mode 'retrieve' requires --enable-retrieve. This deployment is generation only.",
-                }
-            })),
-        ));
-    }
 
     if is_retrieve {
         if shards.is_empty() {
@@ -1867,7 +2071,7 @@ async fn chat_completions_inner(
             .collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
 
-        let top_k = req.top_k.min(ranked.len());
+        let top_k = req.top_k.unwrap_or_else(default_top_k).min(ranked.len());
         let hits: Vec<RetrievalHit> = ranked
             .iter()
             .filter_map(|&(pos, score)| {
@@ -2109,6 +2313,7 @@ async fn chat_completions_inner(
                 ));
             }
             // Review #6: a refused VRAM budget is a 503, not a panic.
+            let _composed_flush = cortex::layers::gpu_engine::PollFlush(&state.engine);
             let mut composed_cache = state
                 .engine
                 .try_create_gpu_kv_cache(state.max_seq_len)
@@ -2184,6 +2389,7 @@ async fn chat_completions_inner(
             let _permit = permit;
             generate_stateless_gpu(
                 &st.engine, &prompt, sampler_config, seed, eos,
+                st.tokenizer.stop_token_ids(),
                 max_tokens, st.max_seq_len, &steers, &injects, &stop, None,
             )
         })
@@ -2213,6 +2419,7 @@ async fn chat_completions_inner(
             let _permit = permit;
             generate_stateless_gpu(
                 &st.engine, &prompt, sampler_config, seed, eos,
+                st.tokenizer.stop_token_ids(),
                 max_tokens, st.max_seq_len, &[], &[], &stop, guide,
             )
         })
@@ -2224,7 +2431,17 @@ async fn chat_completions_inner(
         (generated, len)
     };
 
-    let text = state.tokenizer.decode(&generated_tokens);
+    let mut text = state.tokenizer.decode(&generated_tokens);
+    let stopped_by_seq = if !stop_sequences.is_empty() {
+        if let Some(pos) = find_earliest_stop(&text, &stop_sequences) {
+            text.truncate(pos);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
     // Determine finish reason and check for tool calls
     let finish_reason;
@@ -2240,7 +2457,15 @@ async fn chat_completions_inner(
             finish_reason = "tool_calls".to_string();
             response_msg.tool_calls = Some(tool_calls);
         } else {
-            finish_reason = if completion_len as usize >= effective_max_tokens {
+            let forced_trunc = structured_out
+                .as_ref()
+                .and_then(|v| v.pointer("/structured/forced_tokens"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) > 0;
+            let hit_ctx = prompt_len as usize + completion_len as usize >= state.max_seq_len;
+            finish_reason = if stopped_by_seq {
+                "stop".to_string()
+            } else if completion_len as usize >= effective_max_tokens || forced_trunc || hit_ctx {
                 "length".to_string()
             } else {
                 "stop".to_string()
@@ -2248,7 +2473,15 @@ async fn chat_completions_inner(
             response_msg.content = Some(text);
         }
     } else {
-        finish_reason = if completion_len as usize >= effective_max_tokens {
+        let forced_trunc = structured_out
+            .as_ref()
+            .and_then(|v| v.pointer("/structured/forced_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) > 0;
+        let hit_ctx = prompt_len as usize + completion_len as usize >= state.max_seq_len;
+        finish_reason = if stopped_by_seq {
+            "stop".to_string()
+        } else if completion_len as usize >= effective_max_tokens || forced_trunc || hit_ctx {
             "length".to_string()
         } else {
             "stop".to_string()
@@ -2258,14 +2491,18 @@ async fn chat_completions_inner(
 
     let response = ChatResponse {
         id: format!("cortex-{}", &uuid::Uuid::new_v4().to_string()[..12]),
+        object: "chat.completion",
+        created: unix_timestamp_now(),
         model: state.model_name.clone(),
         choices: vec![Choice {
+            index: 0,
             message: response_msg,
             finish_reason,
         }],
         usage: Usage {
             prompt_tokens: prompt_len,
             completion_tokens: completion_len,
+            total_tokens: prompt_len + completion_len,
         },
         metadata: gate_metadata,
         cortex: Some(cortex_extension(settings, structured_out)),
@@ -2296,10 +2533,14 @@ async fn chat_completions_inner(
 /// On client disconnect (channel send fails), generation aborts on the
 /// next token boundary and the spawned task exits cleanly. The temporary
 /// cache is dropped on task exit.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn chat_completions_stream(
     state: Arc<ServerState>,
     req: ChatRequest,
     prompt_tokens: Vec<u32>,
+    sampler_config: SamplerConfig,
+    stop_sequences: Vec<String>,
+    deadline: Option<Instant>,
     gate_metadata: Option<serde_json::Value>,
     active_steers: Vec<Arc<RegisteredShim>>,
     inject_deltas: Vec<Option<wgpu::Buffer>>,
@@ -2312,13 +2553,17 @@ pub(crate) async fn chat_completions_stream(
     // covers the stream, not the handoff.
     telemetry: metrics::RequestTimer,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
-    // Review #3: reject NaN/inf/negative (400) and floor tiny values so
-    // `logit / temperature` can never overflow into a NaN sampler panic.
-    let sampler_config = sampler_config_for(req.temperature)?;
     let eos = state.tokenizer.eos_token_id();
     let seed = req.seed.unwrap_or_else(|| rand_seed() & MAX_JSON_SAFE_SEED);
     let max_tokens = req.max_tokens as usize;
     let settings = settings_report(&state, &sampler_config, seed, max_tokens);
+    let send_timeout = std::time::Duration::from_secs(
+        std::env::var("CORTEX_STREAM_SEND_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&s| s >= 1)
+            .unwrap_or(30),
+    );
 
     let chunk_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let model_name = state.model_name.clone();
@@ -2359,8 +2604,10 @@ pub(crate) async fn chat_completions_stream(
     let structured = parse_response_format(&req.response_format)?;
     let budget = max_tokens.min(state.max_seq_len.saturating_sub(prompt_tokens.len()));
     let mut guide = structured.as_ref().map(|n| structured_guide(&state, n, budget)).transpose()?;
+    let rt_handle = tokio::runtime::Handle::current();
     let gen_handle = tokio::task::spawn_blocking(move || {
         let _gpu_permit = gpu_permit; // held until this task returns or unwinds
+        let _flush = cortex::layers::gpu_engine::PollFlush(&state_for_gen.engine);
         let mut telemetry = telemetry; // dropped here: records the stream's outcome
         let mut sampler = Sampler::new(sampler_config.clone(), seed);
         let embed_dim = state_for_gen.engine.embed_dim();
@@ -2370,6 +2617,24 @@ pub(crate) async fn chat_completions_stream(
         // the full hidden readback).
         let greedy_gpu = !has_steers && guide.is_none() && lm_head_greedy_eligible(&sampler_config);
 
+        // Send a message to the SSE channel with bounded backpressure AND
+        // `timeout_ms` enforcement so a stalled TCP reader can never hold
+        // `gpu_permit` indefinitely.
+        let send_bounded = |tx: &tokio::sync::mpsc::Sender<StreamMessage>, msg: StreamMessage| -> bool {
+            let wait = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return false;
+                    }
+                    send_timeout.min(rem)
+                }
+                None => send_timeout,
+            };
+            matches!(rt_handle.block_on(tokio::time::timeout(wait, tx.send(msg))), Ok(Ok(())))
+        };
+        let deadline_exceeded = || deadline.is_some_and(|dl| Instant::now() >= dl);
+
         // Review #4/#5: chunked, inject-aware prompt prefill (see
         // generate_stateless_gpu) — advance all but the last token in
         // chunker-sized pieces, then the 1-token prefill below runs on
@@ -2378,16 +2643,23 @@ pub(crate) async fn chat_completions_stream(
         if n > 1 {
             let mut rest = &prompt_tokens[..n - 1];
             while !rest.is_empty() {
-                // Review #24: a gone client stops the prefill at the next chunk.
-                if tx.is_closed() {
-                    tracing::info!("stream cancelled during prefill: client disconnected");
+                // Review #24: a gone or timed-out client stops the prefill at the next chunk.
+                if tx.is_closed() || deadline_exceeded() {
+                    if deadline_exceeded() {
+                        state_for_gen.metrics.record_timeout();
+                        let _ = rt_handle.block_on(tokio::time::timeout(
+                            std::time::Duration::from_millis(100),
+                            tx.send(StreamMessage::Error("request timeout_ms elapsed during prefill".into())),
+                        ));
+                    }
+                    tracing::info!("stream cancelled during prefill");
                     return;
                 }
                 let chunk = state_for_gen
                     .engine
                     .safe_prefill_chunk_size(cache.seq_len())
                     .min(rest.len());
-                let _ = state_for_gen.engine.forward_full_gpu_with_cache_inject_returning_hidden(
+                state_for_gen.engine.forward_full_gpu_with_cache_inject_advance_only(
                     &rest[..chunk], &mut cache, &inject_for_gen,
                 );
                 rest = &rest[chunk..];
@@ -2427,103 +2699,175 @@ pub(crate) async fn chat_completions_stream(
                 sampler.sample(&last_logits)
             }
         } else {
-            // Read hidden, only project the LAST token's slice through
-            // the LM head. The previous version called
-            // forward_full_gpu_with_cache_inject which runs
-            // finalize_logits on ALL n_tokens of prefill hidden — for
-            // a 1525-token prompt × 152k vocab × 2048 embed that's
-            // ~475B CPU ops (~30 seconds on this hardware), and the
-            // first-token sampler only ever reads the last vocab slot.
-            let prefill_hidden = state_for_gen.engine.forward_full_gpu_with_cache_inject_returning_hidden(
-                &prompt_tokens, &mut cache, &inject_for_gen,
+            // `prompt_tokens` is the final 1 token after chunked advance_only
+            // prefill; `forward_full_gpu_with_cache_inject` runs the resident
+            // GPU LM head in the same submit (falling back to CPU if absent).
+            let mut last_logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
+                prompt_tokens, &mut cache, &inject_for_gen,
             );
-            let last_off = (prompt_tokens.len() - 1) * embed_dim;
-            let last_slice = &prefill_hidden[last_off..last_off + embed_dim];
-            let mut last_logits = state_for_gen.engine.cpu().finalize_logits(last_slice, 1);
             guided_sample(&mut sampler, &mut guide, &mut last_logits, eos)
         };
 
         let mut generated: Vec<u32> = Vec::new();
         let mut emitted_text = String::new();
+        let holdback_bytes = stop_sequences
+            .iter()
+            .map(|s| s.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0);
+        let mut hit_stop_seq = false;
 
-        let push_delta = |generated: &Vec<u32>, emitted_text: &mut String,
-                          tx: &tokio::sync::mpsc::Sender<StreamMessage>| -> bool {
+        // Hold back trailing incomplete multi-byte UTF-8 sequences (`\u{FFFD}`)
+        // AND up to `max_stop_len - 1` bytes when `stop` sequences are active,
+        // flushing everything on `is_final = true`. Returns:
+        //  - `Ok(true)`  => hit a stop sequence (emitted prefix before stop)
+        //  - `Ok(false)` => continue streaming
+        //  - `Err(())`   => client disconnected or send backpressure timed out
+        let push_delta = |generated: &Vec<u32>,
+                          emitted_text: &mut String,
+                          tx: &tokio::sync::mpsc::Sender<StreamMessage>,
+                          is_final: bool|
+         -> Result<bool, ()> {
             let full = state_for_gen.tokenizer.decode(generated);
-            if full.len() > emitted_text.len() && full.starts_with(emitted_text.as_str()) {
-                let delta = full[emitted_text.len()..].to_string();
-                *emitted_text = full;
-                tx.blocking_send(StreamMessage::Delta(delta)).is_ok()
+            if !stop_sequences.is_empty() {
+                if let Some(pos) = find_earliest_stop(&full, &stop_sequences) {
+                    if pos > emitted_text.len() && full.starts_with(emitted_text.as_str()) {
+                        let delta = full[emitted_text.len()..pos].to_string();
+                        *emitted_text = full[..pos].to_string();
+                        if !send_bounded(tx, StreamMessage::Delta(delta)) {
+                            return Err(());
+                        }
+                    }
+                    return Ok(true);
+                }
+            }
+            let safe = if is_final {
+                full.as_str()
             } else {
-                // Decode shrank or diverged (rare; happens with some BPE
-                // edge cases when a new token reshapes earlier output).
-                // Reset baseline; don't emit a delta this round — but
-                // (review #24) still notice a gone client, so a run of
-                // non-emitting steps cannot hide a disconnect.
-                *emitted_text = full;
-                !tx.is_closed()
+                safe_prefix_before_holdback(full.trim_end_matches('\u{FFFD}'), holdback_bytes)
+            };
+            if safe.len() > emitted_text.len() && safe.starts_with(emitted_text.as_str()) {
+                let delta = safe[emitted_text.len()..].to_string();
+                *emitted_text = safe.to_string();
+                if !send_bounded(tx, StreamMessage::Delta(delta)) {
+                    return Err(());
+                }
+            } else if is_final && safe.len() > emitted_text.len() {
+                let delta = safe[emitted_text.len()..].to_string();
+                *emitted_text = safe.to_string();
+                if !send_bounded(tx, StreamMessage::Delta(delta)) {
+                    return Err(());
+                }
+            } else if tx.is_closed() {
+                return Err(());
+            }
+            Ok(false)
+        };
+
+        let is_stop = |tok: u32, guide_active: bool| -> bool {
+            if guide_active {
+                tok == eos
+            } else {
+                state_for_gen.tokenizer.is_stop_token(tok)
             }
         };
 
-        if next_token != eos {
+        let effective_max = budget;
+        if effective_max > 0 && !is_stop(next_token, guide.is_some()) {
             generated.push(next_token);
             // Record TTFT now: the first sampled token is about to land in
             // the stream channel. Even if the receiver hasn't read yet,
             // this is the GPU-side definition of "first token ready".
             state_for_gen.metrics.record_ttft(ttft_start.elapsed().as_secs_f64());
-            if !push_delta(&generated, &mut emitted_text, &tx) {
-                {
-                    tracing::info!(generated = generated.len(), "stream cancelled: client disconnected");
+            match push_delta(&generated, &mut emitted_text, &tx, false) {
+                Ok(true) => {
+                    hit_stop_seq = true;
+                }
+                Ok(false) => {}
+                Err(()) => {
+                    tracing::info!(generated = generated.len(), "stream cancelled: client disconnected or stalled");
                     state_for_gen.metrics.record_tokens(0, generated.len() as u64);
                     return;
                 }
             }
 
-            for _ in 1..max_tokens {
-                test_hook_panic_after(generated.len());
-                next_token = if has_steers {
-                    let mut hidden = state_for_gen.engine.forward_full_gpu_with_cache_inject_returning_hidden(
-                        &[next_token], &mut cache, &inject_for_gen,
-                    );
-                    apply_steers_inplace(&steers_for_gen, &mut hidden);
-                    let logits = state_for_gen.engine.cpu().finalize_logits(&hidden, 1);
-                    sampler.sample(&logits)
-                } else if greedy_gpu {
-                    if let Some(tok) = state_for_gen.engine.forward_full_gpu_with_cache_inject_argmax_greedy(
-                        &[next_token], &mut cache, &inject_for_gen,
-                    ) {
-                        tok
-                    } else {
-                        let logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
+            if !hit_stop_seq {
+                for _ in 1..effective_max {
+                    if deadline_exceeded() {
+                        state_for_gen.metrics.record_timeout();
+                        state_for_gen.metrics.record_tokens(0, generated.len() as u64);
+                        let _ = rt_handle.block_on(tokio::time::timeout(
+                            std::time::Duration::from_millis(100),
+                            tx.send(StreamMessage::Error("request timeout_ms elapsed".into())),
+                        ));
+                        tracing::info!(generated = generated.len(), "stream timed out");
+                        return;
+                    }
+                    if cache.seq_len() >= cache.max_seq_len() {
+                        break;
+                    }
+                    test_hook_panic_after(generated.len());
+                    next_token = if has_steers {
+                        let mut hidden = state_for_gen.engine.forward_full_gpu_with_cache_inject_returning_hidden(
                             &[next_token], &mut cache, &inject_for_gen,
                         );
+                        apply_steers_inplace(&steers_for_gen, &mut hidden);
+                        let logits = state_for_gen.engine.cpu().finalize_logits(&hidden, 1);
                         sampler.sample(&logits)
+                    } else if greedy_gpu {
+                        if let Some(tok) = state_for_gen.engine.forward_full_gpu_with_cache_inject_argmax_greedy(
+                            &[next_token], &mut cache, &inject_for_gen,
+                        ) {
+                            tok
+                        } else {
+                            let logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
+                                &[next_token], &mut cache, &inject_for_gen,
+                            );
+                            sampler.sample(&logits)
+                        }
+                    } else {
+                        let mut logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
+                            &[next_token], &mut cache, &inject_for_gen,
+                        );
+                        guided_sample(&mut sampler, &mut guide, &mut logits, eos)
+                    };
+                    if is_stop(next_token, guide.is_some()) {
+                        break;
                     }
-                } else {
-                    let mut logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
-                        &[next_token], &mut cache, &inject_for_gen,
-                    );
-                    guided_sample(&mut sampler, &mut guide, &mut logits, eos)
-                };
-                if next_token == eos {
-                    break;
+                    generated.push(next_token);
+                    match push_delta(&generated, &mut emitted_text, &tx, false) {
+                        Ok(true) => {
+                            hit_stop_seq = true;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(()) => {
+                            tracing::info!(generated = generated.len(), "stream cancelled: client disconnected or stalled");
+                            state_for_gen.metrics.record_tokens(0, generated.len() as u64);
+                            return;
+                        }
+                    }
                 }
-                generated.push(next_token);
-                if !push_delta(&generated, &mut emitted_text, &tx) {
-                    {
-                    tracing::info!(generated = generated.len(), "stream cancelled: client disconnected");
-                    state_for_gen.metrics.record_tokens(0, generated.len() as u64);
-                    return;
-                }
-                }
+            }
+            if !hit_stop_seq {
+                // Flush any trailing held-back bytes at stream end.
+                let _ = push_delta(&generated, &mut emitted_text, &tx, true);
             }
         }
 
-        let finish = if generated.len() >= max_tokens { "length" } else { "stop" };
+        let forced_trunc = guide.as_ref().is_some_and(|g| g.forced_tokens() > 0);
+        let finish = if hit_stop_seq {
+            "stop"
+        } else if generated.len() >= effective_max || forced_trunc {
+            "length"
+        } else {
+            "stop"
+        };
         state_for_gen.metrics.record_tokens(0, generated.len() as u64);
         telemetry.mark_success();
         let report = Some(cortex_extension(settings, guide.as_ref().map(structured_report)));
-        let _ = tx.blocking_send(StreamMessage::Finish(finish.to_string(), report));
-        // Cache dropped on scope exit.
+        let _ = send_bounded(&tx, StreamMessage::Finish(finish.to_string(), report));
+        // Cache dropped on scope exit (flushed by `_flush`).
     });
     // Review #24: a panic in the generation task used to end the stream
     // with a bare `[DONE]`, indistinguishable from an empty completion.
@@ -3164,6 +3508,36 @@ mod tests {
         assert_eq!((e.1).0["error"]["index"], 1);
         assert_eq!(cache_pool_full_err(3, 3).0, StatusCode::INSUFFICIENT_STORAGE);
         assert_eq!(vram_exhausted_err("budget exceeded").0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn sampler_params_stop_sequences_and_tool_parsing() {
+        let cfg = sampler_config_with_params(0.8, Some(0.9), Some(20), Some(1.15)).unwrap();
+        assert!((cfg.temperature - 0.8).abs() < 1e-6);
+        assert!((cfg.top_p - 0.9).abs() < 1e-6);
+        assert_eq!(cfg.top_k, 20);
+        assert!((cfg.repetition_penalty - 1.15).abs() < 1e-6);
+        assert!(!lm_head_greedy_eligible(&SamplerConfig {
+            temperature: 0.0,
+            repetition_penalty: 1.1,
+            ..Default::default()
+        }));
+        assert!(sampler_config_with_params(0.7, Some(0.0), None, None).is_err());
+        assert!(sampler_config_with_params(0.7, Some(1.5), None, None).is_err());
+        assert!(sampler_config_with_params(0.7, None, Some(0), None).is_err());
+        assert!(sampler_config_with_params(0.7, None, None, Some(0.0)).is_err());
+
+        let stops = validate_stop_sequences(Some(StopParam::Multiple(vec!["###".into(), "\n\n".into()]))).unwrap();
+        assert_eq!(find_earliest_stop("hello\n\nworld###", &stops), Some(5));
+        assert_eq!(safe_prefix_before_holdback("hello😀", 2), "hello");
+        assert!(validate_stop_sequences(Some(StopParam::Single(String::new()))).is_err());
+
+        // Pretty-printed + multiple tool calls parsed reliably.
+        let reply = "Sure!\n{\n  \"tool_call\": { \"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"} }\n}\n{\n  \"tool_call\": {\"name\": \"get_time\", \"arguments\": {}}\n}";
+        let calls = parse_tool_calls(reply).expect("should parse both tool calls");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(calls[1].function.name, "get_time");
     }
 }
 

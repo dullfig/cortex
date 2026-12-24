@@ -42,6 +42,23 @@ use crate::cache::*;
 /// # Errors
 /// Malformed JSON is a `400`, a field of the wrong type a `422`, both
 /// before any generation. Unknown fields are ignored.
+/// OpenAI-compatible `stop` field: either a single stop string or an array.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum StopParam {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl StopParam {
+    pub(crate) fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::Single(s) => vec![s],
+            Self::Multiple(v) => v,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
     #[allow(dead_code)]
@@ -51,6 +68,16 @@ pub struct ChatRequest {
     pub(crate) max_tokens: u32,
     #[serde(default = "default_temperature")]
     pub(crate) temperature: f32,
+    /// Nucleus sampling threshold in `(0.0, 1.0]`. Defaults to `0.95` when
+    /// sampling (`temperature > 0`).
+    #[serde(default)]
+    pub(crate) top_p: Option<f32>,
+    /// Repetition penalty (`>= 1.0`, default `1.0` = disabled).
+    #[serde(default)]
+    pub(crate) repetition_penalty: Option<f32>,
+    /// Up to 16 sequences where generation stops and output is truncated.
+    #[serde(default)]
+    pub(crate) stop: Option<StopParam>,
     /// Sampling seed. With the same model, prompt, settings and seed, a
     /// reply is reproducible. Absent: a fresh seed is drawn; either way
     /// the seed used is echoed in `cortex.settings`. Irrelevant at
@@ -93,10 +120,11 @@ pub struct ChatRequest {
     #[allow(dead_code)]
     pub(crate) mode: Option<String>,
 
-    /// For mode: "retrieve" — number of top-scoring positions to return.
-    #[serde(default = "default_top_k")]
-    #[allow(dead_code)]
-    pub(crate) top_k: usize,
+    /// For `mode: "retrieve"`, number of top-scoring positions to return
+    /// (default `10`). For generation (`temperature > 0`), top-k sampling
+    /// cutoff (default `40`).
+    #[serde(default)]
+    pub(crate) top_k: Option<usize>,
 
     /// OpenAI-compatible streaming flag. When true, the response is an
     /// SSE stream of `chat.completion.chunk` events terminated by a
@@ -232,6 +260,8 @@ pub struct ToolCallFunction {
 #[derive(Serialize)]
 pub struct ChatResponse {
     pub(crate) id: String,
+    pub(crate) object: &'static str,
+    pub(crate) created: u64,
     pub(crate) model: String,
     pub(crate) choices: Vec<Choice>,
     pub(crate) usage: Usage,
@@ -255,14 +285,15 @@ pub struct ChatResponse {
 /// Not applicable.
 ///
 /// # Returns
-/// `message` (a [`ChatMessage`]) and `finish_reason`: `"stop"` (the model
-/// finished) or `"length"` (`max_tokens` was reached; under
+/// `index`, `message` (a [`ChatMessage`]) and `finish_reason`: `"stop"` (the
+/// model finished) or `"length"` (`max_tokens` was reached; under
 /// `response_format` the JSON is still complete).
 ///
 /// # Errors
 /// None of its own.
 #[derive(Serialize)]
 pub struct Choice {
+    pub(crate) index: u32,
     pub(crate) message: ChatMessage,
     pub(crate) finish_reason: String,
 }
@@ -273,7 +304,7 @@ pub struct Choice {
 /// Not applicable.
 ///
 /// # Returns
-/// `prompt_tokens` and `completion_tokens`.
+/// `prompt_tokens`, `completion_tokens`, and `total_tokens`.
 ///
 /// # Errors
 /// None of its own.
@@ -281,6 +312,7 @@ pub struct Choice {
 pub struct Usage {
     pub(crate) prompt_tokens: u32,
     pub(crate) completion_tokens: u32,
+    pub(crate) total_tokens: u32,
 }
 
 /// Reply of `GET /v1/models`.
