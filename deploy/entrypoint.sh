@@ -42,6 +42,9 @@ fi
 args=(--model "$MODEL"
       --port "${CORTEX_PORT:-8100}"
       --bind "${CORTEX_BIND:-0.0.0.0}"
+      # Caddy in front terminates TLS and checks the bearer key (Phase Q);
+      # without this cortex-server refuses a non-loopback bind.
+      --behind-proxy
       --max-seq-len "${CORTEX_MAX_SEQ:-4096}")
 
 is_on() { case "${1:-}" in 1|true|TRUE|yes|on) return 0;; *) return 1;; esac; }

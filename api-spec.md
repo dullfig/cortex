@@ -471,6 +471,25 @@ Outside this guarantee, all off by default and outside the stable API:
   covered: leave `RUST_LOG` at its default (`info`) or limit `trace` to
   `cortex` and `cortex_server`.
 
+### Auth and TLS
+
+Flags on `cortex-server`:
+
+| Flag | Effect |
+|---|---|
+| `--bind` | Default `127.0.0.1` (this machine only). |
+| `--api-key-file <path>` | Every endpoint requires `Authorization: Bearer <key>`; otherwise `401 unauthorized`. The key is the file's content, trimmed; at least 16 characters, no spaces. Compared in constant time. |
+| `--tls-cert <pem>` + `--tls-key <pem>` | The server speaks HTTPS only (TLS 1.2/1.3, rustls). Any PEM certificate works, e.g. one from the domain CA. |
+| `--behind-proxy` | A proxy in front terminates TLS and checks auth (the Docker deploy's Caddy). |
+
+**Startup rule:** a bind that is not loopback must have both TLS and a
+key, unless `--behind-proxy` is given; otherwise the server refuses to
+start and names what is missing. Content never crosses the network
+unprotected by accident.
+
+With a key set, the built-in `/chat` page cannot authenticate (it sends no
+token); use it on a loopback server without a key.
+
 ### `GET /health`
 
 For cloud-expert to poll during provisioning.
