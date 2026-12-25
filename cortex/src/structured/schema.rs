@@ -12,6 +12,11 @@ use serde_json::Value;
 pub const MAX_SCHEMA_DEPTH: usize = 32;
 /// Maximum number of `enum` / `const` alternatives at one node.
 pub const MAX_ENUM: usize = 1024;
+/// Maximum length in bytes of the shortest valid value of any node in a
+/// schema. The guide builds these values to close the output, so without
+/// a bound a tiny request (`minItems: 4000000000`) could force an
+/// allocation that aborts the process.
+pub const MAX_SHORTEST_VALUE: usize = 64 * 1024;
 
 /// Why a schema was rejected. `Display` names the keyword or problem, so a
 /// server can return it in a 400.
@@ -25,6 +30,8 @@ pub enum SchemaError {
     Invalid { at: String, reason: &'static str },
     #[error("schema nests deeper than {MAX_SCHEMA_DEPTH} levels")]
     TooDeep,
+    #[error("the shortest value valid at `{at}` is longer than {MAX_SHORTEST_VALUE} bytes")]
+    TooLarge { at: String },
 }
 
 /// One node of a compiled schema.
@@ -74,7 +81,29 @@ const ANNOTATIONS: &[&str] = &[
 /// [`SchemaError`] naming the unsupported keyword or invalid part. A
 /// schema cortex cannot enforce is rejected, not loosened.
 pub fn compile(schema: &Value) -> Result<Node, SchemaError> {
-    compile_at(schema, "#", 0)
+    let node = compile_at(schema, "#", 0)?;
+    check_sizes(&node, "#")?;
+    Ok(node)
+}
+
+/// Every node, not just the root: the guide may build the shortest value
+/// of any node it reaches (an optional property, a non-shortest `anyOf`
+/// branch), and a small root can hide a huge alternative.
+fn check_sizes(node: &Node, at: &str) -> Result<(), SchemaError> {
+    if super::matcher::shortest_len(node) > MAX_SHORTEST_VALUE {
+        return Err(SchemaError::TooLarge { at: at.to_string() });
+    }
+    match node {
+        Node::Object { props } => props.iter().try_for_each(|p| {
+            // key_tail is the escaped key plus its closing quote
+            let key = String::from_utf8_lossy(&p.key_tail[..p.key_tail.len().saturating_sub(1)]);
+            check_sizes(&p.node, &format!("{at}/properties/{key}"))
+        }),
+        Node::FreeObject { values } => check_sizes(values, &format!("{at}/additionalProperties")),
+        Node::Array { items, .. } => check_sizes(items, &format!("{at}/items")),
+        Node::AnyOf(alts) => alts.iter().enumerate().try_for_each(|(i, a)| check_sizes(a, &format!("{at}/anyOf/{i}"))),
+        _ => Ok(()),
+    }
 }
 
 /// The schema for OpenAI's `{"type": "json_object"}`: any JSON object.
@@ -246,12 +275,15 @@ fn compile_object(obj: &serde_json::Map<String, Value>, at: &str, depth: usize) 
                     return Err(invalid(at, "`required` names a property that is not in `properties`"));
                 }
             }
+            // A set, so many properties times many `required` entries stays
+            // linear (a Vec lookup per property was quadratic).
+            let required_set: std::collections::HashSet<&str> = required.iter().copied().collect();
             let mut out = Vec::with_capacity(props.len());
             for (name, sub) in props {
                 let node = Arc::new(compile_at(sub, &format!("{at}/properties/{name}"), depth + 1)?);
                 let mut key_tail = serde_json::to_string(name).expect("a string serializes").into_bytes();
                 key_tail.remove(0); // drop the opening quote; keep the closing one
-                out.push(Prop { key_tail: key_tail.into(), node, required: required.contains(&name.as_str()) });
+                out.push(Prop { key_tail: key_tail.into(), node, required: required_set.contains(name.as_str()) });
             }
             Ok(Node::Object { props: out })
         }

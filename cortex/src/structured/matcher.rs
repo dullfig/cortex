@@ -687,6 +687,38 @@ pub fn shortest_value(node: &Node) -> Vec<u8> {
     }
 }
 
+/// `shortest_value(node).len()`, computed without building the bytes
+/// (saturating). The schema compiler bounds every node with this, so a
+/// request cannot make `shortest_value` allocate an unbounded buffer
+/// (e.g. `minItems: 4000000000`, or nested `minItems` multiplying).
+pub fn shortest_len(node: &Node) -> usize {
+    match node {
+        Node::Any | Node::Number { .. } => 1,
+        Node::Object { props } => {
+            let (n, sum) = props
+                .iter()
+                .filter(|p| p.required)
+                // `"` + key_tail + `:` + value
+                .fold((0usize, 0usize), |(n, s), p| {
+                    (n + 1, s.saturating_add(p.key_tail.len() + 2).saturating_add(shortest_len(&p.node)))
+                });
+            // `{` + `}` + commas between properties
+            sum.saturating_add(2).saturating_add(n.saturating_sub(1))
+        }
+        Node::FreeObject { .. } => 2,
+        Node::Array { items, min, .. } => {
+            let item = shortest_len(items);
+            // `[` + `]` + min items + commas between them
+            item.saturating_mul(*min).saturating_add(min.saturating_sub(1)).saturating_add(2)
+        }
+        Node::String { .. } => 2,
+        Node::Boolean => 4,
+        Node::Null => 4,
+        Node::Literals(c) => c.iter().map(|c| c.len()).min().unwrap_or(0),
+        Node::AnyOf(alts) => alts.iter().map(|a| shortest_len(a)).min().unwrap_or(0),
+    }
+}
+
 /// `"key":value` with the shortest value.
 fn push_prop(v: &mut Vec<u8>, p: &Prop) {
     v.push(b'"');
@@ -906,11 +938,13 @@ impl Matcher {
 /// shortest completion (sums along nesting chains so multi-byte tokens
 /// opening nested containers cannot bypass the endgame check).
 pub fn max_shortest_value(node: &Node) -> usize {
-    let own = shortest_value(node).len();
+    let own = shortest_len(node);
     let child = match node {
-        Node::Object { props } => props.iter().map(|p| max_shortest_value(&p.node) + p.key_tail.len() + 3).max().unwrap_or(0),
-        Node::FreeObject { values } => max_shortest_value(values) + 4,
-        Node::Array { items, .. } => max_shortest_value(items) + 1,
+        Node::Object { props } => {
+            props.iter().map(|p| max_shortest_value(&p.node).saturating_add(p.key_tail.len() + 3)).max().unwrap_or(0)
+        }
+        Node::FreeObject { values } => max_shortest_value(values).saturating_add(4),
+        Node::Array { items, .. } => max_shortest_value(items).saturating_add(1),
         Node::AnyOf(alts) => alts.iter().map(|a| max_shortest_value(a)).max().unwrap_or(0),
         _ => 0,
     };

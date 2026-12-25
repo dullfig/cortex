@@ -807,3 +807,45 @@ fn in_memory_guide_scores_one_byte_literals_colon_tokens_and_ignores_ws() {
     assert!(vc.contains_key("/c"), "split literal `/c` must be scored: {vc:?}");
     assert!((vc["/c"] - 0.5).abs() < 0.05, "final byte `2` (50/50) must be scored, not masked by ws: {}", vc["/c"]);
 }
+
+// Audit 2026-12-25 (auditor-claude, HIGH): a ~200-byte schema made the
+// guide build a multi-gigabyte shortest value and abort the process.
+#[test]
+fn huge_min_items_is_rejected_not_allocated() {
+    let huge = json!({"type": "array", "items": {"type": "integer"}, "minItems": 4_000_000_000u64});
+    assert!(matches!(compile(&huge), Err(SchemaError::TooLarge { .. })));
+
+    // Nested minItems multiply: 1000 x 1000 x "0," is ~2 MB.
+    let nested = json!({"type": "array", "minItems": 1000,
+        "items": {"type": "array", "minItems": 1000, "items": {"type": "integer"}}});
+    assert!(matches!(compile(&nested), Err(SchemaError::TooLarge { .. })));
+
+    // A small root must not hide a huge branch the guide can still reach.
+    let hidden_any_of = json!({"anyOf": [{"type": "null"}, huge]});
+    assert!(matches!(compile(&hidden_any_of), Err(SchemaError::TooLarge { at }) if at == "#/anyOf/1"));
+    let hidden_type_list = json!({"type": ["array", "null"], "items": {"type": "integer"}, "minItems": 4_000_000_000u64});
+    assert!(matches!(compile(&hidden_type_list), Err(SchemaError::TooLarge { .. })));
+    let hidden_optional = json!({"type": "object", "properties": {"big": huge}});
+    assert!(matches!(compile(&hidden_optional), Err(SchemaError::TooLarge { at }) if at == "#/properties/big"));
+
+    // Reasonable sizes still compile.
+    let ok = json!({"type": "array", "items": {"type": "integer"}, "minItems": 1000});
+    assert!(compile(&ok).is_ok());
+}
+
+#[test]
+fn shortest_len_matches_shortest_value() {
+    let schemas = [
+        traveler_schema(),
+        json!({"type": "array", "items": {"type": "boolean"}, "minItems": 3}),
+        json!({"type": "array", "items": {"type": "array", "items": {"enum": ["ab", 7]}, "minItems": 2}, "minItems": 2}),
+        json!({"type": "object", "properties": {"a": {"type": "null"}, "b\"q": {"type": "string"}}, "required": ["a", "b\"q"]}),
+        json!({"anyOf": [{"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}, {"type": "boolean"}]}),
+        json!({"type": "object", "additionalProperties": {"type": "integer"}}),
+        json!({"type": "array", "minItems": 0}),
+    ];
+    for s in &schemas {
+        let node = compile(s).unwrap();
+        assert_eq!(matcher::shortest_len(&node), matcher::shortest_value(&node).len(), "schema {s}");
+    }
+}
