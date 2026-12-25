@@ -55,9 +55,12 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
         if (tid < s) {
             let a_max = wg_max[tid];
             let b_max = wg_max[tid + s];
-            if (b_max >= a_max) {
+            let a_idx = wg_idx[tid];
+            let b_idx = wg_idx[tid + s];
+            // Last-wins tie-breaking (matching Rust Iterator::max_by).
+            if (b_max > a_max || (b_max == a_max && b_idx > a_idx)) {
                 wg_max[tid] = b_max;
-                wg_idx[tid] = wg_idx[tid + s];
+                wg_idx[tid] = b_idx;
             }
         }
         workgroupBarrier();

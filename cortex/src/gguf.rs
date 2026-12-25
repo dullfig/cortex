@@ -238,6 +238,17 @@ impl MetadataValue {
         }
     }
 
+    /// Any numeric metadata variant (`F32`, `F64`, or integer) widened/converted
+    /// to `f32`. Some GGUF converters (e.g. Mistral 3 Tekken) emit zero-filled
+    /// `tokenizer.ggml.scores` arrays as `I32` instead of `F32`.
+    pub fn as_number_f32(&self) -> Option<f32> {
+        match self {
+            MetadataValue::F32(v) => Some(*v),
+            MetadataValue::F64(v) => Some(*v as f32),
+            other => other.as_int().map(|n| n as f32),
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             MetadataValue::String(s) => Some(s.as_str()),
@@ -319,6 +330,14 @@ pub struct ModelConfig {
     /// (`loader::rope_layout_for`); the scaling method is not implemented
     /// and is surfaced as a warning by the loader.
     pub rope_scaling: Option<String>,
+    /// RoPE scaling factor (`{arch}.rope.scaling.factor`, e.g. 16.0 for Ministral-3 YaRN).
+    pub rope_scaling_factor: Option<f32>,
+    /// Original pre-scaling context length (`{arch}.rope.scaling.original_context_length`).
+    pub rope_orig_context: Option<u32>,
+    /// YaRN `beta_fast` (`{arch}.rope.scaling.yarn_beta_fast` / `beta_fast`, default 32.0).
+    pub rope_yarn_beta_fast: Option<f32>,
+    /// YaRN `beta_slow` (`{arch}.rope.scaling.yarn_beta_slow` / `beta_slow`, default 1.0).
+    pub rope_yarn_beta_slow: Option<f32>,
     /// Hidden activation function name (e.g., "silu", "relu2", "gelu").
     /// Defaults to "silu" if not specified.
     pub hidden_act: String,
@@ -328,6 +347,10 @@ pub struct ModelConfig {
     pub expert_count: Option<u32>,
     /// Number of experts activated per token (top-k routing, default 2).
     pub expert_used_count: Option<u32>,
+    /// Explicit per-head key/query dimension (`{arch}.attention.key_length`).
+    /// `None` defaults to `embedding_dim / n_heads`. Models like Mistral Nemo
+    /// (embed=5120, heads=32, key_length=128) set this explicitly.
+    pub key_length: Option<u32>,
 }
 
 /// Upper bound on `block_count` / `expert_count` accepted at load. Real
@@ -336,9 +359,10 @@ pub struct ModelConfig {
 pub const MAX_LAYERS: u32 = 1024;
 
 impl ModelConfig {
+    /// Per-head dimension: explicit `attention.key_length` when present, else
     /// `embedding_length / head_count`. Only meaningful after `validate()`.
     pub fn head_dim(&self) -> u32 {
-        self.embedding_dim / self.n_heads.max(1)
+        self.key_length.unwrap_or_else(|| self.embedding_dim / self.n_heads.max(1))
     }
 
     /// Review #17: everything the loader or the forward pass would divide
@@ -365,21 +389,37 @@ impl ModelConfig {
         if self.embedding_dim == 0 {
             return bad("embedding_length", self.embedding_dim, "must be >= 1");
         }
-        if self.embedding_dim % self.n_heads != 0 {
-            return bad(
-                "embedding_length",
-                format!("{} (head_count {})", self.embedding_dim, self.n_heads),
-                "must be a multiple of head_count",
-            );
-        }
-        let head_dim = self.embedding_dim / self.n_heads;
-        if head_dim % 4 != 0 {
-            return bad(
-                "embedding_length",
-                format!("{} (head_dim {head_dim})", self.embedding_dim),
-                "head_dim must be a multiple of 4 (packed-f16 RoPE)",
-            );
-        }
+        let head_dim = match self.key_length {
+            Some(kd) => {
+                if kd == 0 || kd % 4 != 0 {
+                    return bad(
+                        "attention.key_length",
+                        kd,
+                        "must be a non-zero multiple of 4 (packed-f16 RoPE)",
+                    );
+                }
+                kd
+            }
+            None => {
+                if self.embedding_dim % self.n_heads != 0 {
+                    return bad(
+                        "embedding_length",
+                        format!("{} (head_count {})", self.embedding_dim, self.n_heads),
+                        "must be a multiple of head_count",
+                    );
+                }
+                let hd = self.embedding_dim / self.n_heads;
+                if hd % 4 != 0 {
+                    return bad(
+                        "embedding_length",
+                        format!("{} (head_dim {hd})", self.embedding_dim),
+                        "head_dim must be a multiple of 4 (packed-f16 RoPE)",
+                    );
+                }
+                hd
+            }
+        };
+        let _ = head_dim;
         if self.n_layers == 0 || self.n_layers > MAX_LAYERS {
             return bad("block_count", self.n_layers, "must be in 1..=1024");
         }
@@ -403,6 +443,16 @@ impl ModelConfig {
         }
         if !(self.rope_theta.is_finite() && self.rope_theta > 0.0) {
             return bad("rope.freq_base", self.rope_theta, "must be finite and > 0");
+        }
+        if let Some(f) = self.rope_scaling_factor {
+            if !(f.is_finite() && f > 0.0) {
+                return bad("rope.scaling.factor", f, "must be finite and > 0");
+            }
+        }
+        if let Some(orig) = self.rope_orig_context {
+            if orig == 0 {
+                return bad("rope.scaling.original_context_length", orig, "must be >= 1");
+            }
         }
         if !(self.rms_norm_eps.is_finite() && self.rms_norm_eps > 0.0) {
             return bad("attention.layer_norm_rms_epsilon", self.rms_norm_eps, "must be finite and > 0");
@@ -976,6 +1026,15 @@ impl GgufFile {
         // MoE fields (optional — absent for dense models)
         let expert_count = get_u32("expert_count").ok();
         let expert_used_count = get_u32("expert_used_count").ok();
+        let key_length = get_u32("attention.key_length").ok();
+        let rope_scaling_factor = get_f32("rope.scaling.factor").ok();
+        let rope_orig_context = get_u32("rope.scaling.original_context_length").ok();
+        let rope_yarn_beta_fast = get_f32("rope.scaling.yarn_beta_fast")
+            .or_else(|_| get_f32("rope.scaling.beta_fast"))
+            .ok();
+        let rope_yarn_beta_slow = get_f32("rope.scaling.yarn_beta_slow")
+            .or_else(|_| get_f32("rope.scaling.beta_slow"))
+            .ok();
 
         Ok(ModelConfig {
             vocab_size,
@@ -988,10 +1047,15 @@ impl GgufFile {
             rope_theta: get_f32("rope.freq_base")?,
             rms_norm_eps: get_f32("attention.layer_norm_rms_epsilon")?,
             rope_scaling,
+            rope_scaling_factor,
+            rope_orig_context,
+            rope_yarn_beta_fast,
+            rope_yarn_beta_slow,
             hidden_act,
             model_name,
             expert_count,
             expert_used_count,
+            key_length,
         })
     }
 
@@ -1548,10 +1612,15 @@ pub(crate) mod tests {
             rope_theta: 1_000_000.0,
             rms_norm_eps: 1e-6,
             rope_scaling: None,
+            rope_scaling_factor: None,
+            rope_orig_context: None,
+            rope_yarn_beta_fast: None,
+            rope_yarn_beta_slow: None,
             hidden_act: "silu".into(),
             model_name: None,
             expert_count: None,
             expert_used_count: None,
+            key_length: None,
         }
     }
 

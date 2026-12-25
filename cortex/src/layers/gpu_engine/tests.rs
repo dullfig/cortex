@@ -2329,3 +2329,140 @@
         assert_eq!(engine.embed_dim(), 4);
         assert_eq!(engine.n_layers(), 1);
     }
+
+    #[test]
+    fn gpu_lm_head_last_logits_matches_cpu_and_argmax() {
+        let Some(gpu) = GpuDevice::try_new() else { return };
+        let gpu = Arc::new(gpu);
+
+        let engine = GpuEngine::from_cpu_model(toy_float_multi_block_for_gpu(gpu.clone(), 1), gpu.clone());
+        let mut cache_ref = crate::layers::gpu_kv_cache::GpuKvCache::new(gpu.clone(), 1, 1, 4, 16);
+        let mut cache_lm = crate::layers::gpu_kv_cache::GpuKvCache::new(gpu.clone(), 1, 1, 4, 16);
+        let mut cache_arg = crate::layers::gpu_kv_cache::GpuKvCache::new(gpu, 1, 1, 4, 16);
+
+        // Multi-token prefill (n_tokens = 3)
+        let ref_hidden = engine.forward_full_gpu_with_cache_inject_returning_hidden(&[0, 1, 2], &mut cache_ref, &[]);
+        let ref_last = &ref_hidden[2 * 4..3 * 4];
+        let ref_logits = engine.cpu().finalize_logits(ref_last, 1);
+
+        let gpu_logits = engine
+            .forward_full_gpu_with_cache_inject_last_logits(&[0, 1, 2], &mut cache_lm, &[])
+            .expect("toy model has GPU lm_head");
+        let gpu_arg = engine
+            .forward_full_gpu_with_cache_inject_argmax_greedy(&[0, 1, 2], &mut cache_arg, &[])
+            .expect("toy model has GPU lm_head");
+
+        assert_eq!(cache_ref.seq_len(), 3);
+        assert_eq!(cache_lm.seq_len(), 3);
+        assert_eq!(cache_arg.seq_len(), 3);
+        assert_eq!(ref_logits.len(), gpu_logits.len());
+        for (i, (a, b)) in ref_logits.iter().zip(&gpu_logits).enumerate() {
+            assert!((a - b).abs() < 1e-2, "prefill logit {i}: ref={a} gpu={b}");
+        }
+        let best_from_logits = gpu_logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap()
+            .0 as u32;
+        assert_eq!(best_from_logits, gpu_arg);
+
+        // Single-token decode (n_tokens = 1, skips last_token_buf copy)
+        let ref_dec_hidden = engine.forward_full_gpu_with_cache_inject_returning_hidden(&[3], &mut cache_ref, &[]);
+        let ref_dec_logits = engine.cpu().finalize_logits(&ref_dec_hidden, 1);
+        let gpu_dec_logits = engine
+            .forward_full_gpu_with_cache_inject_last_logits(&[3], &mut cache_lm, &[])
+            .expect("decode GPU lm_head");
+        let gpu_dec_arg = engine
+            .forward_full_gpu_with_cache_inject_argmax_greedy(&[3], &mut cache_arg, &[])
+            .expect("decode GPU argmax");
+
+        assert_eq!(cache_lm.seq_len(), 4);
+        for (i, (a, b)) in ref_dec_logits.iter().zip(&gpu_dec_logits).enumerate() {
+            assert!((a - b).abs() < 1e-2, "decode logit {i}: ref={a} gpu={b}");
+        }
+        let best_dec = gpu_dec_logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap()
+            .0 as u32;
+        assert_eq!(best_dec, gpu_dec_arg);
+    }
+
+    #[test]
+    fn inject_advance_only_matches_inject_returning_hidden() {
+        let Some(gpu) = GpuDevice::try_new() else { return };
+        let gpu = Arc::new(gpu);
+
+        let engine = GpuEngine::from_cpu_model(toy_float_multi_block_for_gpu(gpu.clone(), 1), gpu.clone());
+        let delta = engine.upload_f32_to_storage(&[0.05, -0.02, 0.03, -0.04], "test.delta");
+        let deltas = vec![Some(delta)];
+
+        let mut cache_a = crate::layers::gpu_kv_cache::GpuKvCache::new(gpu.clone(), 1, 1, 4, 16);
+        let mut cache_b = crate::layers::gpu_kv_cache::GpuKvCache::new(gpu, 1, 1, 4, 16);
+
+        let _ = engine.forward_full_gpu_with_cache_inject_returning_hidden(&[0, 1], &mut cache_a, &deltas);
+        engine.forward_full_gpu_with_cache_inject_advance_only(&[0, 1], &mut cache_b, &deltas);
+
+        let logits_a = engine.forward_full_gpu_with_cache_inject(&[2], &mut cache_a, &deltas);
+        let logits_b = engine.forward_full_gpu_with_cache_inject(&[2], &mut cache_b, &deltas);
+
+        assert_eq!(logits_a.len(), logits_b.len());
+        for (i, (a, b)) in logits_a.iter().zip(&logits_b).enumerate() {
+            assert!((a - b).abs() < 1e-5, "logit {i}: returning_hidden={a} advance_only={b}");
+        }
+    }
+
+    #[test]
+    fn decode_cache_multi_step_and_cache_switch_matches_cpu() {
+        let Some(gpu) = GpuDevice::try_new() else { return };
+        let gpu = Arc::new(gpu);
+
+        let (cpu_ref, gpu_model) = toy_with_biases_pair(gpu.clone());
+        let engine = GpuEngine::with_max_seq(gpu_model, gpu.clone(), 16);
+
+        let seq_a = [0u32, 1, 2, 3];
+        let seq_b = [3u32, 2, 0, 1];
+        let mut cache_a = crate::layers::gpu_kv_cache::GpuKvCache::new(gpu.clone(), 1, 1, 4, 16);
+        let mut cache_b = crate::layers::gpu_kv_cache::GpuKvCache::new(gpu.clone(), 1, 1, 4, 16);
+        let mut cache_arg = crate::layers::gpu_kv_cache::GpuKvCache::new(gpu, 1, 1, 4, 16);
+        assert_ne!(cache_a.id(), cache_b.id());
+
+        // Interleave 1-token decode steps across cache_a and cache_b to
+        // exercise DecodeCache's per-cache bind group invalidation + reuse.
+        let mut last_a = Vec::new();
+        let mut last_b = Vec::new();
+        let mut last_arg = 0u32;
+        for step in 0..seq_a.len() {
+            last_a = engine
+                .forward_full_gpu_with_cache_inject_last_logits(&[seq_a[step]], &mut cache_a, &[])
+                .expect("DecodeCache logits");
+            last_b = engine
+                .forward_full_gpu_with_cache_inject_last_logits(&[seq_b[step]], &mut cache_b, &[])
+                .expect("DecodeCache logits");
+            last_arg = engine
+                .forward_full_gpu_with_cache_inject_argmax_greedy(&[seq_a[step]], &mut cache_arg, &[])
+                .expect("DecodeCache argmax");
+        }
+
+        let cpu_a = cpu_ref.forward(&seq_a, 0);
+        let cpu_b = cpu_ref.forward(&seq_b, 0);
+        let vocab = cpu_ref.vocab_size();
+        let cpu_a_last = &cpu_a[(seq_a.len() - 1) * vocab..];
+        let cpu_b_last = &cpu_b[(seq_b.len() - 1) * vocab..];
+
+        for (i, (c, g)) in cpu_a_last.iter().zip(&last_a).enumerate() {
+            assert!((c - g).abs() < 2e-2, "seq_a logit {i}: cpu={c} gpu={g}");
+        }
+        for (i, (c, g)) in cpu_b_last.iter().zip(&last_b).enumerate() {
+            assert!((c - g).abs() < 2e-2, "seq_b logit {i}: cpu={c} gpu={g}");
+        }
+        let expected_arg = last_a
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap()
+            .0 as u32;
+        assert_eq!(last_arg, expected_arg);
+    }

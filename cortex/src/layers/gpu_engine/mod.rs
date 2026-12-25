@@ -30,6 +30,7 @@
 //! design-the-trait-up-front guesses.
 
 
+mod decode_cache;
 mod dispatch;
 mod forward_f32;
 mod forward_polar;
@@ -155,6 +156,49 @@ impl HiddenCaptures {
     }
 }
 
+/// Process-wide diagnostic and tuning environment flags captured once at
+/// engine construction instead of calling `std::env::var` inside per-block /
+/// per-dispatch hot loops (~400 OS lookups per decode token).
+pub(super) struct EngineEnvFlags {
+    pub(super) matmul_shared_threshold: usize,
+    pub(super) attn_fused: bool,
+    pub(super) skip_score: bool,
+    pub(super) skip_softmax: bool,
+    pub(super) skip_value: bool,
+    pub(super) skip_block_forward: bool,
+    pub(super) sync_after_advance: bool,
+    pub(super) retrieve_offset_zero: bool,
+    pub(super) debug_hidden_finite: bool,
+    pub(super) gpu_timestamps: bool,
+    pub(super) polar_chunk_layers: usize,
+    pub(super) polar_trace_diag: bool,
+}
+
+impl EngineEnvFlags {
+    fn from_env() -> Self {
+        Self {
+            matmul_shared_threshold: std::env::var("CORTEX_MATMUL_SHARED_THRESHOLD")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(16),
+            attn_fused: std::env::var("CORTEX_ATTN_BACKEND").as_deref() == Ok("fused"),
+            skip_score: std::env::var("CORTEX_SKIP_SCORE").as_deref() == Ok("1"),
+            skip_softmax: std::env::var("CORTEX_SKIP_SOFTMAX").as_deref() == Ok("1"),
+            skip_value: std::env::var("CORTEX_SKIP_VALUE").as_deref() == Ok("1"),
+            skip_block_forward: std::env::var("CORTEX_SKIP_BLOCK_FORWARD").as_deref() == Ok("1"),
+            sync_after_advance: std::env::var("CORTEX_SYNC_AFTER_ADVANCE").as_deref() == Ok("1"),
+            retrieve_offset_zero: std::env::var("CORTEX_RETRIEVE_OFFSET_ZERO").is_ok(),
+            debug_hidden_finite: std::env::var("CORTEX_DEBUG_HIDDEN_FINITE").is_ok(),
+            gpu_timestamps: std::env::var("CORTEX_GPU_TIMESTAMPS").as_deref() == Ok("1"),
+            polar_chunk_layers: std::env::var("CORTEX_POLAR_CHUNK_LAYERS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(9),
+            polar_trace_diag: std::env::var("CORTEX_POLAR_TRACE_DIAG").as_deref() == Ok("1"),
+        }
+    }
+}
+
 /// Fused GPU forward-pass orchestrator wrapping a `TransformerModel`.
 pub struct GpuEngine {
     /// CPU-side model. Owns the layers (which may themselves hold resident
@@ -196,10 +240,16 @@ pub struct GpuEngine {
     /// `None`, passes open as regular untimed passes — the prefill
     /// resets this back to None at end-of-forward.
     pass_timer: std::sync::Mutex<Option<PassTimerState>>,
-    /// Resident LM-head weights for the GPU greedy decode fast path.
-    /// `None` when the projection isn't GPU-able (e.g. odd in_features
-    /// that the packed-f16 shaders can't handle).
+    /// Resident LM-head weights for the GPU decode fast paths (both greedy
+    /// argmax and single-submit last-token logits). `None` when the
+    /// projection isn't GPU-able (e.g. odd in_features that the packed-f16
+    /// shaders can't handle).
     lm_head: Option<LmHead>,
+    /// Cached environment tuning / diagnostic flags (read once at init).
+    env: EngineEnvFlags,
+    /// Persistent single-pass 1-token decode graph (lazily initialized on
+    /// first eligible decode call).
+    decode_cache: std::sync::OnceLock<Option<decode_cache::DecodeCache>>,
 }
 
 /// GPU-side timestamp tracing. One QuerySet sized for the longest
@@ -457,7 +507,7 @@ impl GpuEngine {
         // warning. Helper closures wrap the alloc + write pattern.
         let align = ::vram_heap::STORAGE_BUFFER_OFFSET_ALIGNMENT_NVIDIA;
         let upload_static = |bytes: &[u8], label: &str| -> ::vram_heap::VramAllocation {
-            let alloc = gpu.weights_heap.allocate_static(
+            let alloc = gpu.allocate_weight_static(
                 bytes.len() as u64, align, label,
             ).expect("weights_heap capacity");
             alloc.write(&gpu.queue, bytes);
@@ -618,6 +668,8 @@ impl GpuEngine {
             None
         };
 
+        let env = EngineEnvFlags::from_env();
+
         Self {
             cpu,
             gpu,
@@ -631,7 +683,14 @@ impl GpuEngine {
             timer,
             pass_timer: std::sync::Mutex::new(None),
             lm_head,
+            env,
+            decode_cache: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Storage format of the GPU-resident LM head, or `None` if unavailable.
+    pub fn lm_head_format(&self) -> Option<crate::ops::gpu_quant::GpuWeightFormat> {
+        self.lm_head.as_ref().map(|h| h.format)
     }
 
     /// Open a compute pass, attaching begin/end timestamp_writes if a
@@ -701,11 +760,11 @@ impl GpuEngine {
         let align = ::vram_heap::STORAGE_BUFFER_OFFSET_ALIGNMENT_NVIDIA;
         let cos_bytes = bytemuck::cast_slice(&cos);
         let sin_bytes = bytemuck::cast_slice(&sin);
-        let cos_buf = gpu.weights_heap.allocate_static(
+        let cos_buf = gpu.allocate_weight_static(
             cos_bytes.len() as u64, align, "gpu_engine.rope.cos",
         ).expect("weights_heap capacity for RoPE cos");
         cos_buf.write(&gpu.queue, cos_bytes);
-        let sin_buf = gpu.weights_heap.allocate_static(
+        let sin_buf = gpu.allocate_weight_static(
             sin_bytes.len() as u64, align, "gpu_engine.rope.sin",
         ).expect("weights_heap capacity for RoPE sin");
         sin_buf.write(&gpu.queue, sin_bytes);

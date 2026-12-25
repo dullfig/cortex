@@ -42,6 +42,14 @@ pub trait Constraint: Clone + Send {
     fn pointer(&self) -> String;
     /// Inside a value (vs choosing structure); see `Matcher::writing_value`.
     fn writing_value(&self) -> bool;
+    /// Right after an object key expecting `:` (a multi-byte token like
+    /// `:0` can cross straight into a leaf value).
+    fn before_colon(&self) -> bool { false }
+    /// At the start of a value where pure whitespace is formatting only.
+    fn waiting_for_value_start(&self) -> bool { false }
+    /// Inside an active string or number where non-structural bytes cannot
+    /// jump completion length by more than `NON_STRUCTURAL_GROWTH`.
+    fn in_leaf_continuation(&self) -> bool { false }
     /// `Some(room)` when any plain text (no `"`, `\`, control bytes) of up
     /// to `room` characters is valid here and keeps the state "in text".
     fn plain_text_room(&self) -> Option<usize>;
@@ -74,6 +82,15 @@ impl Constraint for Matcher {
     }
     fn writing_value(&self) -> bool {
         Matcher::writing_value(self)
+    }
+    fn before_colon(&self) -> bool {
+        Matcher::before_colon(self)
+    }
+    fn waiting_for_value_start(&self) -> bool {
+        Matcher::waiting_for_value_start(self)
+    }
+    fn in_leaf_continuation(&self) -> bool {
+        Matcher::in_leaf_continuation(self)
     }
 }
 
@@ -312,9 +329,12 @@ pub struct Guide<C: Constraint> {
 /// callers can calibrate thresholds per method.
 pub const VALUE_CONFIDENCE_METHOD: &str = "min_token_prob";
 
-/// The model's raw distribution at one step inside a value.
+/// The model's raw distribution at one step inside (or crossing into) a value.
 struct PendingValue {
     pointer: String,
+    /// True if captured right before `:` (`ObjPh::AfterKey`): only score
+    /// the token if it actually writes value bytes after `:`.
+    from_colon: bool,
     /// Unmasked logits, as the model produced them.
     logits: Vec<f32>,
     max: f32,
@@ -323,13 +343,13 @@ struct PendingValue {
 }
 
 impl PendingValue {
-    fn capture(pointer: String, logits: &[f32]) -> Option<Self> {
+    fn capture(pointer: String, from_colon: bool, logits: &[f32]) -> Option<Self> {
         let max = logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
         if !max.is_finite() {
             return None;
         }
         let sum: f64 = logits.iter().filter(|l| l.is_finite()).map(|&l| ((l - max) as f64).exp()).sum();
-        (sum > 0.0).then(|| Self { pointer, logits: logits.to_vec(), max, sum })
+        (sum > 0.0).then(|| Self { pointer, from_colon, logits: logits.to_vec(), max, sum })
     }
 
     /// The model's probability of `token` at this step (0 if unknown).
@@ -394,10 +414,15 @@ impl<C: Constraint> Guide<C> {
     pub fn mask_logits(&mut self, logits: &mut [f32]) -> Step {
         let eos = self.index.eos as usize;
         self.pending = None;
-        // Inside a value: keep the model's own distribution (before any
-        // masking, forced or free) so the chosen token can be scored.
-        if !self.state.is_closed() && self.state.writing_value() {
-            self.pending = PendingValue::capture(self.state.pointer(), logits);
+        // Inside a value (or right before `:`, where a multi-byte token like
+        // `:0` or `:true` writes the value): keep the model's unmasked
+        // distribution so `accept` can score the chosen token.
+        if !self.state.is_closed() && (self.state.writing_value() || self.state.before_colon()) {
+            self.pending = PendingValue::capture(
+                self.state.pointer(),
+                !self.state.writing_value() && self.state.before_colon(),
+                logits,
+            );
         }
         // Closed: only end of sequence.
         if self.state.is_closed() {
@@ -429,6 +454,7 @@ impl<C: Constraint> Guide<C> {
         if self.remaining <= need.len() + self.endgame {
             let left_after = self.remaining.saturating_sub(1);
             let in_text = self.state.plain_text_room().is_some();
+            let in_leaf = self.state.in_leaf_continuation();
             for (id, ok) in allowed.iter_mut().enumerate() {
                 if !*ok {
                     continue;
@@ -436,9 +462,9 @@ impl<C: Constraint> Guide<C> {
                 *ok = if in_text && self.index.is_plain[id] {
                     // Plain text inside a string: the work left is unchanged.
                     need.len() <= left_after
-                } else if !self.index.structural[id] && need.len() + NON_STRUCTURAL_GROWTH <= left_after {
-                    // Cannot open a value: grows the work by a few bytes at
-                    // most (finishing a number, a character or an escape).
+                } else if in_leaf && !self.index.structural[id] && need.len() + NON_STRUCTURAL_GROWTH <= left_after {
+                    // Inside an active string or number, non-structural bytes
+                    // cannot open a key or enum literal; grows work by <= 4.
                     true
                 } else {
                     let bytes = self.index.token_bytes(id as u32).unwrap_or_default();
@@ -466,27 +492,32 @@ impl<C: Constraint> Guide<C> {
 
     /// Share of the model's probability (softmax at temperature 1 over the
     /// unmasked logits) on the allowed tokens, kept per JSON path.
+    /// Reuses `self.pending`'s precomputed `(max, sum)` when available so we
+    /// only sum over the allowed tokens instead of re-exponentiating all 152K.
     fn record_confidence(&mut self, logits: &[f32], allowed: &[bool]) {
-        let max = logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
-        if !max.is_finite() {
+        let (max, all) = match self.pending.as_ref() {
+            Some(p) if !p.from_colon => (p.max, p.sum),
+            _ => {
+                let max = logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+                if !max.is_finite() {
+                    return;
+                }
+                let all: f64 = logits.iter().filter(|l| l.is_finite()).map(|&l| ((l - max) as f64).exp()).sum();
+                (max, all)
+            }
+        };
+        if all <= 0.0 {
             return;
         }
-        let (mut all, mut ok) = (0f64, 0f64);
-        for (i, &l) in logits.iter().enumerate() {
-            if !l.is_finite() {
-                continue;
-            }
-            let e = ((l - max) as f64).exp();
-            all += e;
-            if allowed.get(i).copied().unwrap_or(false) {
-                ok += e;
-            }
-        }
-        if all > 0.0 {
-            let mass = (ok / all) as f32;
-            let e = self.confidence.entry(self.state.path()).or_insert(1.0);
-            *e = e.min(mass);
-        }
+        let ok: f64 = logits
+            .iter()
+            .zip(allowed.iter())
+            .filter(|&(&l, &a)| a && l.is_finite())
+            .map(|(&l, _)| ((l - max) as f64).exp())
+            .sum();
+        let mass = (ok / all) as f32;
+        let e = self.confidence.entry(self.state.path()).or_insert(1.0);
+        *e = e.min(mass);
     }
 
     /// The report returned to callers (`cortex.structured` in responses):
@@ -542,14 +573,35 @@ impl<C: Constraint> Guide<C> {
         }
         self.remaining = self.remaining.saturating_sub(1);
         if let Some(p) = self.pending.take() {
-            // Score the token only if it starts inside the value: a token
-            // that ends a number (`,` or `}` after `50`) is structure.
-            let in_value = self
-                .index
-                .token_bytes(token)
-                .and_then(|b| b.first())
-                .and_then(|&b| self.state.advance(&[b]))
-                .is_some_and(|s| s.writing_value());
+            // Decide whether this token actually wrote content into the value:
+            // - From `before_colon` (`:`): only if non-whitespace bytes follow `:`.
+            // - From `writing_value()`:
+            //   - Skip pure leading whitespace before a value starts (`: 50`).
+            //   - Skip tokens starting with closing/separator structure (`,`, `}`, `]`,
+            //     e.g. `,` ending a number `50`).
+            //   - Score everything else — including 1-byte literals (`1`) and
+            //     the final byte of a literal (`2` in `12`, `e` in `true`) even
+            //     though advancing past that byte pops the Lit frame.
+            let is_ws_byte = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+            let in_value = self.index.token_bytes(token).is_some_and(|bytes| {
+                if p.from_colon {
+                    // Find `:` and check whether a value byte (not `{`/`[`/ws) follows.
+                    bytes
+                        .iter()
+                        .position(|&b| b == b':')
+                        .and_then(|colon| bytes[colon + 1..].iter().find(|&&b| !is_ws_byte(b)))
+                        .is_some_and(|&b| !matches!(b, b'{' | b'[' | b',' | b'}' | b']'))
+                } else if self.state.waiting_for_value_start() {
+                    bytes
+                        .iter()
+                        .find(|&&b| !is_ws_byte(b))
+                        .is_some_and(|&b| !matches!(b, b'{' | b'[' | b',' | b'}' | b']'))
+                } else {
+                    bytes
+                        .first()
+                        .is_some_and(|&b| !matches!(b, b',' | b'}' | b']' | b':'))
+                }
+            });
             if in_value {
                 let prob = p.prob(token);
                 let e = self.values.entry(p.pointer).or_insert(1.0);

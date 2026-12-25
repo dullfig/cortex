@@ -31,6 +31,8 @@ mod chat;
 mod shims;
 mod state;
 mod security;
+/// The cortex API (the stable HTTP contract): see http_api.rs.
+mod http_api;
 
 use self::api::*;
 use self::cache::*;
@@ -274,9 +276,22 @@ async fn detokenize(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<DetokenizeRequest>,
 ) -> Result<Json<DetokenizeResponse>, (axum::http::StatusCode, Json<serde_json::Value>)> {
+    // Bound token count before decoding and decode off the Tokio worker thread.
+    let max_tokens = state.max_seq_len.saturating_mul(4).max(4096);
+    if req.tokens.len() > max_tokens {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "input_too_long",
+                    "message": format!("detokenize received {} tokens, exceeding limit {}", req.tokens.len(), max_tokens),
+                }
+            })),
+        ));
+    }
     // Review #11: an out-of-range id indexed the tokenizer tables directly.
     crate::chat::check_token_ids(&req.tokens, state.engine.vocab_size())?;
-    let text = state.tokenizer.decode(&req.tokens);
+    let text = tokio::task::block_in_place(|| state.tokenizer.decode(&req.tokens));
     Ok(Json(DetokenizeResponse { text }))
 }
 
@@ -468,6 +483,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         next_cache_version: std::sync::atomic::AtomicU64::new(0),
         gpu_gate: GpuGate::new(),
         composition: Mutex::new(None),
+        stateless_kv: std::sync::Mutex::new(None),
         model_name: model_name.clone(),
         weights_sha256,
         weights_file,
@@ -558,11 +574,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Build router: always include completions, models, health, metrics.
     // Cache and retrieve endpoints are conditional on startup flags.
     let mut app = Router::new()
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/tokenize", post(tokenize))
+        .route(crate::http_api::CHAT_COMPLETIONS, post(chat_completions))
+        .route(crate::http_api::TOKENIZE, post(tokenize))
         .route("/v1/detokenize", post(detokenize))
-        .route("/v1/models", get(list_models))
-        .route("/health", get(health))
+        .route(crate::http_api::MODELS, get(list_models))
+        .route(crate::http_api::HEALTH, get(health))
         .route("/chat", get(chat_ui))
         .route("/metrics", get(metrics_endpoint));
 
@@ -586,7 +602,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // is a 413 before deserialization.
     let app = app
         .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(crate::security::security_headers))
         .with_state(state);
+    // On unauthenticated loopback listeners, reject non-loopback Host headers
+    // to defend against browser DNS-rebinding attacks.
+    let app = if crate::security::is_loopback(&cli.bind) && api_key.is_none() && !cli.behind_proxy {
+        app.layer(axum::middleware::from_fn(crate::security::require_loopback_host))
+    } else {
+        app
+    };
     // Bearer auth wraps every route (outermost, so a 401 costs nothing).
     let app = match &api_key {
         Some(key) => app.layer(axum::middleware::from_fn_with_state(key.clone(), crate::security::require_bearer)),
@@ -617,18 +641,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?
                 .next()
                 .ok_or_else(|| format!("cannot resolve {addr}"))?;
-            axum_server::bind_rustls(sock, tls).serve(app.into_make_service()).await?;
+            let handle = axum_server::Handle::new();
+            let shutdown_handle = handle.clone();
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                info!("shutdown signal received; draining in-flight requests");
+                shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(30)));
+            });
+            axum_server::bind_rustls(sock, tls)
+                .handle(handle)
+                .serve(app.into_make_service())
+                .await?;
         }
         _ => {
             if api_key.is_none() {
                 info!("chat in a browser: http://localhost:{}/chat", cli.port);
             }
             let listener = tokio::net::TcpListener::bind(&addr).await?;
-            axum::serve(listener, app).await?;
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    shutdown_signal().await;
+                    info!("shutdown signal received; draining in-flight requests");
+                })
+                .await?;
         }
     }
 
     Ok(())
+}
+
+/// Wait for Ctrl-C (all platforms) or SIGTERM (Unix) for graceful shutdown.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 // ---------------------------------------------------------------------------

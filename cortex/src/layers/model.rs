@@ -421,6 +421,9 @@ impl TransformerModel {
         mut pick: impl FnMut(&mut Sampler, &mut [f32]) -> u32,
     ) -> Vec<u32> {
         assert!(!prompt.is_empty(), "prompt must not be empty");
+        if max_tokens == 0 {
+            return prompt.to_vec();
+        }
         let max_seq_len = prompt.len() + max_tokens;
         let mut cache = self.create_kv_cache(max_seq_len);
         let mut sampler = Sampler::new(sampler_config, seed);

@@ -104,6 +104,58 @@ impl RoPE {
         }
     }
 
+    /// Applies linear RoPE scaling (`rope.scaling.type == "linear"`):
+    /// divides every inverse frequency by `factor`.
+    pub fn apply_linear_scaling(&mut self, factor: f32) {
+        assert!(factor.is_finite() && factor > 0.0, "RoPE linear factor must be finite and > 0");
+        for f in &mut self.inv_freq {
+            *f /= factor;
+        }
+    }
+
+    /// Applies YaRN RoPE frequency interpolation (`rope.scaling.type == "yarn"`,
+    /// used by Ministral 3, Mistral Small 3.x, Devstral, etc.).
+    ///
+    /// Preserves high-frequency pairs (short wavelengths, `i <= low`) unscaled,
+    /// linearly scales low-frequency pairs (`i >= high`) by `1 / factor`, and
+    /// ramps smoothly between them using the Peng et al. / `llama.cpp`
+    /// `ggml_rope_yarn_corr_dims` bounds. Every CPU and GPU RoPE path reads
+    /// `inv_freq`, so scaling here covers all backends identically.
+    pub fn apply_yarn_scaling(
+        &mut self,
+        base: f32,
+        factor: f32,
+        orig_ctx: usize,
+        beta_fast: f32,
+        beta_slow: f32,
+    ) {
+        assert!(base > 1.0 && base.is_finite(), "YaRN requires base > 1");
+        assert!(factor.is_finite() && factor > 0.0, "YaRN factor must be finite and > 0");
+        if (factor - 1.0).abs() < f32::EPSILON {
+            return;
+        }
+        let dim = self.dim as f32;
+        let half = self.inv_freq.len();
+        let ln_base = base.ln();
+        let corr_dim = |rotations: f32| -> f32 {
+            dim * ((orig_ctx as f32) / (rotations * 2.0 * std::f32::consts::PI)).ln()
+                / (2.0 * ln_base)
+        };
+        let low = corr_dim(beta_fast).floor().max(0.0);
+        let high = corr_dim(beta_slow).ceil().min((half.saturating_sub(1)) as f32);
+
+        for (i, freq) in self.inv_freq.iter_mut().enumerate() {
+            let f_base = *freq;
+            let f_interp = f_base / factor;
+            let ramp = if high <= low {
+                if (i as f32) < low { 0.0 } else { 1.0 }
+            } else {
+                ((i as f32 - low) / (high - low)).clamp(0.0, 1.0)
+            };
+            *freq = f_base * (1.0 - ramp) + f_interp * ramp;
+        }
+    }
+
     /// Dimension this RoPE layer was created for.
     pub fn dim(&self) -> usize {
         self.dim
@@ -296,6 +348,35 @@ mod tests {
     #[should_panic(expected = "one RoPE freq factor per frequency pair")]
     fn freq_factors_wrong_length_panics() {
         RoPE::new(4, 10000.0).apply_freq_factors(&[1.0]);
+    }
+
+    #[test]
+    fn yarn_scaling_preserves_high_freq_and_scales_low_freq() {
+        // Ministral-3-14B config: head_dim=128, base=1e9, factor=16, orig_ctx=16384
+        let base_rope = RoPE::new(128, 1_000_000_000.0);
+        let mut yarn_rope = RoPE::new(128, 1_000_000_000.0);
+        yarn_rope.apply_yarn_scaling(1_000_000_000.0, 16.0, 16384, 32.0, 1.0);
+
+        // Lowest-index (highest frequency) stays unscaled (ramp = 0).
+        assert!((yarn_rope.inv_freq()[0] - base_rope.inv_freq()[0]).abs() < 1e-7);
+        // Highest-index (lowest frequency) is divided by factor = 16 (ramp = 1).
+        let last = 63;
+        let expected_last = base_rope.inv_freq()[last] / 16.0;
+        assert!(
+            (yarn_rope.inv_freq()[last] - expected_last).abs() <= expected_last.abs() * 1e-5 + 1e-12,
+            "last freq: got {}, expected {}",
+            yarn_rope.inv_freq()[last],
+            expected_last,
+        );
+        // Every frequency lies in [f/factor, f] and decreases monotonically.
+        for i in 0..64 {
+            let f0 = base_rope.inv_freq()[i];
+            let fy = yarn_rope.inv_freq()[i];
+            assert!(fy >= f0 / 16.0 * (1.0 - 1e-6) && fy <= f0 * (1.0 + 1e-6));
+            if i > 0 {
+                assert!(fy <= yarn_rope.inv_freq()[i - 1]);
+            }
+        }
     }
 
     #[test]

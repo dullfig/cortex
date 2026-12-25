@@ -106,18 +106,35 @@ fn compile_at(schema: &Value, at: &str, depth: usize) -> Result<Node, SchemaErro
         }
     }
 
-    // enum / const fix the value outright.
+    // Check sibling keywords so constraints are never silently dropped.
+    let has_any = |kws: &[&str]| kws.iter().any(|k| obj.contains_key(*k));
+
+    // enum / const fix the value outright. Validate any sibling `type` /
+    // `maxLength` against the literal(s) and reject incompatible siblings.
     if let Some(c) = obj.get("const") {
+        if has_any(&["enum", "anyOf", "properties", "required", "additionalProperties", "items", "minItems", "maxItems"]) {
+            return Err(invalid(at, "`const` cannot be combined with other schema constraints"));
+        }
+        validate_literal_siblings(c, obj, at)?;
         return Ok(Node::Literals(vec![literal(c)]));
     }
     if let Some(e) = obj.get("enum") {
+        if has_any(&["anyOf", "properties", "required", "additionalProperties", "items", "minItems", "maxItems"]) {
+            return Err(invalid(at, "`enum` cannot be combined with other schema constraints"));
+        }
         let items = e.as_array().ok_or_else(|| invalid(at, "`enum` must be an array"))?;
         if items.is_empty() || items.len() > MAX_ENUM {
             return Err(invalid(at, "`enum` must have 1..=1024 values"));
         }
+        for item in items {
+            validate_literal_siblings(item, obj, at)?;
+        }
         return Ok(Node::Literals(items.iter().map(literal).collect()));
     }
     if let Some(alts) = obj.get("anyOf") {
+        if has_any(&["type", "properties", "required", "additionalProperties", "items", "minItems", "maxItems", "maxLength"]) {
+            return Err(invalid(at, "`anyOf` cannot be combined with sibling constraints"));
+        }
         let alts = alts.as_array().ok_or_else(|| invalid(at, "`anyOf` must be an array"))?;
         if alts.is_empty() {
             return Err(invalid(at, "`anyOf` must not be empty"));
@@ -132,8 +149,19 @@ fn compile_at(schema: &Value, at: &str, depth: usize) -> Result<Node, SchemaErro
 
     match obj.get("type") {
         None => {
-            if obj.contains_key("properties") {
+            let is_obj = has_any(&["properties", "required", "additionalProperties"]);
+            let is_arr = has_any(&["items", "minItems", "maxItems"]);
+            let is_str = obj.contains_key("maxLength");
+            let count = usize::from(is_obj) + usize::from(is_arr) + usize::from(is_str);
+            if count > 1 {
+                return Err(invalid(at, "conflicting type-specific keywords without `type`"));
+            }
+            if is_obj {
                 compile_object(obj, at, depth)
+            } else if is_arr {
+                compile_type("array", obj, at, depth)
+            } else if is_str {
+                compile_type("string", obj, at, depth)
             } else {
                 Ok(Node::Any)
             }
@@ -245,4 +273,56 @@ fn usize_kw(obj: &serde_json::Map<String, Value>, kw: &'static str, at: &str) ->
 /// Compact JSON serialization of a literal value (for enum / const).
 fn literal(v: &Value) -> Arc<[u8]> {
     serde_json::to_vec(v).expect("a JSON value serializes").into()
+}
+
+/// Validate sibling `type` / `maxLength` against an `enum`/`const` literal
+/// so contradictions like `{"type": "string", "enum": ["a", 123]}` are
+/// rejected instead of silently ignoring `type` or `maxLength`.
+fn validate_literal_siblings(
+    v: &Value,
+    obj: &serde_json::Map<String, Value>,
+    at: &str,
+) -> Result<(), SchemaError> {
+    let matches_type = |t: &str, val: &Value| -> Result<bool, SchemaError> {
+        match t {
+            "object" => Ok(val.is_object()),
+            "array" => Ok(val.is_array()),
+            "string" => Ok(val.is_string()),
+            "number" => Ok(val.is_number()),
+            "integer" => Ok(val.is_i64() || val.is_u64()),
+            "boolean" => Ok(val.is_boolean()),
+            "null" => Ok(val.is_null()),
+            other => Err(SchemaError::UnsupportedType(other.to_string())),
+        }
+    };
+    if let Some(t) = obj.get("type") {
+        let ok = match t {
+            Value::String(s) => matches_type(s, v)?,
+            Value::Array(ts) => {
+                if ts.is_empty() {
+                    return Err(invalid(at, "`type` must not be empty"));
+                }
+                let mut any = false;
+                for entry in ts {
+                    let s = entry.as_str().ok_or_else(|| invalid(at, "`type` entries must be strings"))?;
+                    if matches_type(s, v)? {
+                        any = true;
+                    }
+                }
+                any
+            }
+            _ => return Err(invalid(at, "`type` must be a string or an array of strings")),
+        };
+        if !ok {
+            return Err(invalid(at, "`enum`/`const` value does not match `type`"));
+        }
+    }
+    if let Some(max_len) = usize_kw(obj, "maxLength", at)? {
+        if let Some(s) = v.as_str() {
+            if s.chars().count() > max_len {
+                return Err(invalid(at, "`enum`/`const` string exceeds `maxLength`"));
+            }
+        }
+    }
+    Ok(())
 }

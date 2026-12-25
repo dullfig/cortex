@@ -93,6 +93,11 @@ pub struct GpuPolarKvCache {
     /// `QjlProjection::encode_signs` bit layout).
     k_qjl_signs_buffers: Vec<::vram_heap::VramAllocation>,
 
+    /// Per-layer K residual norms `||r||`: `max_seq * n_kv_heads` f32,
+    /// written by `kv_qjl_encode`, read by `attn_score_polar_qjl_batch`.
+    /// Signs lane.
+    k_qjl_rnorm_buffers: Vec<::vram_heap::VramAllocation>,
+
     /// Per-layer QJL projection matrices (deterministic from
     /// `qjl_seed_base + layer_idx`). Empty when QJL is disabled. Each
     /// allocation is `n_qjl_proj * head_dim * 4` bytes (row-major f32).
@@ -266,9 +271,9 @@ impl GpuPolarKvCache {
         let data_size = (round_up(angles_bytes) + round_up(radius_bytes)) * 2 * n_layers as u64
             + pad_per_alloc * (n_layers as u64 * 4);
         let signs_size = if qjl_enabled {
-            (round_up(signs_bytes) + round_up(v_signs_bytes) + round_up(v_rnorm_bytes))
+            (round_up(signs_bytes) + round_up(v_rnorm_bytes) + round_up(v_signs_bytes) + round_up(v_rnorm_bytes))
                 * n_layers as u64
-                + pad_per_alloc * (n_layers as u64 * 3)
+                + pad_per_alloc * (n_layers as u64 * 4)
         } else { 0 };
 
         // Phase M: all three lane heaps reserve against the device VRAM
@@ -337,10 +342,11 @@ impl GpuPolarKvCache {
         lut_buffer.write(&gpu.queue, bytemuck::cast_slice(&lut));
 
         // QJL buffers — only allocated when QJL is enabled.
-        let (k_qjl_signs_buffers, k_qjl_projection_buffers,
+        let (k_qjl_signs_buffers, k_qjl_rnorm_buffers, k_qjl_projection_buffers,
              v_qjl_signs_buffers, v_qjl_projection_buffers, v_qjl_rnorm_buffers) =
         if qjl_enabled {
             let mut signs = Vec::with_capacity(n_layers);
+            let mut k_rnorms = Vec::with_capacity(n_layers);
             let mut projs = Vec::with_capacity(n_layers);
             let mut v_signs = Vec::with_capacity(n_layers);
             let mut v_projs = Vec::with_capacity(n_layers);
@@ -348,11 +354,15 @@ impl GpuPolarKvCache {
             let signs_heap_ref = signs_heap.as_ref()
                 .expect("signs_heap must exist when n_qjl_proj > 0");
             for layer in 0..n_layers {
-                // Signs: zero-init storage, written by the QJL encode shader.
+                // Signs + residual norms: written by the QJL encode shader.
                 signs.push(signs_heap_ref.allocate(
                     signs_bytes, align,
                     &format!("polar_kv.k_qjl_signs.layer{layer}"),
                 ).expect("polar_kv signs_heap capacity"));
+                k_rnorms.push(signs_heap_ref.allocate(
+                    v_rnorm_bytes, align,
+                    &format!("polar_kv.k_qjl_rnorm.layer{layer}"),
+                ).expect("polar_kv signs_heap capacity for k_rnorm"));
 
                 // Projection matrix: deterministic from (qjl_seed_base + layer),
                 // uploaded to const_heap (R-only, never rewritten).
@@ -389,9 +399,9 @@ impl GpuPolarKvCache {
                 v_proj_alloc.write(&gpu.queue, bytemuck::cast_slice(v_qjl.projections()));
                 v_projs.push(v_proj_alloc);
             }
-            (signs, projs, v_signs, v_projs, v_rnorms)
+            (signs, k_rnorms, projs, v_signs, v_projs, v_rnorms)
         } else {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
 
         Ok(Self {
@@ -406,6 +416,7 @@ impl GpuPolarKvCache {
             rotation_buffers,
             lut_buffer,
             k_qjl_signs_buffers,
+            k_qjl_rnorm_buffers,
             k_qjl_projection_buffers,
             v_qjl_signs_buffers,
             v_qjl_projection_buffers,
@@ -640,6 +651,11 @@ impl GpuPolarKvCache {
     /// K QJL signs buffer for layer `idx`. `None` when QJL disabled.
     pub fn k_qjl_signs_layer(&self, idx: usize) -> Option<&::vram_heap::VramAllocation> {
         self.k_qjl_signs_buffers.get(idx)
+    }
+
+    /// K residual norm buffer for layer `idx`. `None` when QJL disabled.
+    pub fn k_qjl_rnorm_layer(&self, idx: usize) -> Option<&::vram_heap::VramAllocation> {
+        self.k_qjl_rnorm_buffers.get(idx)
     }
 
     /// K QJL projection matrix buffer for layer `idx`. `None` when

@@ -29,7 +29,22 @@ pub const MAX_ALTERNATIVES: usize = 64;
 enum Esc {
     None,
     Backslash,
-    Hex(u8),
+    /// Remaining hex digits (4..=1), accumulated value so far, and whether
+    /// we are completing the low surrogate (`\uDC00..=\uDFFF`) of a pair.
+    Hex { rem: u8, val: u16, need_low: bool },
+    /// High surrogate (`\uD800..=\uDBFF`) finished; must be followed by `\uDC00..=\uDFFF`.
+    SurrogateSlash,
+    /// Saw `\` after a high surrogate; `u` must follow.
+    SurrogateU,
+}
+
+fn hex_nibble(b: u8) -> Option<u16> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u16),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u16),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u16),
+        _ => None,
+    }
 }
 
 /// Strict UTF-8 inside strings (RFC 3629): continuation bytes still
@@ -393,14 +408,50 @@ fn str_feed(mut s: Stack, b: u8, out: &mut Vec<Stack>) {
         },
         Esc::Backslash => match b {
             b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => *esc = Esc::None,
-            b'u' => *esc = Esc::Hex(4),
+            b'u' => *esc = Esc::Hex { rem: 4, val: 0, need_low: false },
             _ => return,
         },
-        Esc::Hex(n) => {
-            if !b.is_ascii_hexdigit() {
+        Esc::Hex { rem, val, need_low } => {
+            let Some(d) = hex_nibble(b) else { return };
+            let next_val = (val << 4) | d;
+            if need_low {
+                // Low surrogate must be in 0xDC00..=0xDFFF; prune early so no dead end exists.
+                if rem == 4 && d != 0xD {
+                    return;
+                }
+                if rem == 3 && !(0xC..=0xF).contains(&d) {
+                    return;
+                }
+            } else if rem == 3 && (0xDC..=0xDF).contains(&(next_val & 0xFF)) {
+                // Lone low surrogate `\uDC00..=\uDFFF` is invalid JSON for strict parsers.
                 return;
             }
-            *esc = if n == 1 { Esc::None } else { Esc::Hex(n - 1) };
+            if rem == 1 {
+                if need_low {
+                    *esc = Esc::None;
+                } else if (0xD800..=0xDBFF).contains(&next_val) {
+                    // High surrogate: require a matching low surrogate next.
+                    *esc = Esc::SurrogateSlash;
+                } else if (0xDC00..=0xDFFF).contains(&next_val) {
+                    return;
+                } else {
+                    *esc = Esc::None;
+                }
+            } else {
+                *esc = Esc::Hex { rem: rem - 1, val: next_val, need_low };
+            }
+        }
+        Esc::SurrogateSlash => {
+            if b != b'\\' {
+                return;
+            }
+            *esc = Esc::SurrogateU;
+        }
+        Esc::SurrogateU => {
+            if b != b'u' {
+                return;
+            }
+            *esc = Esc::Hex { rem: 4, val: 0, need_low: true };
         }
     }
     out.push(s);
@@ -666,14 +717,30 @@ fn close_frame(f: &Frame) -> Vec<u8> {
             v.push(b'"');
             v
         }
-        Frame::Str { esc, .. } => match esc {
+        Frame::Str { esc, .. } => match *esc {
             Esc::None => b"\"".to_vec(),
             Esc::Backslash => b"n\"".to_vec(),
-            Esc::Hex(n) => {
-                let mut v = vec![b'0'; *n as usize];
-                v.push(b'"');
+            Esc::Hex { rem, val, need_low } => {
+                let mut v = Vec::new();
+                if need_low {
+                    // Complete `\uDC00` from remaining hex digits.
+                    let suffix = b"DC00";
+                    v.extend_from_slice(&suffix[4 - rem as usize..]);
+                    v.push(b'"');
+                } else {
+                    // Finish with zeros; if already committed to a high surrogate
+                    // (`\uD8..`..`\uDB..`), append `\uDC00` to form a valid pair.
+                    let finished = val.checked_shl(4 * rem as u32).unwrap_or(0);
+                    v.extend(std::iter::repeat_n(b'0', rem as usize));
+                    if (0xD800..=0xDBFF).contains(&finished) {
+                        v.extend_from_slice(b"\\uDC00");
+                    }
+                    v.push(b'"');
+                }
                 v
             }
+            Esc::SurrogateSlash => b"\\uDC00\"".to_vec(),
+            Esc::SurrogateU => b"uDC00\"".to_vec(),
         },
         Frame::Lit { cands, pos } => {
             if cands.iter().any(|c| c.len() == *pos) {
@@ -684,10 +751,20 @@ fn close_frame(f: &Frame) -> Vec<u8> {
         }
         Frame::Num { st, .. } => if st.is_final() { Vec::new() } else { b"0".to_vec() },
         Frame::Obj { kind, ph } => match kind {
-            ObjKind::Free { .. } => match ph {
+            ObjKind::Free { values } => match ph {
                 ObjPh::Start | ObjPh::AfterValue | ObjPh::Value => b"}".to_vec(),
-                ObjPh::AfterComma => b"\"\":0}".to_vec(),
-                ObjPh::AfterKey | ObjPh::KeyStr => b":0}".to_vec(),
+                ObjPh::AfterComma => {
+                    let mut v = b"\"\":".to_vec();
+                    v.extend_from_slice(&shortest_value(values));
+                    v.push(b'}');
+                    v
+                }
+                ObjPh::AfterKey | ObjPh::KeyStr => {
+                    let mut v = b":".to_vec();
+                    v.extend_from_slice(&shortest_value(values));
+                    v.push(b'}');
+                    v
+                }
                 ObjPh::Key { .. } => unreachable!("free objects match keys with a Str frame"),
             },
             ObjKind::Schema { node, next, chosen } => {
@@ -818,14 +895,16 @@ impl Matcher {
 
 impl Matcher {
     /// The document is finished and nothing but trailing whitespace may
-    /// follow (unlike a top-level number, which could still grow).
+    /// follow (unlike a top-level number or an `anyOf` where another branch
+    /// can still grow).
     pub fn is_closed(&self) -> bool {
-        self.alts.iter().any(|s| s.frames.is_empty())
+        !self.alts.is_empty() && self.alts.iter().all(|s| s.frames.is_empty())
     }
 }
 
-/// The longest shortest-value anywhere in a schema: a bound on how much
-/// one opened value can add to the shortest completion.
+/// Conservative upper bound on how much one opened token can add to the
+/// shortest completion (sums along nesting chains so multi-byte tokens
+/// opening nested containers cannot bypass the endgame check).
 pub fn max_shortest_value(node: &Node) -> usize {
     let own = shortest_value(node).len();
     let child = match node {
@@ -835,7 +914,7 @@ pub fn max_shortest_value(node: &Node) -> usize {
         Node::AnyOf(alts) => alts.iter().map(|a| max_shortest_value(a)).max().unwrap_or(0),
         _ => 0,
     };
-    own.max(child)
+    own.saturating_add(child)
 }
 
 impl Matcher {
@@ -939,5 +1018,37 @@ impl Matcher {
             Some(Frame::Str { .. }) => !matches!(n.checked_sub(2).and_then(|i| s.frames.get(i)), Some(Frame::Obj { ph: ObjPh::KeyStr, .. })),
             _ => false,
         }
+    }
+
+    /// True when the matcher is right after an object key (expecting `:`),
+    /// where a single multi-byte token like `:0` or `:true` can emit both
+    /// the colon and the value.
+    pub fn before_colon(&self) -> bool {
+        let Some(s) = self.alts.first() else { return false };
+        match s.frames.last() {
+            Some(Frame::Obj { kind, ph: ObjPh::AfterKey }) => match kind {
+                ObjKind::Schema { node, chosen, .. } => {
+                    !matches!(*schema_props(node)[*chosen].node, Node::Object { .. } | Node::FreeObject { .. } | Node::Array { .. })
+                }
+                ObjKind::Free { values } => {
+                    !matches!(**values, Node::Object { .. } | Node::FreeObject { .. } | Node::Array { .. })
+                }
+            },
+            _ => false,
+        }
+    }
+
+    /// True when about to start a value (optional whitespace before the
+    /// first value byte is formatting, not content).
+    pub fn waiting_for_value_start(&self) -> bool {
+        self.alts.first().is_some_and(|s| matches!(s.frames.last(), Some(Frame::Value(_))))
+    }
+
+    /// True when every alternative is inside an active string or number
+    /// frame (the only states where non-structural bytes cannot open a new
+    /// key or long enum literal).
+    pub fn in_leaf_continuation(&self) -> bool {
+        !self.alts.is_empty()
+            && self.alts.iter().all(|s| matches!(s.frames.last(), Some(Frame::Str { .. } | Frame::Num { .. })))
     }
 }

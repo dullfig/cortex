@@ -153,6 +153,82 @@ fn load_qk_layer(
     Ok(build_linear(tensor, ctx))
 }
 
+/// Load a fused 2-D weight tensor (such as Phi-3 / Phi-4's `attn_qkv.weight`
+/// or `ffn_up.weight`) and split it row-wise into separate linear layers
+/// without losing GPU quantization. Each entry in `splits` is
+/// `(row_count, optional_head_order)`.
+fn load_split_linear_layers(
+    gguf: &GgufFile,
+    name: &str,
+    ctx: &LoadCtx,
+    cols: usize,
+    splits: &[(usize, Option<&[usize]>)],
+) -> Result<Vec<Box<dyn LinearLayer>>, GgufError> {
+    let total_rows: usize = splits.iter().map(|(r, _)| *r).sum();
+    let expected = [total_rows, cols];
+
+    #[cfg(feature = "gpu")]
+    if let (Some(gpu), true) = (ctx.gpu, gpu_quant_enabled()) {
+        let info = gguf
+            .tensor_info(name)
+            .ok_or_else(|| GgufError::MissingMetadata(name.to_string()))?
+            .clone();
+        if info.shape != expected {
+            return Err(GgufError::DimensionMismatch {
+                tensor: name.to_string(),
+                expected: expected.to_vec(),
+                actual: info.shape.clone(),
+            });
+        }
+        let raw = gguf.read_tensor_data_pub(&info)?;
+        match crate::ops::gpu_quant::pack(info.ggml_type, &raw, total_rows, cols) {
+            Ok(packed) => {
+                let mut out = Vec::with_capacity(splits.len());
+                let mut row_off = 0usize;
+                for &(rows, head_order) in splits {
+                    let mut slice = packed.slice_rows(row_off, rows);
+                    if let Some(order) = head_order {
+                        let row_len = slice.words_per_row();
+                        reorder_head_rows(&mut slice.words, order, row_len);
+                    }
+                    out.push(Box::new(
+                        crate::layers::gpu_floatlinear::GpuFloatLinear::from_packed(
+                            gpu.clone(),
+                            slice,
+                        ),
+                    ) as Box<dyn LinearLayer>);
+                    row_off += rows;
+                }
+                return Ok(out);
+            }
+            Err(crate::ops::gpu_quant::PackError::Unsupported(_)) => {} // f16 below
+            Err(e) => {
+                return Err(GgufError::InvalidConfig {
+                    key: name.to_string(),
+                    value: format!("{e:?}"),
+                    reason: "quantized tensor bytes do not match its shape",
+                });
+            }
+        }
+    }
+
+    let tensor = gguf.load_float(name)?;
+    expect_shape(&tensor, name, &expected)?;
+    let data = tensor.data();
+    let mut out = Vec::with_capacity(splits.len());
+    let mut row_off = 0usize;
+    for &(rows, head_order) in splits {
+        let mut slice = data[row_off * cols..(row_off + rows) * cols].to_vec();
+        if let Some(order) = head_order {
+            reorder_head_rows(&mut slice, order, cols);
+        }
+        let sub = crate::tensor::FloatTensor::new(slice, vec![rows, cols]);
+        out.push(build_linear(sub, ctx));
+        row_off += rows;
+    }
+    Ok(out)
+}
+
 /// Reorders rows within each head-sized block: destination row `i` of a
 /// block takes source row `order[i]`. `row_len` is 1 for bias vectors.
 /// The caller has checked the data is `n_heads * order.len()` rows long.
@@ -190,9 +266,9 @@ const ROPE_TABLES_ALLOWANCE: u64 = 128 * 1024 * 1024;
 
 /// Bytes the model's weights will take in the GPU weights heap, from the
 /// GGUF's tensor directory alone (nothing is read or allocated):
-/// - 2-D block matrices: packed size when they stay quantized on the GPU
+/// - 2-D block matrices and the output head (`output.weight` or tied
+///   `token_embd.weight`): packed size when they stay quantized on the GPU
 ///   (Q4_K, Q6_K, Q8_0, unless `CORTEX_GPU_WEIGHTS=f16`), else f16;
-/// - the output head, `output.weight` or the tied embedding: f16;
 /// - 1-D tensors in the blocks and the final norm (norms, biases): f32;
 /// - a fixed allowance for the RoPE tables.
 ///
@@ -200,22 +276,26 @@ const ROPE_TABLES_ALLOWANCE: u64 = 128 * 1024 * 1024;
 /// harmless (a little unused VRAM); under-counting fails the load.
 pub fn estimate_gpu_weight_bytes(gguf: &GgufFile) -> u64 {
     let quant = gpu_quant_enabled();
+    let matrix_bytes = |info: &crate::gguf::TensorInfo| -> u64 {
+        let n = info.n_elements;
+        if quant && info.shape.len() == 2 {
+            if let Some(b) = crate::ops::gpu_quant::packed_bytes(info.ggml_type, info.shape[0], info.shape[1]) {
+                return b as u64;
+            }
+        }
+        n * 2
+    };
     let mut total = ROPE_TABLES_ALLOWANCE;
     let mut head_seen = false;
     for (name, info) in gguf.tensors() {
         let n = info.n_elements;
         let bytes = if name == "output.weight" {
             head_seen = true;
-            n * 2
+            matrix_bytes(info)
         } else if name == "output_norm.weight" || (name.starts_with("blk.") && info.shape.len() < 2) {
             n * 4
         } else if name.starts_with("blk.") && info.shape.len() == 2 {
-            let packed = if quant {
-                crate::ops::gpu_quant::packed_bytes(info.ggml_type, info.shape[0], info.shape[1])
-            } else {
-                None
-            };
-            packed.map_or(n * 2, |b| b as u64)
+            matrix_bytes(info)
         } else {
             0
         };
@@ -223,7 +303,7 @@ pub fn estimate_gpu_weight_bytes(gguf: &GgufFile) -> u64 {
     }
     if !head_seen {
         if let Some(e) = gguf.tensor_info("token_embd.weight") {
-            total = total.saturating_add(e.n_elements * 2);
+            total = total.saturating_add(matrix_bytes(e));
         }
     }
     total
@@ -259,7 +339,7 @@ pub fn rope_layout_for(arch: &str) -> Result<RoPELayout, GgufError> {
     ];
     // llama.cpp `LLAMA_ROPE_TYPE_NORM` list.
     const INTERLEAVED: &[&str] = &[
-        "llama", "llama4", "mistral", "mixtral", "deci", "baichuan",
+        "llama", "llama4", "mistral", "mistral3", "devstral", "mixtral", "deci", "baichuan",
         "starcoder", "internlm2", "minicpm", "xverse", "command-r", "cohere2",
         "olmo", "arctic", "deepseek", "deepseek2", "chatglm", "granite",
         "granitemoe", "chameleon", "bailingmoe",
@@ -344,7 +424,7 @@ pub fn load_from_gguf(
     match crate::chat_format::ChatFormat::detect_with_source(&tokenizer) {
         (format, crate::chat_format::FormatSource::UnknownTemplate) => tracing::warn!(
             ?format,
-            "the model's chat template is not a format cortex implements (ChatML, Llama 3); \
+            "the model's chat template is not a format cortex implements (ChatML, Phi4, Llama 3, Mistral); \
              prompts use the format guessed from its vocabulary and may not match its training"
         ),
         (format, source) => info!(?format, ?source, "chat format"),
@@ -399,14 +479,35 @@ pub fn load_from_gguf(
         RoPELayout::Halved => None,
     };
     info!(arch, ?rope_layout, "RoPE layout");
-    if let Some(scaling) = &config.rope_scaling {
-        tracing::warn!(
-            arch,
-            scaling = %scaling,
-            context_length = config.context_length,
-            "the model declares RoPE scaling that cortex does not implement; \
-             positions beyond the original (unscaled) context will degrade"
-        );
+    match config.rope_scaling.as_deref() {
+        Some("yarn") => {
+            let factor = config.rope_scaling_factor.unwrap_or(1.0);
+            let orig_ctx = config.rope_orig_context.unwrap_or(config.context_length);
+            let beta_fast = config.rope_yarn_beta_fast.unwrap_or(32.0);
+            let beta_slow = config.rope_yarn_beta_slow.unwrap_or(1.0);
+            info!(
+                arch,
+                factor,
+                orig_ctx,
+                beta_fast,
+                beta_slow,
+                "applying YaRN RoPE scaling"
+            );
+        }
+        Some("linear") => {
+            let factor = config.rope_scaling_factor.unwrap_or(1.0);
+            info!(arch, factor, "applying linear RoPE scaling");
+        }
+        Some(scaling) => {
+            tracing::warn!(
+                arch,
+                scaling = %scaling,
+                context_length = config.context_length,
+                "the model declares RoPE scaling that cortex does not implement; \
+                 positions beyond the original (unscaled) context will degrade"
+            );
+        }
+        None => {}
     }
     // The FFN is SiLU-gated on every path; a model that needs another
     // activation must not load silently wrong (review #18).
@@ -456,9 +557,31 @@ pub fn load_from_gguf(
 
     for i in 0..config.n_layers as usize {
         let order = qk_head_order.as_deref();
-        let q_proj = load_qk_layer(&gguf, &format!("blk.{i}.attn_q.weight"), &ctx, [q_dim, embed_dim], order)?;
-        let k_proj = load_qk_layer(&gguf, &format!("blk.{i}.attn_k.weight"), &ctx, [kv_dim, embed_dim], order)?;
-        let v_proj = load_linear_layer(&gguf, &format!("blk.{i}.attn_v.weight"), &ctx, [kv_dim, embed_dim])?;
+        // Attention Q/K/V projections: separate (`attn_q`/`attn_k`/`attn_v`)
+        // or fused (`attn_qkv`, as in Microsoft Phi-3 / Phi-4, stacked [Q; K; V]).
+        let (q_proj, k_proj, v_proj) = if gguf.tensor_info(&format!("blk.{i}.attn_q.weight")).is_some() {
+            let q = load_qk_layer(&gguf, &format!("blk.{i}.attn_q.weight"), &ctx, [q_dim, embed_dim], order)?;
+            let k = load_qk_layer(&gguf, &format!("blk.{i}.attn_k.weight"), &ctx, [kv_dim, embed_dim], order)?;
+            let v = load_linear_layer(&gguf, &format!("blk.{i}.attn_v.weight"), &ctx, [kv_dim, embed_dim])?;
+            (q, k, v)
+        } else if gguf.tensor_info(&format!("blk.{i}.attn_qkv.weight")).is_some() {
+            if i == 0 {
+                info!("splitting fused attn_qkv.weight into Q/K/V projections (Phi-3/Phi-4 layout)");
+            }
+            let mut parts = load_split_linear_layers(
+                &gguf,
+                &format!("blk.{i}.attn_qkv.weight"),
+                &ctx,
+                embed_dim,
+                &[(q_dim, order), (kv_dim, order), (kv_dim, None)],
+            )?;
+            let v = parts.pop().unwrap();
+            let k = parts.pop().unwrap();
+            let q = parts.pop().unwrap();
+            (q, k, v)
+        } else {
+            return Err(GgufError::MissingMetadata(format!("blk.{i}.attn_q.weight")));
+        };
         let o_proj = load_linear_layer(&gguf, &format!("blk.{i}.attn_output.weight"), &ctx, [embed_dim, q_dim])?;
 
         let mut attention = MultiHeadAttention::with_rope_layout(
@@ -469,8 +592,32 @@ pub fn load_from_gguf(
         if let Some(factors) = &rope_freq_factors {
             attention.set_rope_freq_factors(factors);
         }
+        match config.rope_scaling.as_deref() {
+            Some("yarn") => {
+                let factor = config.rope_scaling_factor.unwrap_or(1.0);
+                let orig_ctx = config.rope_orig_context.unwrap_or(config.context_length) as usize;
+                let beta_fast = config.rope_yarn_beta_fast.unwrap_or(32.0);
+                let beta_slow = config.rope_yarn_beta_slow.unwrap_or(1.0);
+                if (factor - 1.0).abs() >= f32::EPSILON {
+                    attention.set_rope_yarn_scaling(
+                        config.rope_theta,
+                        factor,
+                        orig_ctx,
+                        beta_fast,
+                        beta_slow,
+                    );
+                }
+            }
+            Some("linear") => {
+                let factor = config.rope_scaling_factor.unwrap_or(1.0);
+                if (factor - 1.0).abs() >= f32::EPSILON {
+                    attention.set_rope_linear_scaling(factor);
+                }
+            }
+            _ => {}
+        }
 
-        // Optional attention biases (Qwen2 has Q/K/V biases)
+        // Optional attention biases (separate Q/K/V as in Qwen2, or fused attn_qkv.bias)
         if gguf.tensor_info(&format!("blk.{i}.attn_q.bias")).is_some() {
             let mut q_bias = load_vector(&gguf, &format!("blk.{i}.attn_q.bias"), q_dim)?;
             let mut k_bias = load_vector(&gguf, &format!("blk.{i}.attn_k.bias"), kv_dim)?;
@@ -483,9 +630,24 @@ pub fn load_from_gguf(
                 info!("loading attention biases (Q/K/V)");
             }
             attention.set_biases(q_bias, k_bias, v_bias);
+        } else if gguf.tensor_info(&format!("blk.{i}.attn_qkv.bias")).is_some() {
+            let qkv_bias = load_vector(&gguf, &format!("blk.{i}.attn_qkv.bias"), q_dim + 2 * kv_dim)?;
+            let mut q_bias = qkv_bias[..q_dim].to_vec();
+            let mut k_bias = qkv_bias[q_dim..q_dim + kv_dim].to_vec();
+            let v_bias = qkv_bias[q_dim + kv_dim..].to_vec();
+            if let Some(order) = order {
+                reorder_head_rows(&mut q_bias, order, 1);
+                reorder_head_rows(&mut k_bias, order, 1);
+            }
+            if i == 0 {
+                info!("loading fused attention biases (attn_qkv.bias)");
+            }
+            attention.set_biases(q_bias, k_bias, v_bias);
         }
 
-        // Build FFN: MoE or dense SwiGLU.
+        // Build FFN: MoE or dense SwiGLU (separate ffn_gate + ffn_up, or fused
+        // ffn_up of shape [2*intermediate, embed_dim] stacked [gate; up] as in
+        // Microsoft Phi-3 / Phi-4).
         let ffn: Box<dyn crate::layers::ffn::FeedForward> = if let Some(n_experts) = config.expert_count {
             let n_experts = n_experts as usize;
             let top_k = config.expert_used_count.unwrap_or(2) as usize;
@@ -505,9 +667,24 @@ pub fn load_from_gguf(
             }
 
             Box::new(crate::layers::moe::MoELayer::new(experts, router, top_k))
-        } else {
+        } else if gguf.tensor_info(&format!("blk.{i}.ffn_gate.weight")).is_some() {
             let gate_proj = load_linear_layer(&gguf, &format!("blk.{i}.ffn_gate.weight"), &ctx, [intermediate, embed_dim])?;
             let up_proj = load_linear_layer(&gguf, &format!("blk.{i}.ffn_up.weight"), &ctx, [intermediate, embed_dim])?;
+            let down_proj = load_linear_layer(&gguf, &format!("blk.{i}.ffn_down.weight"), &ctx, [embed_dim, intermediate])?;
+            Box::new(SwiGLU::new(gate_proj, up_proj, down_proj))
+        } else {
+            if i == 0 {
+                info!("splitting fused ffn_up.weight into gate/up projections (Phi-3/Phi-4 layout)");
+            }
+            let mut parts = load_split_linear_layers(
+                &gguf,
+                &format!("blk.{i}.ffn_up.weight"),
+                &ctx,
+                embed_dim,
+                &[(intermediate, None), (intermediate, None)],
+            )?;
+            let up_proj = parts.pop().unwrap();
+            let gate_proj = parts.pop().unwrap();
             let down_proj = load_linear_layer(&gguf, &format!("blk.{i}.ffn_down.weight"), &ctx, [embed_dim, intermediate])?;
             Box::new(SwiGLU::new(gate_proj, up_proj, down_proj))
         };
@@ -536,30 +713,65 @@ pub fn load_from_gguf(
     // Final norm (#19: length-checked; it was compared to nothing at all)
     let final_norm = load_norm(&gguf, "output_norm.weight", embed_dim, config.rms_norm_eps)?;
 
-    // Output projection
-    let output_proj = if let Some(_out_info) = gguf.tensor_info("output.weight") {
-        let out_tensor = gguf.load_float("output.weight")?;
-        expect_shape(&out_tensor, "output.weight", &[vocab, embed_dim])?;
-        info!(shape = ?out_tensor.shape(), "loaded output projection (float)");
+    // Output projection — keeps Q4_K / Q6_K / Q8_0 weights quantized on the
+    // GPU (for both untied `output.weight` and tied `token_embd.weight`) so
+    // the LM head avoids a 1–3 GB CPU f32 expansion and ~3x VRAM / bandwidth
+    // overhead. CPU embedding lookup still reads `embedding` directly.
+    let output_proj = if gguf.tensor_info("output.weight").is_some() {
+        let layer = load_linear_layer(&gguf, "output.weight", &ctx, [vocab, embed_dim])?;
+        info!(vocab, embed_dim, "loaded output projection");
+        OutputProjection::Linear(layer)
+    } else {
         #[cfg(feature = "gpu")]
-        if let Some(gpu) = ctx.gpu {
-            if out_tensor.shape().len() == 2 && out_tensor.shape()[1] % 2 == 0 {
-                let gpu_layer = crate::layers::gpu_floatlinear::GpuFloatLinear::from_float_tensor(
-                    gpu.clone(), out_tensor,
-                );
-                OutputProjection::Linear(Box::new(gpu_layer))
-            } else {
-                OutputProjection::Float(out_tensor)
+        let tied_gpu = if let (Some(gpu), true) = (ctx.gpu, gpu_quant_enabled()) {
+            let info = gguf
+                .tensor_info("token_embd.weight")
+                .ok_or_else(|| GgufError::MissingMetadata("token_embd.weight".to_string()))?
+                .clone();
+            let raw = gguf.read_tensor_data_pub(&info)?;
+            match crate::ops::gpu_quant::pack(info.ggml_type, &raw, vocab, embed_dim) {
+                Ok(packed) => {
+                    info!(
+                        format = ?packed.format,
+                        bytes_mb = packed.bytes() / (1024 * 1024),
+                        "using quantized GPU-resident tied embedding for output projection"
+                    );
+                    Some(OutputProjection::Linear(Box::new(
+                        crate::layers::gpu_floatlinear::GpuFloatLinear::from_packed(
+                            gpu.clone(),
+                            packed,
+                        ),
+                    )))
+                }
+                Err(crate::ops::gpu_quant::PackError::Unsupported(_)) => None,
+                Err(e) => {
+                    return Err(GgufError::InvalidConfig {
+                        key: "token_embd.weight".to_string(),
+                        value: format!("{e:?}"),
+                        reason: "quantized tensor bytes do not match its shape",
+                    });
+                }
             }
         } else {
-            OutputProjection::Float(out_tensor)
-        }
+            None
+        };
         #[cfg(not(feature = "gpu"))]
-        OutputProjection::Float(out_tensor)
-    } else {
-        info!("using tied embedding for output projection");
-        OutputProjection::TiedEmbedding
+        let tied_gpu: Option<OutputProjection> = None;
+
+        if let Some(proj) = tied_gpu {
+            proj
+        } else {
+            info!("using tied embedding for output projection");
+            OutputProjection::TiedEmbedding
+        }
     };
+
+    // Drain wgpu's staging belt after uploading the LM head (up to ~1 GB).
+    #[cfg(feature = "gpu")]
+    if let Some(gpu) = ctx.gpu.as_ref() {
+        gpu.queue.submit(std::iter::empty());
+        let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    }
 
     let model = TransformerModel::new(embedding, blocks, final_norm, output_proj);
     info!(
@@ -774,7 +986,7 @@ mod tests {
         for a in ["qwen2", "qwen3", "phi3", "gemma2", "stablelm", "starcoder2", "gptneox", "olmo2"] {
             assert!(matches!(rope_layout_for(a), Ok(RoPELayout::Halved)), "{a}");
         }
-        for a in ["llama", "mistral", "deepseek2", "granite", "internlm2", "olmo", "command-r"] {
+        for a in ["llama", "mistral", "mistral3", "devstral", "deepseek2", "granite", "internlm2", "olmo", "command-r"] {
             assert!(matches!(rope_layout_for(a), Ok(RoPELayout::Interleaved)), "{a}");
         }
         match rope_layout_for("made-up-arch") {
@@ -819,6 +1031,242 @@ mod tests {
         match load(tiny_model(&Corrupt { head_count: Some(0), ..Default::default() })) {
             Err(GgufError::InvalidConfig { key, .. }) => assert_eq!(key, "attention.head_count"),
             other => panic!("expected InvalidConfig, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    /// Phi-4 (`phi3` architecture) stores fused `attn_qkv.weight` ([Q; K; V])
+    /// and fused `ffn_up.weight` ([gate; up]). Verify loading them produces
+    /// bit-identical CPU logits to an equivalent split-tensor model, and
+    /// detects `ChatFormat::Phi4` from `<|im_sep|>`.
+    #[test]
+    fn phi4_fused_qkv_and_gate_up_matches_split_model() {
+        let (vocab, embed, n_heads, n_kv_heads, head_dim, inter) = (16usize, 8usize, 2usize, 1usize, 4usize, 16usize);
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+
+        let mut rng = 0x5048_4934_u64;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 33) as i32 % 200 - 100) as f32 * 0.01
+        };
+        let mut mk = |n: usize| -> Vec<f32> { (0..n).map(|_| next_f32()).collect() };
+
+        let emb = mk(vocab * embed);
+        let wq = mk(q_dim * embed);
+        let wk = mk(kv_dim * embed);
+        let wv = mk(kv_dim * embed);
+        let wo = mk(embed * q_dim);
+        let wgate = mk(inter * embed);
+        let wup = mk(inter * embed);
+        let wdown = mk(embed * inter);
+        let anorm = vec![1.0f32; embed];
+        let fnorm = vec![1.0f32; embed];
+        let onorm = vec![1.0f32; embed];
+        let out_w = mk(vocab * embed);
+
+        let to_bytes = |v: &[f32]| -> Vec<u8> { bytemuck::cast_slice(v).to_vec() };
+
+        let build = |fused: bool| -> Vec<u8> {
+            let mut b = GgufBuilder::new();
+            b.add_metadata_string("general.architecture", "phi3");
+            b.add_metadata_u32("phi3.embedding_length", embed as u32);
+            b.add_metadata_u32("phi3.block_count", 1);
+            b.add_metadata_u32("phi3.attention.head_count", n_heads as u32);
+            b.add_metadata_u32("phi3.attention.head_count_kv", n_kv_heads as u32);
+            b.add_metadata_u32("phi3.context_length", 128);
+            b.add_metadata_u32("phi3.feed_forward_length", inter as u32);
+            b.add_metadata_f32("phi3.rope.freq_base", 250_000.0);
+            b.add_metadata_f32("phi3.attention.layer_norm_rms_epsilon", 1e-5);
+            b.add_metadata_string(
+                "tokenizer.chat_template",
+                "{% for m in messages %}<|im_start|>{{m.role}}<|im_sep|>{{m.content}}<|im_end|>{% endfor %}<|im_start|>assistant<|im_sep|>",
+            );
+            let mut toks: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+            toks[13] = "<|im_start|>".into();
+            toks[14] = "<|im_sep|>".into();
+            toks[15] = "<|im_end|>".into();
+            let mut types = vec![1i32; vocab];
+            types[13] = 3;
+            types[14] = 3;
+            types[15] = 3;
+            let tok_refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+            b.add_metadata_array_string("tokenizer.ggml.tokens", &tok_refs);
+            b.add_metadata_array_i32("tokenizer.ggml.token_type", &types);
+
+            b.add_tensor("token_embd.weight", &[vocab as u64, embed as u64], F32, to_bytes(&emb));
+            b.add_tensor("blk.0.attn_norm.weight", &[embed as u64], F32, to_bytes(&anorm));
+            if fused {
+                let mut qkv = Vec::with_capacity((q_dim + 2 * kv_dim) * embed);
+                qkv.extend_from_slice(&wq);
+                qkv.extend_from_slice(&wk);
+                qkv.extend_from_slice(&wv);
+                b.add_tensor("blk.0.attn_qkv.weight", &[(q_dim + 2 * kv_dim) as u64, embed as u64], F32, to_bytes(&qkv));
+            } else {
+                b.add_tensor("blk.0.attn_q.weight", &[q_dim as u64, embed as u64], F32, to_bytes(&wq));
+                b.add_tensor("blk.0.attn_k.weight", &[kv_dim as u64, embed as u64], F32, to_bytes(&wk));
+                b.add_tensor("blk.0.attn_v.weight", &[kv_dim as u64, embed as u64], F32, to_bytes(&wv));
+            }
+            b.add_tensor("blk.0.attn_output.weight", &[embed as u64, q_dim as u64], F32, to_bytes(&wo));
+            b.add_tensor("blk.0.ffn_norm.weight", &[embed as u64], F32, to_bytes(&fnorm));
+            if fused {
+                let mut gu = Vec::with_capacity(2 * inter * embed);
+                gu.extend_from_slice(&wgate);
+                gu.extend_from_slice(&wup);
+                b.add_tensor("blk.0.ffn_up.weight", &[(2 * inter) as u64, embed as u64], F32, to_bytes(&gu));
+            } else {
+                b.add_tensor("blk.0.ffn_gate.weight", &[inter as u64, embed as u64], F32, to_bytes(&wgate));
+                b.add_tensor("blk.0.ffn_up.weight", &[inter as u64, embed as u64], F32, to_bytes(&wup));
+            }
+            b.add_tensor("blk.0.ffn_down.weight", &[embed as u64, inter as u64], F32, to_bytes(&wdown));
+            b.add_tensor("output_norm.weight", &[embed as u64], F32, to_bytes(&onorm));
+            b.add_tensor("output.weight", &[vocab as u64, embed as u64], F32, to_bytes(&out_w));
+            b.build()
+        };
+
+        let split_loaded = load(build(false)).expect("split phi3 model should load");
+        let fused_loaded = load(build(true)).expect("fused phi4 model should load");
+
+        assert_eq!(
+            crate::chat_format::ChatFormat::detect_with_source(&fused_loaded.tokenizer),
+            (crate::chat_format::ChatFormat::Phi4, crate::chat_format::FormatSource::Template),
+        );
+
+        let tokens = [1u32, 3, 7, 2];
+        let split_logits = split_loaded.model.forward(&tokens, 0);
+        let fused_logits = fused_loaded.model.forward(&tokens, 0);
+        assert_eq!(split_logits.len(), fused_logits.len());
+        for (i, (a, b)) in split_logits.iter().zip(&fused_logits).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "logit {i} differs: split={a} fused={b}");
+        }
+
+        // Also verify GPU-resident loading + DecodeCache 1-token decode parity.
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = crate::compute::wgpu_backend::GpuDevice::try_new() {
+            let gpu = Arc::new(gpu);
+            let gguf = GgufFile::open_bytes(build(true)).expect("open fused phi4 bytes");
+            let loaded_gpu = load_from_gguf(gguf, Some(gpu.clone())).expect("gpu load fused phi4");
+            let engine = crate::layers::gpu_engine::GpuEngine::with_max_seq(loaded_gpu.model, gpu.clone(), 16);
+            let mut cache = crate::layers::gpu_kv_cache::GpuKvCache::new(gpu, 1, n_kv_heads, head_dim, 16);
+            let mut gpu_last = Vec::new();
+            for &tok in &tokens {
+                gpu_last = engine
+                    .forward_full_gpu_with_cache_inject_last_logits(&[tok], &mut cache, &[])
+                    .expect("Phi-4 DecodeCache logits");
+            }
+            let cpu_last = &split_logits[(tokens.len() - 1) * vocab..];
+            for (i, (c, g)) in cpu_last.iter().zip(&gpu_last).enumerate() {
+                assert!((c - g).abs() < 2e-2, "GPU Phi-4 logit {i}: cpu={c} gpu={g}");
+            }
+        }
+    }
+
+    /// Ministral 3 (`mistral3` architecture): interleaved RoPE, explicit
+    /// `attention.key_length` (where `n_heads * head_dim != embed_dim`),
+    /// YaRN RoPE scaling, and `[SYSTEM_PROMPT]`/`[INST]` chat template.
+    #[test]
+    fn mistral3_yarn_key_length_and_chat_format_matches_gpu() {
+        // embed=12, n_heads=2, key_length=4 => q_dim=8 != embed_dim=12!
+        let (vocab, embed, n_heads, n_kv_heads, head_dim, inter) = (16usize, 12usize, 2usize, 1usize, 4usize, 16usize);
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+
+        let mut rng = 0x4D33_5452_u64;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 33) as i32 % 200 - 100) as f32 * 0.01
+        };
+        let mut mk = |n: usize| -> Vec<f32> { (0..n).map(|_| next_f32()).collect() };
+        let to_bytes = |v: &[f32]| -> Vec<u8> { bytemuck::cast_slice(v).to_vec() };
+
+        let emb = mk(vocab * embed);
+        let wq = mk(q_dim * embed);
+        let wk = mk(kv_dim * embed);
+        let wv = mk(kv_dim * embed);
+        let wo = mk(embed * q_dim);
+        let wgate = mk(inter * embed);
+        let wup = mk(inter * embed);
+        let wdown = mk(embed * inter);
+        let norm = vec![1.0f32; embed];
+        let out_w = mk(vocab * embed);
+
+        let build = || -> Vec<u8> {
+            let mut b = GgufBuilder::new();
+            b.add_metadata_string("general.architecture", "mistral3");
+            b.add_metadata_u32("mistral3.embedding_length", embed as u32);
+            b.add_metadata_u32("mistral3.block_count", 1);
+            b.add_metadata_u32("mistral3.attention.head_count", n_heads as u32);
+            b.add_metadata_u32("mistral3.attention.head_count_kv", n_kv_heads as u32);
+            b.add_metadata_u32("mistral3.attention.key_length", head_dim as u32);
+            b.add_metadata_u32("mistral3.context_length", 262_144);
+            b.add_metadata_u32("mistral3.feed_forward_length", inter as u32);
+            b.add_metadata_f32("mistral3.rope.freq_base", 1_000_000_000.0);
+            b.add_metadata_f32("mistral3.attention.layer_norm_rms_epsilon", 1e-5);
+            b.add_metadata_string("mistral3.rope.scaling.type", "yarn");
+            b.add_metadata_f32("mistral3.rope.scaling.factor", 16.0);
+            b.add_metadata_u32("mistral3.rope.scaling.original_context_length", 16384);
+            b.add_metadata_string("tokenizer.ggml.pre", "tekken");
+            b.add_metadata_string(
+                "tokenizer.chat_template",
+                "[SYSTEM_PROMPT]{{sys}}[/SYSTEM_PROMPT][INST]{{user}}[/INST]",
+            );
+            let mut toks: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+            toks[12] = "[SYSTEM_PROMPT]".into();
+            toks[13] = "[/SYSTEM_PROMPT]".into();
+            toks[14] = "[INST]".into();
+            toks[15] = "[/INST]".into();
+            let mut types = vec![1i32; vocab];
+            for idx in 12..16 { types[idx] = 3; }
+            let tok_refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+            b.add_metadata_array_string("tokenizer.ggml.tokens", &tok_refs);
+            b.add_metadata_array_i32("tokenizer.ggml.token_type", &types);
+
+            b.add_tensor("token_embd.weight", &[vocab as u64, embed as u64], F32, to_bytes(&emb));
+            b.add_tensor("blk.0.attn_norm.weight", &[embed as u64], F32, to_bytes(&norm));
+            b.add_tensor("blk.0.attn_q.weight", &[q_dim as u64, embed as u64], F32, to_bytes(&wq));
+            b.add_tensor("blk.0.attn_k.weight", &[kv_dim as u64, embed as u64], F32, to_bytes(&wk));
+            b.add_tensor("blk.0.attn_v.weight", &[kv_dim as u64, embed as u64], F32, to_bytes(&wv));
+            b.add_tensor("blk.0.attn_output.weight", &[embed as u64, q_dim as u64], F32, to_bytes(&wo));
+            b.add_tensor("blk.0.ffn_norm.weight", &[embed as u64], F32, to_bytes(&norm));
+            b.add_tensor("blk.0.ffn_gate.weight", &[inter as u64, embed as u64], F32, to_bytes(&wgate));
+            b.add_tensor("blk.0.ffn_up.weight", &[inter as u64, embed as u64], F32, to_bytes(&wup));
+            b.add_tensor("blk.0.ffn_down.weight", &[embed as u64, inter as u64], F32, to_bytes(&wdown));
+            b.add_tensor("output_norm.weight", &[embed as u64], F32, to_bytes(&norm));
+            b.add_tensor("output.weight", &[vocab as u64, embed as u64], F32, to_bytes(&out_w));
+            b.build()
+        };
+
+        let cpu_loaded = load(build()).expect("mistral3 cpu load");
+        assert_eq!(cpu_loaded.config.head_dim(), 4);
+        assert_eq!(cpu_loaded.config.rope_scaling.as_deref(), Some("yarn"));
+        assert_eq!(
+            crate::chat_format::ChatFormat::detect_with_source(&cpu_loaded.tokenizer),
+            (crate::chat_format::ChatFormat::Mistral, crate::chat_format::FormatSource::Template),
+        );
+        // Verify YaRN actually scaled the lowest-frequency RoPE component.
+        let unscaled = crate::layers::rope::RoPE::new(head_dim, 1_000_000_000.0);
+        let scaled = cpu_loaded.model.blocks()[0].attention().rope().inv_freq();
+        assert!(scaled[1] < unscaled.inv_freq()[1], "YaRN should scale low frequency");
+
+        let tokens = [1u32, 4, 9, 2];
+        let cpu_logits = cpu_loaded.model.forward(&tokens, 0);
+
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = crate::compute::wgpu_backend::GpuDevice::try_new() {
+            let gpu = Arc::new(gpu);
+            let gguf = GgufFile::open_bytes(build()).expect("open mistral3 bytes");
+            let gpu_loaded = load_from_gguf(gguf, Some(gpu.clone())).expect("mistral3 gpu load");
+            let engine = crate::layers::gpu_engine::GpuEngine::with_max_seq(gpu_loaded.model, gpu.clone(), 16);
+            let mut cache = crate::layers::gpu_kv_cache::GpuKvCache::new(gpu, 1, n_kv_heads, head_dim, 16);
+            let mut gpu_last = Vec::new();
+            for &tok in &tokens {
+                gpu_last = engine
+                    .forward_full_gpu_with_cache_inject_last_logits(&[tok], &mut cache, &[])
+                    .expect("Mistral3 DecodeCache logits");
+            }
+            let cpu_last = &cpu_logits[(tokens.len() - 1) * vocab..];
+            for (i, (c, g)) in cpu_last.iter().zip(&gpu_last).enumerate() {
+                assert!((c - g).abs() < 2e-2, "GPU Mistral3 logit {i}: cpu={c} gpu={g}");
+            }
         }
     }
 }

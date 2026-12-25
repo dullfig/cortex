@@ -11,10 +11,10 @@ use super::*;
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct RmsNormBatchParams {
-    n: u32,
-    eps: f32,
-    n_tokens: u32,
-    _pad: u32,
+    pub(super) n: u32,
+    pub(super) eps: f32,
+    pub(super) n_tokens: u32,
+    pub(super) _pad: u32,
 }
 
 /// Params struct for the rope_batch shader. Layout must match
@@ -22,14 +22,14 @@ pub(super) struct RmsNormBatchParams {
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct RopeBatchParams {
-    n_heads: u32,
-    head_dim: u32,
-    start_pos: u32,
-    half_dim: u32,
-    n_tokens: u32,
-    _p1: u32,
-    _p2: u32,
-    _p3: u32,
+    pub(super) n_heads: u32,
+    pub(super) head_dim: u32,
+    pub(super) start_pos: u32,
+    pub(super) half_dim: u32,
+    pub(super) n_tokens: u32,
+    pub(super) _p1: u32,
+    pub(super) _p2: u32,
+    pub(super) _p3: u32,
 }
 
 /// Params struct for the attn_score_batch shader. Twelve u32s; the trailing
@@ -75,43 +75,86 @@ pub(super) struct AttnValueBatchParams {
     n_tokens: u32,
 }
 
+/// Params struct for the single-pass `attn_decode` shader. Eight u32s.
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct AttnDecodeParams {
+    pub(super) n_heads: u32,
+    pub(super) n_kv_heads: u32,
+    pub(super) head_dim: u32,
+    pub(super) seq_len: u32,
+    pub(super) scores_stride: u32,
+    pub(super) heads_per_kv: u32,
+    pub(super) kv_dim_half: u32,
+    pub(super) scale: f32,
+}
+
 /// Params struct for the silu_mul_batch shader. Two u32s.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct SiluMulBatchParams {
-    n: u32,
-    n_tokens: u32,
+    pub(super) n: u32,
+    pub(super) n_tokens: u32,
 }
 
 /// Params struct for the kv_write_batch shader. Four u32s.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct KvWriteBatchParams {
-    kv_dim: u32,
-    start_pos: u32,
-    n_tokens: u32,
+    pub(super) kv_dim: u32,
+    pub(super) start_pos: u32,
+    pub(super) n_tokens: u32,
     /// Invocations per dispatch row (review #26): `65535 · 128`, so a
     /// dispatch folded into `gid.y` addresses the right slot.
-    x_stride: u32,
+    pub(super) x_stride: u32,
 }
 
 /// Params struct for the add_inplace_batch shader. Two u32s.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct AddInplaceBatchParams {
-    n: u32,
-    n_tokens: u32,
+    pub(super) n: u32,
+    pub(super) n_tokens: u32,
 }
 
 /// Params struct for the argmax_vocab shader. Two u32s.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct ArgmaxVocabParams {
-    n: u32,
-    _pad: u32,
+    pub(super) n: u32,
+    pub(super) _pad: u32,
 }
 
 impl GpuEngine {
+    /// Compute `(dx, dy)` workgroup counts for f32-output decode matmul shaders
+    /// (`matmul_pin` / `main_fout`). Subgroup-32 shaders process 16 rows per WG
+    /// (4 warps × 4 rows/warp); legacy shaders process 1 row per WG.
+    pub(super) fn decode_matmul_fout_groups(&self, rows: usize) -> (u32, u32) {
+        let groups = if self.gpu.use_subgroup_32 {
+            (rows + 15) / 16
+        } else {
+            rows
+        };
+        let dx = groups.min(65535) as u32;
+        let dy = ((groups + 65534) / 65535) as u32;
+        (dx, dy)
+    }
+
+    /// Compute `(dx, dy)` workgroup counts for packed-f16-output decode matmul
+    /// shaders (`matmul_pin_pout` / `main_pout`). Subgroup-32 shaders process
+    /// 8 row-pairs (= 16 rows) per WG (4 warps × 2 pairs/warp); legacy shaders
+    /// process 1 row-pair per WG.
+    pub(super) fn decode_matmul_pout_groups(&self, row_pairs: usize) -> (u32, u32) {
+        let groups = if self.gpu.use_subgroup_32 {
+            (row_pairs + 7) / 8
+        } else {
+            row_pairs
+        };
+        let dx = groups.min(65535) as u32;
+        let dy = ((groups + 65534) / 65535) as u32;
+        (dx, dy)
+    }
+
     /// Dispatch RMSNorm into `out_buf` from `in_buf`, using `weight_buf` for
     /// the per-feature scale. Both buffers are `[n_tokens, n]` flat. One
     /// workgroup per token via `rmsnorm_batch`.
@@ -377,8 +420,7 @@ impl GpuEngine {
         // Threshold of 16 = TILE_N is the natural cutoff.
         // Overridable for A/B testing via CORTEX_MATMUL_SHARED_THRESHOLD
         // (set to usize::MAX-equivalent like 999999 to force legacy).
-        let threshold: usize = std::env::var("CORTEX_MATMUL_SHARED_THRESHOLD")
-            .ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+        let threshold = self.env.matmul_shared_threshold;
         if n_tokens >= threshold {
             self.dispatch_matmul_shared_inner_in_pass(pass, float, in_buf, out_buf, n_tokens);
         } else {
@@ -583,9 +625,7 @@ impl GpuEngine {
             ],
         );
 
-        let rows = float.out_features();
-        let dx = (rows.min(65535)) as u32;
-        let dy = ((rows + 65534) / 65535) as u32;
+        let (dx, dy) = self.decode_matmul_fout_groups(float.out_features());
         let dz = n_tokens as u32;
 
         pass.set_pipeline(pipeline);
@@ -671,8 +711,7 @@ impl GpuEngine {
         );
 
         let row_pairs = (float.out_features() + 1) / 2;
-        let dx = (row_pairs.min(65535)) as u32;
-        let dy = ((row_pairs + 65534) / 65535) as u32;
+        let (dx, dy) = self.decode_matmul_pout_groups(row_pairs);
         let dz = n_tokens as u32;
 
         pass.set_pipeline(pipeline);
@@ -697,8 +736,7 @@ impl GpuEngine {
             .unwrap_or_else(|| panic!(
                 "dispatch_linear_batch_packed_io_in_pass: expected GpuFloatLinear \
                  (concrete type: {:?})", layer));
-        let threshold = std::env::var("CORTEX_MATMUL_SHARED_THRESHOLD")
-            .ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(16);
+        let threshold = self.env.matmul_shared_threshold;
         if n_tokens >= threshold {
             self.dispatch_matmul_shared_pin_pout_inner_in_pass(pass, float, in_packed_buf, out_packed_buf, n_tokens);
         } else {
@@ -725,8 +763,7 @@ impl GpuEngine {
                     "dispatch_matmul_packed_input_in_pass: layer is not GpuFloatLinear \
                      (concrete type: {:?})", layer)
             });
-        let threshold: usize = std::env::var("CORTEX_MATMUL_SHARED_THRESHOLD")
-            .ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+        let threshold = self.env.matmul_shared_threshold;
         if n_tokens >= threshold {
             self.dispatch_matmul_shared_pin_fout_inner_in_pass(pass, float, in_buf, out_buf, n_tokens);
         } else {
@@ -813,8 +850,7 @@ impl GpuEngine {
             .unwrap_or_else(|| panic!(
                 "dispatch_linear_batch_packed_io_into: expected GpuFloatLinear \
                  (concrete type: {:?})", layer));
-        let threshold = std::env::var("CORTEX_MATMUL_SHARED_THRESHOLD")
-            .ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(16);
+        let threshold = self.env.matmul_shared_threshold;
 
         #[repr(C)]
         #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -863,8 +899,7 @@ impl GpuEngine {
                 ],
             );
             let row_pairs = (float.out_features() + 1) / 2;
-            let dx = (row_pairs.min(65535)) as u32;
-            let dy = ((row_pairs + 65534) / 65535) as u32;
+            let (dx, dy) = self.decode_matmul_pout_groups(row_pairs);
             let dz = n_tokens as u32;
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind, &[]);
@@ -1056,10 +1091,8 @@ impl GpuEngine {
             ],
         );
         // matmul_pin uses (wid.x + wid.y * 65535) row indexing — Qwen
-        // 151k vocab requires dy = 3.
-        let rows = lm_head.vocab_size;
-        let dx = (rows.min(65535)) as u32;
-        let dy = ((rows + 65534) / 65535) as u32;
+        // 151k vocab requires dy > 1 in legacy mode (and fits in dx with sg32).
+        let (dx, dy) = self.decode_matmul_fout_groups(lm_head.vocab_size);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(dx, dy, 1);
@@ -1348,8 +1381,7 @@ impl GpuEngine {
         // (regardless of env) when pre_softmax_capture is set, because
         // the fused path can't materialize the full scores matrix that
         // retrieval trace mode needs.
-        let force_fused = std::env::var("CORTEX_ATTN_BACKEND")
-            .as_deref() == Ok("fused");
+        let force_fused = self.env.attn_fused;
         let needs_capture = pre_softmax_capture.is_some();
         let use_fused = head_dim == 128 && !needs_capture && force_fused;
         if use_fused {
@@ -1385,16 +1417,50 @@ impl GpuEngine {
             return;
         }
 
-        // ---- Legacy 3-shader path (trace mode / fallback) ----
+        // Single-pass decode attention: collapses score + softmax + value into
+        // one dispatch with intra-WG split-K V accumulation for n_tokens == 1.
+        let skip_score = self.env.skip_score;
+        let skip_softmax = self.env.skip_softmax;
+        let skip_value = self.env.skip_value;
+        if n_tokens == 1
+            && head_dim <= 256
+            && !needs_capture
+            && !force_fused
+            && !skip_score
+            && !skip_softmax
+            && !skip_value
+        {
+            let params = AttnDecodeParams {
+                n_heads: n_heads as u32,
+                n_kv_heads: n_kv_heads as u32,
+                head_dim: head_dim as u32,
+                seq_len: (start_pos + 1) as u32,
+                scores_stride: max_seq as u32,
+                heads_per_kv: heads_per_kv as u32,
+                kv_dim_half: (kv_dim / 2) as u32,
+                scale,
+            };
+            let params_buf = self.gpu.create_params_buffer(&params);
+            let pipeline = &self.gpu.pipelines.attn_decode;
+            let bind = self.gpu.make_bind_group_with(
+                pipeline,
+                vec![
+                    q_buf,
+                    k_buf,
+                    v_buf,
+                    scores_buf.binding(),
+                    out_buf,
+                    params_buf.as_entire_binding(),
+                ],
+            );
+            let mut pass = self.begin_timed_pass(encoder, "attn_decode");
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(n_heads as u32, 1, 1);
+            return;
+        }
 
-        // Bisect within attention (attn-3 followup): env-gated skip of
-        // individual stages, to identify which of score/softmax/value
-        // actually dominates wall time. Stage that, when skipped, gives
-        // back the most time is the next optimization target.
-        // Values: CORTEX_SKIP_SCORE / SOFTMAX / VALUE = 1 to skip.
-        let skip_score = std::env::var("CORTEX_SKIP_SCORE").as_deref() == Ok("1");
-        let skip_softmax = std::env::var("CORTEX_SKIP_SOFTMAX").as_deref() == Ok("1");
-        let skip_value = std::env::var("CORTEX_SKIP_VALUE").as_deref() == Ok("1");
+        // ---- Legacy 3-shader path (trace mode / fallback) ----
 
         // ---- 1. attn_score: Q · K^T * scale, with causal mask ----
         let score_params = AttnScoreBatchParams {
@@ -1488,8 +1554,8 @@ impl GpuEngine {
                 value_params_buf.as_entire_binding(),
             ],
         );
-        // One thread per (tok, head, d); workgroup_size=256.
-        let total_value_threads = (n_tokens * n_heads * head_dim) as u32;
+        // One thread per (tok, head, d_pair); packed f16 writes 2 dims/thread.
+        let total_value_threads = (n_tokens * n_heads * (head_dim / 2)) as u32;
         let value_groups = (total_value_threads + 255) / 256;
         if !skip_value {
             let mut pass = self.begin_timed_pass(encoder, "attn_value");

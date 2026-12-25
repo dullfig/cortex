@@ -135,6 +135,14 @@ pub(crate) struct GpuGate {
     waiting: AtomicU64,
 }
 
+struct WaitingGuard<'a>(&'a AtomicU64);
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl GpuGate {
     pub(crate) fn new() -> Self {
         Self { sem: Arc::new(tokio::sync::Semaphore::new(1)), waiting: AtomicU64::new(0) }
@@ -142,12 +150,16 @@ impl GpuGate {
 
     /// Wait for the GPU. The returned permit is owned so it can be moved
     /// into a `spawn_blocking` closure; it is released on drop.
+    /// Cancel-safe: if this future is dropped while queued (client disconnect
+    /// or `timeout_ms`), `WaitingGuard` still decrements `waiting`.
     pub(crate) async fn admit(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.waiting.fetch_add(1, Ordering::Relaxed);
-        let permit = self.sem.clone().acquire_owned().await
-            .expect("gpu_gate semaphore is never closed");
-        self.waiting.fetch_sub(1, Ordering::Relaxed);
-        permit
+        let _guard = WaitingGuard(&self.waiting);
+        self.sem
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("gpu_gate semaphore is never closed")
     }
 
     pub(crate) fn waiting(&self) -> u64 {
@@ -225,6 +237,12 @@ pub(crate) struct ServerState {
     /// per-request alloc-and-drop of ~85 MiB buffer arrays hangs the wgpu
     /// driver after ~3 requests.
     pub(crate) composition: Mutex<Option<ComposedEntry>>,
+    /// Single-slot persistent KV cache + prefix tokens reused across stateless
+    /// `/v1/chat/completions` requests (serialized under `gpu_gate`). Eliminates
+    /// per-request 272–544 MB Vulkan heap alloc/free churn, keeps `DecodeCache`'s
+    /// KV bind groups warm, and skips re-prefilling unchanged conversation prefixes
+    /// across follow-on chat turns.
+    pub(crate) stateless_kv: std::sync::Mutex<Option<StatelessKvSlot>>,
     pub(crate) model_name: String,
     /// SHA-256 (lowercase hex) of the loaded GGUF file, computed at startup,
     /// so a client can check the weights are the publisher's unmodified
@@ -267,7 +285,127 @@ pub(crate) struct ServerState {
     pub(crate) metrics: Arc<crate::metrics::Metrics>,
 }
 
+/// Persistent stateless KV cache together with the exact token sequence
+/// currently resident in positions `[0..cache.seq_len())`.
+pub(crate) struct StatelessKvSlot {
+    pub(crate) cache: GpuKvCache,
+    pub(crate) tokens: Vec<u32>,
+}
+
+/// RAII guard returning the persistent stateless `GpuKvCache` (and its tracked
+/// prefix tokens) to `ServerState` on drop. If the owning thread is panicking,
+/// the cache and token log are cleared before returning so a torn state is
+/// never reused as a prefix.
+pub(crate) struct StatelessKvCheckout {
+    state: Arc<ServerState>,
+    slot: Option<StatelessKvSlot>,
+}
+
+impl StatelessKvCheckout {
+    /// Reuse the longest matching prefix of `prompt_tokens` already resident in
+    /// the cache (at most `prompt_tokens.len() - 1` so the final prompt token
+    /// always runs to produce next-token logits), returning the prefix length
+    /// skipped. When `allow_prefix` is false (e.g. active inject deltas), resets
+    /// to 0.
+    pub(crate) fn prepare_prefix(&mut self, prompt_tokens: &[u32], allow_prefix: bool) -> usize {
+        let slot = self.slot.as_mut().expect("StatelessKvCheckout slot present");
+        debug_assert_eq!(slot.cache.seq_len(), slot.tokens.len());
+        let max_reuse = prompt_tokens.len().saturating_sub(1);
+        let prefix = if allow_prefix && max_reuse > 0 {
+            slot.tokens
+                .iter()
+                .zip(prompt_tokens[..max_reuse].iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+        } else {
+            0
+        };
+        slot.cache.truncate(prefix);
+        slot.tokens.truncate(prefix);
+        prefix
+    }
+
+    /// Record tokens that were just forwarded into the cache (keeps `tokens`
+    /// in lockstep with `cache.seq_len()`).
+    pub(crate) fn record_fed(&mut self, tokens: &[u32]) {
+        let slot = self.slot.as_mut().expect("StatelessKvCheckout slot present");
+        slot.tokens.extend_from_slice(tokens);
+        debug_assert_eq!(slot.cache.seq_len(), slot.tokens.len());
+    }
+
+    /// Mutable access to the underlying KV cache.
+    pub(crate) fn cache_mut(&mut self) -> &mut GpuKvCache {
+        &mut self.slot.as_mut().expect("StatelessKvCheckout slot present").cache
+    }
+
+    /// Borrow both the underlying KV cache and its prefix token log mutably.
+    pub(crate) fn split_mut(&mut self) -> (&mut GpuKvCache, &mut Vec<u32>) {
+        let slot = self.slot.as_mut().expect("StatelessKvCheckout slot present");
+        (&mut slot.cache, &mut slot.tokens)
+    }
+
+    /// Clear cached prefix state (e.g. after a shim-injected request whose K/V
+    /// states differ from un-injected tokens).
+    pub(crate) fn invalidate_prefix(&mut self) {
+        let slot = self.slot.as_mut().expect("StatelessKvCheckout slot present");
+        slot.cache.clear();
+        slot.tokens.clear();
+    }
+}
+
+impl std::ops::Deref for StatelessKvCheckout {
+    type Target = GpuKvCache;
+    fn deref(&self) -> &Self::Target {
+        &self.slot.as_ref().expect("StatelessKvCheckout slot present").cache
+    }
+}
+
+impl std::ops::DerefMut for StatelessKvCheckout {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.slot.as_mut().expect("StatelessKvCheckout slot present").cache
+    }
+}
+
+impl Drop for StatelessKvCheckout {
+    fn drop(&mut self) {
+        if let Some(mut slot) = self.slot.take() {
+            if std::thread::panicking() || slot.cache.seq_len() != slot.tokens.len() {
+                slot.cache.clear();
+                slot.tokens.clear();
+            }
+            let mut guard = self
+                .state
+                .stateless_kv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(slot);
+        }
+    }
+}
+
 impl ServerState {
+    /// Borrow (or lazily allocate) the persistent stateless KV cache with its
+    /// resident prefix token log intact. Call `prepare_prefix` before prefill.
+    pub(crate) fn checkout_stateless_kv(
+        self: &Arc<Self>,
+    ) -> Result<StatelessKvCheckout, cortex::vram_heap::Error> {
+        let existing = self
+            .stateless_kv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let slot = match existing {
+            Some(s) if s.cache.max_seq_len() >= self.max_seq_len => s,
+            _ => StatelessKvSlot {
+                cache: self.engine.try_create_gpu_kv_cache(self.max_seq_len)?,
+                tokens: Vec::new(),
+            },
+        };
+        Ok(StatelessKvCheckout {
+            state: Arc::clone(self),
+            slot: Some(slot),
+        })
+    }
     /// Next unique `CacheEntry::version`. Starts at 1 so 0 never appears.
     pub(crate) fn next_cache_version(&self) -> u64 {
         self.next_cache_version.fetch_add(1, Ordering::Relaxed) + 1
@@ -356,6 +494,21 @@ mod witness_tests {
         ).await.expect("second admit never completed").unwrap();
         assert_eq!(waiting_seen_inside, 0);
         assert_eq!(gate.waiting(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gpu_gate_waiting_decrements_when_waiter_is_cancelled() {
+        let gate = Arc::new(GpuGate::new());
+        let first = gate.admit().await;
+
+        let g2 = gate.clone();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            g2.admit(),
+        ).await;
+        assert!(res.is_err(), "queued admit should time out while permit is held");
+        assert_eq!(gate.waiting(), 0, "waiting gauge must not leak on cancel/timeout");
+        drop(first);
     }
 
     #[test]

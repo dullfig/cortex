@@ -446,6 +446,10 @@ pub(crate) async fn cache_append(
         // is still released between chunks so /health and the metrics
         // sampler can land.
         let _gpu = state.gpu_gate.admit().await;
+        // Flush deferred GPU buffer frees when polar/composition caches are
+        // invalidated during append (declared after `_gpu` so it runs under
+        // the gate on every exit path).
+        let _flush = cortex::layers::gpu_engine::PollFlush(&state.engine);
         let mut current_start = start_seq;
         let mut tokens_remaining = &req.tokens[..];
         while !tokens_remaining.is_empty() {
@@ -561,20 +565,22 @@ pub(crate) async fn cache_delete(
     State(state): State<Arc<ServerState>>,
     Path(cache_id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    // Review #26: flush wgpu's deferred-destroy queue when this handler
-    // ends (the evicted shard's heaps are dropped inside the block below).
-    let _flush = cortex::layers::gpu_engine::PollFlush(&state.engine);
-    let mut pool = state.cache_pool.lock().await;
-    if pool.remove(&cache_id).is_some() {
-        let pool_size = pool.len();
-        drop(pool);
-        // Composition might reference the evicted shard; safest to drop.
-        *state.composition.lock().await = None;
-        // The evicted cache's backing buffers (f32 kv_heap + polar
-        // const/data/signs heaps) are freed by the `_flush` guard's poll
-        // as this handler returns; without a flush, repeated
-        // load/retrieve/delete cycles accumulated destroyed-but-unfreed
-        // buffers until wgpu-29 surfaced a delayed "Validation Error".
+    // Acquire gpu_gate first (gate -> pool -> composition lock order) so
+    // dropping GPU heaps and polling wgpu's deferred-destroy queue never
+    // races an in-flight forward or stalls an async worker outside the gate.
+    let _gpu = state.gpu_gate.admit().await;
+    let removed = {
+        let mut pool = state.cache_pool.lock().await;
+        pool.remove(&cache_id).map(|entry| (entry, pool.len()))
+    };
+    if let Some((entry, pool_size)) = removed {
+        let old_comp = state.composition.lock().await.take();
+        // Drop GPU allocations and flush deferred destroys off the async worker.
+        tokio::task::block_in_place(|| {
+            drop(entry);
+            drop(old_comp);
+            state.engine.poll_wait_quiet();
+        });
         info!(cache_id = %cache_id, pool_size = pool_size, "cache evicted");
         Ok(StatusCode::NO_CONTENT)
     } else {

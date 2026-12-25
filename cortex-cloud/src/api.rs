@@ -27,8 +27,40 @@ use crate::shims::*;
 use crate::chat::*;
 use crate::cache::*;
 
+/// Body of `POST /v1/chat/completions`.
+///
+/// # Arguments
+/// Contract fields: `messages` ([`ChatMessage`]s), `max_tokens`,
+/// `temperature`, `seed` (same weights, prompt, settings and seed give the
+/// same reply), `timeout_ms` (1 to 86400000: a deadline for the whole
+/// request, GPU queueing included), `response_format`. Other fields exist
+/// for internal clients and are not part of the contract.
+///
+/// # Returns
+/// Not applicable (request body).
+///
+/// # Errors
+/// Malformed JSON is a `400`, a field of the wrong type a `422`, both
+/// before any generation. Unknown fields are ignored.
+/// OpenAI-compatible `stop` field: either a single stop string or an array.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum StopParam {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl StopParam {
+    pub(crate) fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::Single(s) => vec![s],
+            Self::Multiple(v) => v,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
-pub(crate) struct ChatRequest {
+pub struct ChatRequest {
     #[allow(dead_code)]
     pub(crate) model: Option<String>,
     pub(crate) messages: Vec<ChatMessage>,
@@ -36,6 +68,16 @@ pub(crate) struct ChatRequest {
     pub(crate) max_tokens: u32,
     #[serde(default = "default_temperature")]
     pub(crate) temperature: f32,
+    /// Nucleus sampling threshold in `(0.0, 1.0]`. Defaults to `0.95` when
+    /// sampling (`temperature > 0`).
+    #[serde(default)]
+    pub(crate) top_p: Option<f32>,
+    /// Repetition penalty (`>= 1.0`, default `1.0` = disabled).
+    #[serde(default)]
+    pub(crate) repetition_penalty: Option<f32>,
+    /// Up to 16 sequences where generation stops and output is truncated.
+    #[serde(default)]
+    pub(crate) stop: Option<StopParam>,
     /// Sampling seed. With the same model, prompt, settings and seed, a
     /// reply is reproducible. Absent: a fresh seed is drawn; either way
     /// the seed used is echoed in `cortex.settings`. Irrelevant at
@@ -78,10 +120,11 @@ pub(crate) struct ChatRequest {
     #[allow(dead_code)]
     pub(crate) mode: Option<String>,
 
-    /// For mode: "retrieve" — number of top-scoring positions to return.
-    #[serde(default = "default_top_k")]
-    #[allow(dead_code)]
-    pub(crate) top_k: usize,
+    /// For `mode: "retrieve"`, number of top-scoring positions to return
+    /// (default `10`). For generation (`temperature > 0`), top-k sampling
+    /// cutoff (default `40`).
+    #[serde(default)]
+    pub(crate) top_k: Option<usize>,
 
     /// OpenAI-compatible streaming flag. When true, the response is an
     /// SSE stream of `chat.completion.chunk` events terminated by a
@@ -143,8 +186,20 @@ pub(crate) fn default_max_tokens() -> u32 { 2048 }
 
 pub(crate) fn default_temperature() -> f32 { 0.7 }
 
+/// One turn of the conversation, in requests and in the reply.
+///
+/// # Arguments
+/// `role` (`"system"`, `"user"` or `"assistant"`) and `content` (text).
+/// Client text is always encoded literally: it cannot forge the model's
+/// control tokens.
+///
+/// # Returns
+/// In a reply: `role: "assistant"` and the generated `content`.
+///
+/// # Errors
+/// None of its own.
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub(crate) struct ChatMessage {
+pub struct ChatMessage {
     pub(crate) role: String,
     #[serde(default)]
     pub(crate) content: Option<String>,
@@ -155,21 +210,21 @@ pub(crate) struct ChatMessage {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub(crate) struct Tool {
+pub struct Tool {
     #[serde(rename = "type")]
     pub(crate) tool_type: String,
     pub(crate) function: ToolFunction,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub(crate) struct ToolFunction {
+pub struct ToolFunction {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) parameters: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub(crate) struct ToolCall {
+pub struct ToolCall {
     pub(crate) id: String,
     #[serde(rename = "type")]
     pub(crate) call_type: String,
@@ -177,14 +232,36 @@ pub(crate) struct ToolCall {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub(crate) struct ToolCallFunction {
+pub struct ToolCallFunction {
     pub(crate) name: String,
     pub(crate) arguments: String,
 }
 
+/// Reply of `POST /v1/chat/completions`.
+///
+/// # Arguments
+/// Not applicable (response body).
+///
+/// # Returns
+/// `id`, `model`, `choices` (one [`Choice`]), `usage` ([`Usage`]) and the
+/// `cortex` extension object:
+/// - `cortex.settings`, always: `model`, `weights_sha256`, `seed`,
+///   `sampling` (`"greedy"` or `"sample"`), `temperature`, `top_k`,
+///   `top_p`, `max_tokens`, so the reply can be re-run and its record
+///   says exactly what produced it;
+/// - `cortex.structured`, under `response_format`: `confidence` (every leaf
+///   value, keyed by JSON Pointer, 0 to 1), `confidence_method`
+///   (`"min_token_prob"`), `overall_confidence`, `low_confidence` (values
+///   the schema forced) and `forced_tokens`. Scores do not catch a model
+///   that is confidently wrong; give every field a way out in the schema.
+///
+/// # Errors
+/// See [`CHAT_COMPLETIONS`].
 #[derive(Serialize)]
-pub(crate) struct ChatResponse {
+pub struct ChatResponse {
     pub(crate) id: String,
+    pub(crate) object: &'static str,
+    pub(crate) created: u64,
     pub(crate) model: String,
     pub(crate) choices: Vec<Choice>,
     pub(crate) usage: Usage,
@@ -202,25 +279,72 @@ pub(crate) struct ChatResponse {
     pub(crate) cortex: Option<serde_json::Value>,
 }
 
+/// The one generated reply inside a [`ChatResponse`].
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `index`, `message` (a [`ChatMessage`]) and `finish_reason`: `"stop"` (the
+/// model finished) or `"length"` (`max_tokens` was reached; under
+/// `response_format` the JSON is still complete).
+///
+/// # Errors
+/// None of its own.
 #[derive(Serialize)]
-pub(crate) struct Choice {
+pub struct Choice {
+    pub(crate) index: u32,
     pub(crate) message: ChatMessage,
     pub(crate) finish_reason: String,
 }
 
+/// Token counts of one chat completion.
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `prompt_tokens`, `completion_tokens`, and `total_tokens`.
+///
+/// # Errors
+/// None of its own.
 #[derive(Serialize)]
-pub(crate) struct Usage {
+pub struct Usage {
     pub(crate) prompt_tokens: u32,
     pub(crate) completion_tokens: u32,
+    pub(crate) total_tokens: u32,
 }
 
+/// Reply of `GET /v1/models`.
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `data`: a list with one [`ModelEntry`], the loaded model.
+///
+/// # Errors
+/// See [`MODELS`].
 #[derive(Serialize)]
-pub(crate) struct ModelsResponse {
+pub struct ModelsResponse {
     pub(crate) data: Vec<ModelEntry>,
 }
 
+/// The loaded model and its weights.
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `id`; `context_length` (tokens per request, prompt plus reply: budget
+/// documents against this); `trained_context_length`; `weights_file`; and
+/// `weights_sha256` (lowercase hex SHA-256 of the GGUF file, computed at
+/// startup). `object`, `created` and `owned_by` are fixed OpenAI fields.
+///
+/// # Errors
+/// None of its own.
 #[derive(Serialize)]
-pub(crate) struct ModelEntry {
+pub struct ModelEntry {
     pub(crate) id: String,
     pub(crate) object: String,
     pub(crate) created: u64,
@@ -253,8 +377,20 @@ pub(crate) fn file_sha256(path: &std::path::Path) -> std::io::Result<String> {
     Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Reply of `GET /health`.
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `status` (`"ready"`, or `"device_lost"` with `error` naming the driver
+/// reason), `model`, `uptime_secs`, and `memory` (cache-pool counts and
+/// `max_seq_len`).
+///
+/// # Errors
+/// See [`HEALTH`].
 #[derive(Serialize)]
-pub(crate) struct HealthResponse {
+pub struct HealthResponse {
     /// "ready", or "device_lost" (HTTP 503) after the GPU was reset.
     pub(crate) status: String,
     /// Why the GPU device was lost (driver reason), when it was.
@@ -266,7 +402,7 @@ pub(crate) struct HealthResponse {
 }
 
 #[derive(Serialize)]
-pub(crate) struct HealthMemory {
+pub struct HealthMemory {
     pub(crate) cache_pool_size: usize,
     pub(crate) cache_pool_total_tokens: usize,
     pub(crate) max_seq_len: usize,
@@ -381,15 +517,35 @@ impl ShardMap {
     }
 }
 
+/// Body of `POST /v1/tokenize`.
+///
+/// # Arguments
+/// `text`; `add_bos` (optional, default: the model's own setting).
+///
+/// # Returns
+/// Not applicable (request body).
+///
+/// # Errors
+/// See [`TOKENIZE`].
 #[derive(Debug, Deserialize)]
-pub(crate) struct TokenizeRequest {
+pub struct TokenizeRequest {
     pub(crate) text: String,
     #[serde(default)]
     pub(crate) add_bos: Option<bool>,
 }
 
+/// Reply of `POST /v1/tokenize`.
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `tokens` (the ids) and `count`.
+///
+/// # Errors
+/// None of its own.
 #[derive(Serialize)]
-pub(crate) struct TokenizeResponse {
+pub struct TokenizeResponse {
     pub(crate) tokens: Vec<u32>,
     pub(crate) count: usize,
 }

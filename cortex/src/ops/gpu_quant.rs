@@ -20,10 +20,15 @@
 //! GGUF guarantees a row is a whole number of blocks.
 
 use crate::gguf::{f16_to_f32, GgmlType};
-use crate::ops::dequant::{Q4_K_BLOCK_BYTES, Q4_K_BLOCK_SIZE, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_SIZE, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_SIZE};
+use crate::ops::dequant::{
+    Q4_K_BLOCK_BYTES, Q4_K_BLOCK_SIZE, Q5_0_BLOCK_BYTES, Q5_0_BLOCK_SIZE,
+    Q6_K_BLOCK_BYTES, Q6_K_BLOCK_SIZE, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_SIZE,
+};
 
 /// Words per Q4_K super-block (144 bytes).
 pub const Q4K_WORDS_PER_BLOCK: usize = Q4_K_BLOCK_BYTES / 4;
+/// Words per GPU-aligned Q6_K super-block (212 bytes: 32 ql + 16 qh + 4 scales + 1 f32 d).
+pub const Q6K_WORDS_PER_BLOCK: usize = 53;
 /// Weights per G8 group.
 pub const G8_GROUP: usize = 16;
 /// Words per G8 group: 16 i8 codes (4 words) + one f32 scale.
@@ -32,9 +37,11 @@ pub const G8_WORDS_PER_GROUP: usize = 5;
 /// How a packed matrix is laid out on the GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuQuantFormat {
-    /// GGUF Q4_K super-blocks, unchanged.
+    /// GGUF Q4_K super-blocks, unchanged (4.5 bpw).
     Q4K,
-    /// 16 x i8 codes + f32 scale per group.
+    /// Native 4-byte-aligned Q6_K super-blocks (53 u32s / 256 weights = 6.625 bpw).
+    Q6K,
+    /// 16 x i8 codes + f32 scale per group (10 bpw; Q8_0 / Q5_0).
     G8,
 }
 
@@ -68,6 +75,24 @@ impl PackedWeights {
         self.words.len() / self.rows.max(1)
     }
 
+    /// Extract a contiguous slice of rows `[start_row .. start_row + row_count]`
+    /// without dequantizing (used to split fused `attn_qkv` and `ffn_up`
+    /// tensors in Phi-3 / Phi-4 models directly in packed format).
+    pub fn slice_rows(&self, start_row: usize, row_count: usize) -> Self {
+        assert!(
+            start_row.checked_add(row_count).is_some_and(|end| end <= self.rows),
+            "PackedWeights::slice_rows({start_row}..+{row_count}) out of bounds for {} rows",
+            self.rows,
+        );
+        let wpr = self.words_per_row();
+        Self {
+            format: self.format,
+            rows: row_count,
+            cols: self.cols,
+            words: self.words[start_row * wpr..(start_row + row_count) * wpr].to_vec(),
+        }
+    }
+
     /// GPU bytes this matrix occupies.
     pub fn bytes(&self) -> usize {
         self.words.len() * 4
@@ -90,6 +115,7 @@ pub fn pack(ggml_type: GgmlType, raw: &[u8], rows: usize, cols: usize) -> Result
         GgmlType::Q4_K => (Q4_K_BLOCK_SIZE, Q4_K_BLOCK_BYTES),
         GgmlType::Q6_K => (Q6_K_BLOCK_SIZE, Q6_K_BLOCK_BYTES),
         GgmlType::Q8_0 => (Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES),
+        GgmlType::Q5_0 => (Q5_0_BLOCK_SIZE, Q5_0_BLOCK_BYTES),
         other => return Err(PackError::Unsupported(other)),
     };
     if cols == 0 || cols % block != 0 {
@@ -109,12 +135,15 @@ pub fn pack(ggml_type: GgmlType, raw: &[u8], rows: usize, cols: usize) -> Result
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect(),
         GgmlType::Q6_K => {
-            let mut w = Vec::with_capacity(rows * cols / G8_GROUP * G8_WORDS_PER_GROUP);
+            let mut w = Vec::with_capacity(rows * (cols / Q6_K_BLOCK_SIZE) * Q6K_WORDS_PER_BLOCK);
             for blk in raw.chunks_exact(Q6_K_BLOCK_BYTES) {
-                let (codes, scales) = q6_k_codes(blk);
-                for g in 0..Q6_K_BLOCK_SIZE / G8_GROUP {
-                    push_g8_group(&mut w, &codes[g * G8_GROUP..(g + 1) * G8_GROUP], scales[g]);
+                // Words 0..32: ql[0..128], 32..48: qh[0..64], 48..52: scales[0..16]
+                for chunk in blk[0..208].chunks_exact(4) {
+                    w.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                 }
+                // Word 52: pre-converted f32 super-block scale d
+                let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+                w.push(d.to_bits());
             }
             w
         }
@@ -128,9 +157,31 @@ pub fn pack(ggml_type: GgmlType, raw: &[u8], rows: usize, cols: usize) -> Result
             }
             w
         }
+        GgmlType::Q5_0 => {
+            let mut w = Vec::with_capacity(rows * cols / G8_GROUP * G8_WORDS_PER_GROUP);
+            for blk in raw.chunks_exact(Q5_0_BLOCK_BYTES) {
+                let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                let qs = &blk[6..22];
+                let mut codes = [0i8; 32];
+                for j in 0..16 {
+                    let lo = (qs[j] & 0x0F) | ((((qh >> j) & 1) as u8) << 4);
+                    let hi = (qs[j] >> 4) | ((((qh >> (j + 16)) & 1) as u8) << 4);
+                    codes[j] = (lo as i32 - 16) as i8;
+                    codes[j + 16] = (hi as i32 - 16) as i8;
+                }
+                push_g8_group(&mut w, &codes[..16], scale);
+                push_g8_group(&mut w, &codes[16..], scale);
+            }
+            w
+        }
         _ => unreachable!("filtered above"),
     };
-    let format = if ggml_type == GgmlType::Q4_K { GpuQuantFormat::Q4K } else { GpuQuantFormat::G8 };
+    let format = match ggml_type {
+        GgmlType::Q4_K => GpuQuantFormat::Q4K,
+        GgmlType::Q6_K => GpuQuantFormat::Q6K,
+        _ => GpuQuantFormat::G8,
+    };
     Ok(PackedWeights { format, rows, cols, words })
 }
 
@@ -138,8 +189,18 @@ pub fn pack(ggml_type: GgmlType, raw: &[u8], rows: usize, cols: usize) -> Result
 /// packed (it stays f16: `2 * rows * cols`). For sizing before loading.
 pub fn packed_bytes(ggml_type: GgmlType, rows: usize, cols: usize) -> Option<usize> {
     match ggml_type {
-        GgmlType::Q4_K => Some(rows * cols / Q4_K_BLOCK_SIZE * Q4_K_BLOCK_BYTES),
-        GgmlType::Q6_K | GgmlType::Q8_0 => Some(rows * cols / G8_GROUP * G8_WORDS_PER_GROUP * 4),
+        GgmlType::Q4_K if cols > 0 && cols % Q4_K_BLOCK_SIZE == 0 => {
+            rows.checked_mul(cols / Q4_K_BLOCK_SIZE)?.checked_mul(Q4_K_BLOCK_BYTES)
+        }
+        GgmlType::Q6_K if cols > 0 && cols % Q6_K_BLOCK_SIZE == 0 => {
+            rows.checked_mul(cols / Q6_K_BLOCK_SIZE)?.checked_mul(Q6K_WORDS_PER_BLOCK * 4)
+        }
+        GgmlType::Q8_0 if cols > 0 && cols % Q8_0_BLOCK_SIZE == 0 => {
+            rows.checked_mul(cols / G8_GROUP)?.checked_mul(G8_WORDS_PER_GROUP * 4)
+        }
+        GgmlType::Q5_0 if cols > 0 && cols % Q5_0_BLOCK_SIZE == 0 => {
+            rows.checked_mul(cols / G8_GROUP)?.checked_mul(G8_WORDS_PER_GROUP * 4)
+        }
         _ => None,
     }
 }
@@ -151,6 +212,8 @@ pub enum GpuWeightFormat {
     F16,
     /// See [`GpuQuantFormat::Q4K`].
     Q4K,
+    /// See [`GpuQuantFormat::Q6K`].
+    Q6K,
     /// See [`GpuQuantFormat::G8`].
     G8,
 }
@@ -159,6 +222,7 @@ impl From<GpuQuantFormat> for GpuWeightFormat {
     fn from(f: GpuQuantFormat) -> Self {
         match f {
             GpuQuantFormat::Q4K => GpuWeightFormat::Q4K,
+            GpuQuantFormat::Q6K => GpuWeightFormat::Q6K,
             GpuQuantFormat::G8 => GpuWeightFormat::G8,
         }
     }
@@ -170,48 +234,78 @@ impl From<GpuQuantFormat> for GpuWeightFormat {
 /// (32) or a G8 group (16), because both are even-aligned.
 const Q4K_DECODE: &str = r#"
 fn wq_BUF(idx: u32) -> vec2<f32> {
-    let half_cols = params.cols / 2u;
+    let half_cols = params.cols >> 1u;
     let row = idx / half_cols;
-    let e0 = (idx % half_cols) * 2u;
-    let wpr = (params.cols / 256u) * 36u;
-    let base = row * wpr + (e0 / 256u) * 36u;
-    let within = e0 % 256u;
-    let sub = within / 32u;
-    let l = within % 32u;
+    let e0 = (idx - row * half_cols) << 1u;
+    let wpr = (params.cols >> 8u) * 36u;
+    let base = row * wpr + (e0 >> 8u) * 36u;
+    let within = e0 & 255u;
+    let sub = within >> 5u;
+    let l = within & 31u;
     let dm = unpack2x16float(BUF[base]);
     var sc: u32;
     var mn: u32;
     if (sub < 4u) {
-        sc = extractBits(BUF[base + 1u], sub * 8u, 6u);
-        mn = extractBits(BUF[base + 2u], sub * 8u, 6u);
+        sc = extractBits(BUF[base + 1u], sub << 3u, 6u);
+        mn = extractBits(BUF[base + 2u], sub << 3u, 6u);
     } else {
         let s = sub - 4u;
-        let hi_byte = extractBits(BUF[base + 3u], s * 8u, 8u);
-        sc = (hi_byte & 15u) | (extractBits(BUF[base + 1u], s * 8u + 6u, 2u) << 4u);
-        mn = (hi_byte >> 4u) | (extractBits(BUF[base + 2u], s * 8u + 6u, 2u) << 4u);
+        let hi_byte = extractBits(BUF[base + 3u], s << 3u, 8u);
+        sc = (hi_byte & 15u) | (extractBits(BUF[base + 1u], (s << 3u) + 6u, 2u) << 4u);
+        mn = (hi_byte >> 4u) | (extractBits(BUF[base + 2u], (s << 3u) + 6u, 2u) << 4u);
     }
     let dl = dm.x * f32(sc);
     let ml = dm.y * f32(mn);
-    let qb = 16u + (sub / 2u) * 32u + l;
-    let word = BUF[base + qb / 4u];
-    let shift = (qb % 4u) * 8u + (sub % 2u) * 4u;
+    let qb = 16u + ((sub >> 1u) << 5u) + l;
+    let word = BUF[base + (qb >> 2u)];
+    let shift = ((qb & 3u) << 3u) + ((sub & 1u) << 2u);
     let q0 = extractBits(word, shift, 4u);
     let q1 = extractBits(word, shift + 8u, 4u);
     return vec2<f32>(dl * f32(q0) - ml, dl * f32(q1) - ml);
 }
 "#;
 
+const Q6K_DECODE: &str = r#"
+fn wq_BUF(idx: u32) -> vec2<f32> {
+    let half_cols = params.cols >> 1u;
+    let row = idx / half_cols;
+    let e0 = (idx - row * half_cols) << 1u;
+    let wpr = (params.cols >> 8u) * 53u;
+    let blk_base = row * wpr + (e0 >> 8u) * 53u;
+    let within = e0 & 255u;
+    let half = within >> 7u;
+    let rem = within & 127u;
+    let q = rem >> 5u;
+    let l = rem & 31u;
+    let ql_byte = (half << 6u) + ((q & 1u) << 5u) + l;
+    let ql_word = BUF[blk_base + (ql_byte >> 2u)];
+    let ql_shift = ((ql_byte & 3u) << 3u) + ((q >> 1u) << 2u);
+    let qh_byte = (half << 5u) + l;
+    let qh_word = BUF[blk_base + 32u + (qh_byte >> 2u)];
+    let qh_shift = ((qh_byte & 3u) << 3u) + (q << 1u);
+    let sc_idx = within >> 4u;
+    let sc_word = bitcast<i32>(BUF[blk_base + 48u + (sc_idx >> 2u)]);
+    let sc = f32(extractBits(sc_word, (sc_idx & 3u) << 3u, 8u));
+    let d = bitcast<f32>(BUF[blk_base + 52u]);
+    let ds = d * sc;
+    let c0 = f32(i32(extractBits(ql_word, ql_shift, 4u) | (extractBits(qh_word, qh_shift, 2u) << 4u)) - 32);
+    let c1 = f32(i32(extractBits(ql_word, ql_shift + 8u, 4u) | (extractBits(qh_word, qh_shift + 8u, 2u) << 4u)) - 32);
+    return vec2<f32>(ds * c0, ds * c1);
+}
+"#;
+
 const G8_DECODE: &str = r#"
 fn wq_BUF(idx: u32) -> vec2<f32> {
-    let half_cols = params.cols / 2u;
+    let half_cols = params.cols >> 1u;
     let row = idx / half_cols;
-    let e0 = (idx % half_cols) * 2u;
-    let base = row * ((params.cols / 16u) * 5u) + (e0 / 16u) * 5u;
-    let i = e0 % 16u;
-    let word = BUF[base + i / 4u];
+    let e0 = (idx - row * half_cols) << 1u;
+    let base = row * ((params.cols >> 4u) * 5u) + (e0 >> 4u) * 5u;
+    let i = e0 & 15u;
+    let word = bitcast<i32>(BUF[base + (i >> 2u)]);
     let scale = bitcast<f32>(BUF[base + 4u]);
-    let c0 = extractBits(bitcast<i32>(word), (i % 4u) * 8u, 8u);
-    let c1 = extractBits(bitcast<i32>(word), (i % 4u) * 8u + 8u, 8u);
+    let shift = (i & 3u) << 3u;
+    let c0 = extractBits(word, shift, 8u);
+    let c1 = extractBits(word, shift + 8u, 8u);
     return vec2<f32>(f32(c0) * scale, f32(c1) * scale);
 }
 "#;
@@ -229,6 +323,7 @@ pub fn quant_shader_variant(src: &str, buffers: &[&str], format: GpuWeightFormat
     let decode = match format {
         GpuWeightFormat::F16 => return src.to_string(),
         GpuWeightFormat::Q4K => Q4K_DECODE,
+        GpuWeightFormat::Q6K => Q6K_DECODE,
         GpuWeightFormat::G8 => G8_DECODE,
     };
     let mut out = src.to_string();
@@ -247,29 +342,6 @@ pub fn quant_shader_variant(src: &str, buffers: &[&str], format: GpuWeightFormat
         out.push_str(&decode.replace("BUF", name));
     }
     out
-}
-
-/// Codes `q - 32` (natural element order) and per-16 scales `d * sc` of one
-/// Q6_K super-block, with the same index arithmetic as `dequant_q6_k`.
-fn q6_k_codes(block: &[u8]) -> ([i8; 256], [f32; 16]) {
-    let d = f16_to_f32(u16::from_le_bytes([block[208], block[209]]));
-    let mut codes = [0i8; 256];
-    for half in 0..2usize {
-        let ql = &block[half * 64..];
-        let qh = &block[128 + half * 32..];
-        let base = half * 128;
-        for l in 0..32usize {
-            codes[base + l] = (((ql[l] & 0x0F) | ((qh[l] & 3) << 4)) as i32 - 32) as i8;
-            codes[base + l + 32] = (((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32) as i8;
-            codes[base + l + 64] = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32) as i8;
-            codes[base + l + 96] = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32) as i8;
-        }
-    }
-    let mut scales = [0f32; 16];
-    for (g, s) in scales.iter_mut().enumerate() {
-        *s = d * block[192 + g] as i8 as f32;
-    }
-    (codes, scales)
 }
 
 fn push_g8_group(words: &mut Vec<u32>, codes: &[i8], scale: f32) {
@@ -308,6 +380,34 @@ pub fn dequant_packed(p: &PackedWeights) -> Vec<f32> {
                     for l in 0..32usize {
                         let q = (byte(16 + chunk * 32 + l) >> shift) & 0x0F;
                         vals[sub * 32 + l] = dl * q as f32 - ml;
+                    }
+                }
+                out.extend_from_slice(&vals);
+            }
+        }
+        GpuQuantFormat::Q6K => {
+            for blk in p.words.chunks_exact(Q6K_WORDS_PER_BLOCK) {
+                let mut raw = [0u8; 208];
+                for (i, &word) in blk[0..52].iter().enumerate() {
+                    raw[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                let d = f32::from_bits(blk[52]);
+                let mut vals = [0f32; 256];
+                for half in 0..2usize {
+                    let ql = &raw[half * 64..];
+                    let qh = &raw[128 + half * 32..];
+                    let sc = &raw[192 + half * 8..];
+                    let base = half * 128;
+                    for l in 0..32usize {
+                        let is = l / 16;
+                        let q1 = ((ql[l] & 0x0F) | ((qh[l] & 3) << 4)) as i32 - 32;
+                        let q2 = ((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
+                        let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
+                        let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
+                        vals[base + l] = d * sc[is] as i8 as f32 * q1 as f32;
+                        vals[base + l + 32] = d * sc[is + 2] as i8 as f32 * q2 as f32;
+                        vals[base + l + 64] = d * sc[is + 4] as i8 as f32 * q3 as f32;
+                        vals[base + l + 96] = d * sc[is + 6] as i8 as f32 * q4 as f32;
                     }
                 }
                 out.extend_from_slice(&vals);
@@ -378,14 +478,15 @@ mod tests {
     }
 
     #[test]
-    fn q6_k_packs_to_g8_and_decodes_bit_identically() {
+    fn q6_k_packs_natively_and_decodes_bit_identically() {
         let (rows, cols) = (2, 512);
         let mut raw = bytes(rows * cols / 256 * 210, 2);
         for (i, blk) in raw.chunks_exact_mut(210).enumerate() {
             set_f16(blk, 208, 0.004 + i as f32 * 0.001);
         }
         let p = pack(GgmlType::Q6_K, &raw, rows, cols).unwrap();
-        assert_eq!(p.format, GpuQuantFormat::G8);
+        assert_eq!(p.format, GpuQuantFormat::Q6K);
+        assert_eq!(p.bytes(), rows * (cols / 256) * Q6K_WORDS_PER_BLOCK * 4);
         assert_eq!(packed_bytes(GgmlType::Q6_K, rows, cols), Some(p.bytes()));
         assert_bit_equal(&dequant_packed(&p), &dequant_q6_k(&raw, rows * cols));
     }
@@ -399,6 +500,35 @@ mod tests {
         }
         let p = pack(GgmlType::Q8_0, &raw, rows, cols).unwrap();
         assert_bit_equal(&dequant_packed(&p), &dequant_q8_0(&raw, rows * cols));
+    }
+
+    #[test]
+    fn q5_0_packs_to_g8_and_decodes_bit_identically() {
+        let (rows, cols) = (4, 64);
+        let mut raw = bytes(rows * cols / 32 * 22, 4);
+        for (i, blk) in raw.chunks_exact_mut(22).enumerate() {
+            set_f16(blk, 0, 0.004 * (i + 1) as f32);
+        }
+        let p = pack(GgmlType::Q5_0, &raw, rows, cols).unwrap();
+        assert_eq!(p.format, GpuQuantFormat::G8);
+        assert_eq!(packed_bytes(GgmlType::Q5_0, rows, cols), Some(p.bytes()));
+        assert_bit_equal(&dequant_packed(&p), &crate::ops::dequant::dequant_q5_0(&raw, rows * cols));
+    }
+
+    #[test]
+    fn packed_slice_rows_matches_independent_row_pack() {
+        let (rows, cols) = (6, 256);
+        let mut raw = bytes(rows * cols / 256 * 144, 7);
+        for (i, blk) in raw.chunks_exact_mut(144).enumerate() {
+            set_f16(blk, 0, 0.01 + i as f32 * 0.002);
+            set_f16(blk, 2, 0.02 + i as f32 * 0.001);
+        }
+        let full = pack(GgmlType::Q4_K, &raw, rows, cols).unwrap();
+        let top = full.slice_rows(0, 4);
+        let bot = full.slice_rows(4, 2);
+        let full_deq = dequant_packed(&full);
+        assert_bit_equal(&dequant_packed(&top), &full_deq[..4 * cols]);
+        assert_bit_equal(&dequant_packed(&bot), &full_deq[4 * cols..]);
     }
 
     #[test]

@@ -31,7 +31,8 @@ struct Params {
     scale: f32,
     n_tokens: u32,
     n_proj: u32,         // QJL projections, <= 32
-    _p2: u32, _p3: u32,
+    qjl_scale: f32,      // sqrt(pi * head_dim / 2) / n_proj
+    _p3: u32,
 }
 
 @group(0) @binding(0) var<storage, read>       rq:          array<f32>;
@@ -40,8 +41,9 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> scores:      array<f32>;
 @group(0) @binding(4) var<storage, read>       k_qjl_signs: array<u32>;
 @group(0) @binding(5) var<storage, read>       projections: array<f32>;
-@group(0) @binding(6) var<uniform>             params:      Params;
-@group(0) @binding(7) var<uniform>             angle_lut:   array<vec4<f32>, 8>;
+@group(0) @binding(6) var<storage, read>       k_qjl_rnorm: array<f32>;
+@group(0) @binding(7) var<uniform>             params:      Params;
+@group(0) @binding(8) var<uniform>             angle_lut:   array<vec4<f32>, 8>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -81,21 +83,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             + rq[q_base + 2u * i + 1u] * cs.y;
     }
 
-    // ---- 2. QJL correction ----
+    // ---- 2. QJL correction (scaled by sqrt(pi*d/2) * ||r|| / n_proj) ----
     let signs_idx = t * params.n_kv_heads + kv_h;
-    let signs_word = k_qjl_signs[signs_idx];
+    let rnorm = k_qjl_rnorm[signs_idx];
     var correction: f32 = 0.0;
-    for (var j: u32 = 0u; j < params.n_proj; j = j + 1u) {
-        let proj_off = j * params.head_dim;
-        var qp: f32 = 0.0;
-        for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
-            qp = qp + rq[q_base + d] * projections[proj_off + d];
+    if (rnorm != 0.0) {
+        let signs_word = k_qjl_signs[signs_idx];
+        for (var j: u32 = 0u; j < params.n_proj; j = j + 1u) {
+            let proj_off = j * params.head_dim;
+            var qp: f32 = 0.0;
+            for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
+                qp = qp + rq[q_base + d] * projections[proj_off + d];
+            }
+            let sign_bit = (signs_word >> j) & 1u;
+            let signed_qp = select(-qp, qp, sign_bit == 1u);
+            correction = correction + signed_qp;
         }
-        let sign_bit = (signs_word >> j) & 1u;
-        let signed_qp = select(-qp, qp, sign_bit == 1u);
-        correction = correction + signed_qp;
+        correction = correction * params.qjl_scale * rnorm;
     }
-    correction = correction / f32(params.n_proj);
 
     // ---- 3. Final score: (polar_dot * radius + correction) * scale ----
     scores[tok * params.n_heads * params.max_seq + head * params.max_seq + t]

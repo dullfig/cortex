@@ -687,6 +687,10 @@ pub(crate) struct ShimsListResponse {
 ///
 /// 400 on base64 decode failure or ONNX load failure (the bytes were
 /// junk or not a well-formed ONNX model). 400 on id mismatch between
+/// Hard cap on registered ONNX shims so unbounded uploads cannot exhaust
+/// host RAM or ORT thread pools (mirrors `--max-cache-shards`).
+const MAX_REGISTERED_SHIMS: usize = 32;
+
 /// URL path and manifest body — refuse to register an ambiguous shim.
 pub(crate) async fn shim_put(
     State(state): State<Arc<ServerState>>,
@@ -706,6 +710,24 @@ pub(crate) async fn shim_put(
         ));
     }
 
+    {
+        let shims = state.shims.lock().await;
+        if shims.len() >= MAX_REGISTERED_SHIMS && !shims.contains_key(&id) {
+            return Err((
+                StatusCode::INSUFFICIENT_STORAGE,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "shim_registry_full",
+                        "message": format!(
+                            "shim registry has {} shims (cap {}); DELETE a shim or replace an existing id",
+                            shims.len(), MAX_REGISTERED_SHIMS,
+                        ),
+                    }
+                })),
+            ));
+        }
+    }
+
     use base64::Engine;
     let onnx_bytes = base64::engine::general_purpose::STANDARD
         .decode(&req.onnx_base64)
@@ -719,20 +741,37 @@ pub(crate) async fn shim_put(
             })),
         ))?;
 
-    // Build the ort session from in-memory bytes. Runs synchronously
-    // (ORT init is fast) — wrapping in spawn_blocking would be
-    // overkill for typical shim sizes (~28k params, < 100 KB ONNX).
-    let session = ort::session::Session::builder()
-        .and_then(|mut b| b.commit_from_memory(&onnx_bytes))
-        .map_err(|e| (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": {
-                    "type": "invalid_request",
-                    "message": format!("ort session load failed: {e}"),
-                }
-            })),
-        ))?;
+    // Build the ort session off the async worker with bounded thread pools so
+    // registering many shims cannot spawn unbounded ORT worker threads.
+    let session = tokio::task::spawn_blocking(move || -> Result<ort::session::Session, String> {
+        let builder = ort::session::Session::builder()
+            .map_err(|e| e.to_string())?
+            .with_intra_threads(2)
+            .map_err(|e| e.to_string())?
+            .with_inter_threads(1)
+            .map_err(|e| e.to_string())?;
+        let mut builder = builder;
+        builder.commit_from_memory(&onnx_bytes).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({
+            "error": {
+                "type": "ort_error",
+                "message": format!("ort session task failed: {e}"),
+            }
+        })),
+    ))?
+    .map_err(|e| (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "error": {
+                "type": "invalid_request",
+                "message": format!("ort session load failed: {e}"),
+            }
+        })),
+    ))?;
 
     // Review #25: the graph must match the manifest and the model NOW, at
     // registration — not as three `expect`s in the decode loop after a
@@ -1023,54 +1062,59 @@ pub(crate) async fn run_shim_against_hidden(
     }
 
     // Lock the per-shim session mutex (ort Sessions aren't Sync); v1
-    // serializes inference per shim. Scoped so all borrows of `session`
-    // (outputs + extracted tensor refs) end before we move out of it.
+    // serializes inference per shim. Run ORT execution off the async worker
+    // via `block_in_place` so CPU inference never starves Tokio tasks.
     let ort_start = Instant::now();
     let (out_vec, out_shape_vec) = {
         let mut session = shim.session.lock().await;
-        let input_name = session.inputs().first()
-            .map(|i| i.name().to_string())
-            .unwrap_or_else(|| "x".to_string());
-        let tensor = ort::value::TensorRef::from_array_view((
-            vec![1_i64, pooled.len() as i64],
-            pooled.as_slice(),
-        )).map_err(|e| (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": {
-                    "type": "ort_error",
-                    "message": format!("input tensor construction failed: {e}"),
-                }
-            })),
-        ))?;
-        let outputs = session.run(ort::inputs![input_name.as_str() => tensor]).map_err(|e| (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": {
-                    "type": "ort_error",
-                    "message": format!("session run failed: {e}"),
-                }
-            })),
-        ))?;
-        let first_out = outputs.iter().next().ok_or_else(|| (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": {
-                    "type": "ort_error",
-                    "message": "session produced no outputs",
-                }
-            })),
-        ))?.1;
-        let (out_shape, out_data) = first_out.try_extract_tensor::<f32>().map_err(|e| (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": {
-                    "type": "ort_error",
-                    "message": format!("output extraction failed: {e}"),
-                }
-            })),
-        ))?;
-        (out_data.to_vec(), out_shape.iter().copied().collect::<Vec<i64>>())
+        tokio::task::block_in_place(|| {
+            let input_name = session.inputs().first()
+                .map(|i| i.name().to_string())
+                .unwrap_or_else(|| "x".to_string());
+            let tensor = ort::value::TensorRef::from_array_view((
+                vec![1_i64, pooled.len() as i64],
+                pooled.as_slice(),
+            )).map_err(|e| (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "ort_error",
+                        "message": format!("input tensor construction failed: {e}"),
+                    }
+                })),
+            ))?;
+            let outputs = session.run(ort::inputs![input_name.as_str() => tensor]).map_err(|e| (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "ort_error",
+                        "message": format!("session run failed: {e}"),
+                    }
+                })),
+            ))?;
+            let first_out = outputs.iter().next().ok_or_else(|| (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "ort_error",
+                        "message": "session produced no outputs",
+                    }
+                })),
+            ))?.1;
+            let (out_shape, out_data) = first_out.try_extract_tensor::<f32>().map_err(|e| (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "ort_error",
+                        "message": format!("output extraction failed: {e}"),
+                    }
+                })),
+            ))?;
+            Ok::<_, (StatusCode, Json<serde_json::Value>)>((
+                out_data.to_vec(),
+                out_shape.iter().copied().collect::<Vec<i64>>(),
+            ))
+        })?
     };
     let ort_ms = ort_start.elapsed().as_millis() as u64;
 
@@ -1084,6 +1128,11 @@ pub(crate) async fn run_shim_against_hidden(
         }
         serde_json::json!(out_vec[0])
     } else if kind.starts_with("category") {
+        if out_vec.is_empty() {
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
+                "error": { "type": "ort_error", "message": "category output empty" }
+            }))));
+        }
         let argmax = out_vec.iter()
             .enumerate()
             .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| if v > bv { (i, v) } else { (bi, bv) })
@@ -1141,7 +1190,8 @@ pub(crate) async fn shim_infer(
         ));
     }
 
-    let tokens = state.tokenizer.encode(&req.context, /*add_bos*/ true);
+    crate::chat::check_input_bytes(req.context.len(), state.max_seq_len)?;
+    let tokens = tokio::task::block_in_place(|| state.tokenizer.encode(&req.context, /*add_bos*/ true));
     // Review #5: bound the (unchunked) hidden-capture forward to the window.
     // Review #4 / #23: unchunked, so it must also fit wgpu's 65535
     // dispatch-dimension limit and the lanes + readback span with no
@@ -1283,7 +1333,8 @@ pub(crate) async fn shim_embed(
             })),
         ));
     }
-    let tokens = state.tokenizer.encode(&req.text, /*add_bos*/ true);
+    crate::chat::check_input_bytes(req.text.len(), state.max_seq_len)?;
+    let tokens = tokio::task::block_in_place(|| state.tokenizer.encode(&req.text, /*add_bos*/ true));
     // Build capture_layers: empty for Final (only need final post-norm),
     // single-element for EntranceN(idx).
     let capture_layers: Vec<usize> = match layer {

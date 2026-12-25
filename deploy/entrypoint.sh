@@ -10,6 +10,8 @@
 #   CORTEX_MODEL          path to GGUF inside the container
 #                         (default /models/model.gguf)
 #   CORTEX_MODEL_URL      if set and the model file is absent, fetch it here
+#   CORTEX_MODEL_SHA256   optional lowercase hex SHA-256 to verify downloaded GGUF
+#   CORTEX_API_KEY_FILE   optional path to bearer-key file passed to --api-key-file
 #   CORTEX_PORT           listen port (default 8100; compose proxies to it)
 #   CORTEX_BIND           bind addr (default 0.0.0.0 — REQUIRED for the
 #                         Caddy sidecar to reach it over the compose net;
@@ -31,6 +33,9 @@ if [[ ! -f "$MODEL" ]]; then
         mkdir -p "$(dirname "$MODEL")"
         # -f fail on HTTP error, -L follow redirects, -S show errors
         curl -fSL --retry 3 -o "$MODEL.partial" "$CORTEX_MODEL_URL"
+        if [[ -n "${CORTEX_MODEL_SHA256:-}" ]]; then
+            echo "${CORTEX_MODEL_SHA256}  ${MODEL}.partial" | sha256sum -c -
+        fi
         mv "$MODEL.partial" "$MODEL"
     else
         echo "entrypoint: ERROR no model at $MODEL and CORTEX_MODEL_URL unset." >&2
@@ -52,6 +57,7 @@ is_on "${CORTEX_ENABLE_CACHE:-}"        && args+=(--enable-cache)
 is_on "${CORTEX_ENABLE_RETRIEVE:-}"     && args+=(--enable-retrieve)
 is_on "${CORTEX_ENABLE_POLAR_CACHE:-}"  && args+=(--enable-polar-cache)
 is_on "${CORTEX_ENABLE_SHIMS:-}"        && args+=(--enable-shims)
+[[ -n "${CORTEX_API_KEY_FILE:-}" ]]     && args+=(--api-key-file "$CORTEX_API_KEY_FILE")
 [[ -n "${CORTEX_QJL_PROJECTIONS:-}" ]]  && args+=(--qjl-projections "$CORTEX_QJL_PROJECTIONS")
 [[ -n "${CORTEX_QJL_SEED:-}" ]]         && args+=(--qjl-seed "$CORTEX_QJL_SEED")
 # shellcheck disable=SC2206

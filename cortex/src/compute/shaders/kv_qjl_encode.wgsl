@@ -39,8 +39,9 @@ const MAX_HEAD_DIM: u32 = 128u;
 @group(0) @binding(3) var<storage, read>       k_radius:    array<f32>;       // [max_seq * n_kv_heads]
 @group(0) @binding(4) var<storage, read>       projections: array<f32>;       // [n_proj, head_dim]
 @group(0) @binding(5) var<storage, read_write> signs:       array<u32>;       // [max_seq * n_kv_heads]
-@group(0) @binding(6) var<uniform>             angle_lut:   array<vec4<f32>, 8>;
-@group(0) @binding(7) var<uniform>             params:      Params;
+@group(0) @binding(6) var<storage, read_write> rnorm_out:   array<f32>;       // [max_seq * n_kv_heads]
+@group(0) @binding(7) var<uniform>             angle_lut:   array<vec4<f32>, 8>;
+@group(0) @binding(8) var<uniform>             params:      Params;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -76,19 +77,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let radius = k_radius[pos * params.n_kv_heads + h];
 
     var residual: array<f32, MAX_HEAD_DIM>;
+    var norm_sq: f32 = 0.0;
     for (var i: u32 = 0u; i < params.n_pairs; i = i + 1u) {
         // Angles are packed 4 per word; lane = i % 4 picks byte within word.
         let word = k_angles[angle_word_base + (i >> 2u)];
         let shift = (i & 3u) * 8u;
         let bucket = (word >> shift) & 0xFFu;
         let cs = angle_lut[bucket];
-        let dq_lo = radius * cs.x;
-        let dq_hi = radius * cs.y;
-        residual[2u * i]      = rotated[2u * i]      - dq_lo;
-        residual[2u * i + 1u] = rotated[2u * i + 1u] - dq_hi;
+        let r_lo = rotated[2u * i]      - radius * cs.x;
+        let r_hi = rotated[2u * i + 1u] - radius * cs.y;
+        residual[2u * i]      = r_lo;
+        residual[2u * i + 1u] = r_hi;
+        norm_sq = norm_sq + r_lo * r_lo + r_hi * r_hi;
     }
 
-    // ---- 4. Sign bits per projection ----
+    // ---- 4. Sign bits per projection + residual norm ----
     // CPU encode_signs: `if dot >= 0.0 { signs[j/8] |= 1 << (j%8); }`
     // For one u32 word holding bits 0..32, bit j of the word == byte j/8
     // bit j%8 in little-endian, which exactly matches.
@@ -104,5 +107,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    signs[pos * params.n_kv_heads + h] = local_word;
+    let out_idx = pos * params.n_kv_heads + h;
+    signs[out_idx] = local_word;
+    rnorm_out[out_idx] = sqrt(norm_sq);
 }

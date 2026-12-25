@@ -25,7 +25,9 @@ impl AngleLUT {
         let mut cos = [0.0f32; NUM_BUCKETS];
         let mut sin = [0.0f32; NUM_BUCKETS];
         for i in 0..NUM_BUCKETS {
-            let theta = -PI + (2.0 * PI * i as f32) / NUM_BUCKETS as f32;
+            // Reconstruct at bucket midpoint [-pi + (i + 0.5) * 2pi/8] to
+            // match floor bucketing without a -22.5° (-pi/8) systematic bias.
+            let theta = -PI + (2.0 * PI * (i as f32 + 0.5)) / NUM_BUCKETS as f32;
             cos[i] = theta.cos();
             sin[i] = theta.sin();
         }

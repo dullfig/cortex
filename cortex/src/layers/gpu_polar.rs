@@ -42,7 +42,9 @@ pub fn pack_angles_to_u32(angles: &[u8]) -> Vec<u32> {
 pub fn polar_lut_vec4() -> [f32; NUM_BUCKETS * 4] {
     let mut out = [0.0f32; NUM_BUCKETS * 4];
     for i in 0..NUM_BUCKETS {
-        let theta = -PI + (2.0 * PI * i as f32) / NUM_BUCKETS as f32;
+        // Reconstruct at bucket midpoint [-pi + (i + 0.5) * 2pi/8] to match
+        // floor bucketing without a -22.5° systematic bias.
+        let theta = -PI + (2.0 * PI * (i as f32 + 0.5)) / NUM_BUCKETS as f32;
         out[i * 4] = theta.cos();
         out[i * 4 + 1] = theta.sin();
         // out[i*4 + 2..4] stays 0 (alignment padding for vec4<f32>)
@@ -666,19 +668,15 @@ struct AttnScorePolarQjlBatchParams {
     scale: f32,
     n_tokens: u32,
     n_proj: u32,
-    _p2: u32,
+    /// `sqrt(pi * head_dim / 2) / n_proj` for unbiased K-side QJL correction.
+    qjl_scale: f32,
     _p3: u32,
 }
 
 /// Encode an `attn_score_polar_qjl_batch` dispatch — same shape and
 /// dispatch as `dispatch_attn_score_polar_batch`, with QJL correction
-/// added per cell. Caller must supply the K QJL signs and projection
-/// buffers (typically `cache.k_qjl_signs_layer(i)` /
-/// `cache.k_qjl_projection_layer(i)`).
-///
-/// Phase C (vram-heap): `rq_buf` is a `BindingResource` so rotated_buf
-/// — a sub-allocation of `transient_heap_a` — can be bound at its
-/// sub-range. Oneshot/test callers pass `buf.as_entire_binding()`.
+/// added per cell. Caller must supply the K QJL signs, residual norms,
+/// and projection buffers.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_attn_score_polar_qjl_batch(
     gpu: &Arc<GpuDevice>,
@@ -689,6 +687,7 @@ pub fn dispatch_attn_score_polar_qjl_batch(
     scores_buf: wgpu::BindingResource<'_>,
     k_qjl_signs_buf: wgpu::BindingResource<'_>,
     projections_buf: wgpu::BindingResource<'_>,
+    k_qjl_rnorm_buf: wgpu::BindingResource<'_>,
     lut_buf: wgpu::BindingResource<'_>,
     n_heads: usize,
     n_kv_heads: usize,
@@ -706,6 +705,7 @@ pub fn dispatch_attn_score_polar_qjl_batch(
     let n_pairs = head_dim / 2;
     let heads_per_kv = (n_heads / n_kv_heads) as u32;
     let scale = 1.0 / (head_dim as f32).sqrt();
+    let qjl_scale = crate::ops::qjl::k_correction_scale(head_dim) / n_proj as f32;
 
     let params = AttnScorePolarQjlBatchParams {
         n_heads: n_heads as u32,
@@ -718,7 +718,8 @@ pub fn dispatch_attn_score_polar_qjl_batch(
         scale,
         n_tokens: n_tokens as u32,
         n_proj: n_proj as u32,
-        _p2: 0, _p3: 0,
+        qjl_scale,
+        _p3: 0,
     };
     let params_buf = gpu.create_params_buffer(&params);
 
@@ -732,6 +733,7 @@ pub fn dispatch_attn_score_polar_qjl_batch(
             scores_buf,
             k_qjl_signs_buf,
             projections_buf,
+            k_qjl_rnorm_buf,
             params_buf.as_entire_binding(),
             lut_buf,
         ],
@@ -1039,6 +1041,10 @@ pub fn dispatch_kv_compress_polar(
         head_dim % 8 == 0,
         "kv_compress_polar requires head_dim divisible by 8 (got {head_dim})",
     );
+    assert!(
+        head_dim <= 128,
+        "kv_compress_polar shader register array sized for head_dim <= 128 (got {head_dim})",
+    );
     assert!(start_pos + n_tokens <= max_seq);
 
     let n_pairs = head_dim / 2;
@@ -1153,6 +1159,7 @@ pub fn dispatch_kv_qjl_encode(
     k_radius_buf: wgpu::BindingResource<'_>,
     projection_buf: wgpu::BindingResource<'_>,
     signs_buf: wgpu::BindingResource<'_>,
+    rnorm_buf: wgpu::BindingResource<'_>,
     lut_buf: wgpu::BindingResource<'_>,
     n_tokens: usize,
     start_pos: usize,
@@ -1192,6 +1199,7 @@ pub fn dispatch_kv_qjl_encode(
             k_radius_buf,
             projection_buf,
             signs_buf,
+            rnorm_buf,
             lut_buf,
             params_buf.as_entire_binding(),
         ],
@@ -1224,6 +1232,8 @@ pub fn qjl_encode_k_layer(
     if cache.n_qjl_proj() == 0 { return; }
     let signs_buf = cache.k_qjl_signs_layer(layer)
         .expect("k_qjl_signs_layer must exist when n_qjl_proj > 0");
+    let rnorm_buf = cache.k_qjl_rnorm_layer(layer)
+        .expect("k_qjl_rnorm_layer must exist when n_qjl_proj > 0");
     let proj_buf = cache.k_qjl_projection_layer(layer)
         .expect("k_qjl_projection_layer must exist when n_qjl_proj > 0");
     dispatch_kv_qjl_encode(
@@ -1234,6 +1244,7 @@ pub fn qjl_encode_k_layer(
         cache.k_radius_layer(layer).binding(),
         proj_buf.binding(),
         signs_buf.binding(),
+        rnorm_buf.binding(),
         cache.lut_buffer().binding(),
         n_tokens, start_pos,
         cache.n_kv_heads(), cache.head_dim(), cache.n_qjl_proj(),
@@ -2353,7 +2364,10 @@ mod tests {
         };
         let sm_params_buf = gpu.create_params_buffer(&sm_params);
         let sm_pipeline = &gpu.pipelines.softmax_batch;
-        let sm_bind = gpu.make_bind_group(sm_pipeline, &[&scores_buf, &sm_params_buf]);
+        let sm_bind = gpu.make_bind_group_with(
+            sm_pipeline,
+            vec![scores_buf.as_entire_binding(), sm_params_buf.as_entire_binding()],
+        );
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("test.batch.softmax"),
@@ -2537,7 +2551,10 @@ mod tests {
         };
         let sm_params_buf = gpu.create_params_buffer(&sm_params);
         let sm_pipeline = &gpu.pipelines.softmax_batch;
-        let sm_bind = gpu.make_bind_group(sm_pipeline, &[&scores_buf, &sm_params_buf]);
+        let sm_bind = gpu.make_bind_group_with(
+            sm_pipeline,
+            vec![scores_buf.as_entire_binding(), sm_params_buf.as_entire_binding()],
+        );
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("qwen.softmax"), timestamp_writes: None,
@@ -2752,7 +2769,10 @@ mod tests {
         };
         let sm_params_buf = gpu.create_params_buffer(&sm_params);
         let sm_pipeline = &gpu.pipelines.softmax_batch;
-        let sm_bind = gpu.make_bind_group(sm_pipeline, &[&scores_buf, &sm_params_buf]);
+        let sm_bind = gpu.make_bind_group_with(
+            sm_pipeline,
+            vec![scores_buf.as_entire_binding(), sm_params_buf.as_entire_binding()],
+        );
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("two.softmax"), timestamp_writes: None,
@@ -2988,7 +3008,7 @@ mod tests {
     #[test]
     fn qjl_attn_score_matches_cpu_qjl_dot() {
         use crate::compute::wgpu_backend::GpuDevice;
-        use crate::layers::gpu_polar_kv_cache::GpuPolarKvCache;
+        use crate::layers::gpu_polar_kv_cache::{seed_for_layer, GpuPolarKvCache};
         use crate::ops::{polar, qjl::QjlProjection};
         use std::sync::Arc;
 
@@ -3092,6 +3112,7 @@ mod tests {
             scores_qjl.as_entire_binding(),
             cache.k_qjl_signs_layer(layer).unwrap().binding(),
             cache.k_qjl_projection_layer(layer).unwrap().binding(),
+            cache.k_qjl_rnorm_layer(layer).unwrap().binding(),
             cache.lut_buffer().binding(),
             n_heads, n_kv_heads, head_dim, start_pos, q_n_tokens, max_seq,
             n_proj,
@@ -3127,8 +3148,8 @@ mod tests {
         let scale = 1.0f32 / (head_dim as f32).sqrt();
         let heads_per_kv = n_heads / n_kv_heads;
 
-        // Precompute per-K-position polar (angles, radius) + signs.
-        let mut per_t: Vec<Vec<(Vec<u8>, f32, Vec<u8>)>> = (0..k_n_tokens)
+        // Precompute per-K-position polar (angles, radius) + signs + rnorm.
+        let mut per_t: Vec<Vec<(Vec<u8>, f32, Vec<u8>, f32)>> = (0..k_n_tokens)
             .map(|_| Vec::with_capacity(n_kv_heads))
             .collect();
         for t in 0..k_n_tokens {
@@ -3141,7 +3162,8 @@ mod tests {
                 let dq = polar::from_polar_quantized(&angles, radius, &lut);
                 let residual: Vec<f32> = rotated.iter().zip(&dq).map(|(a, b)| a - b).collect();
                 let signs = qjl_cpu.encode_signs(&residual);
-                per_t[t].push((angles, radius, signs));
+                let rnorm = residual.iter().map(|r| r * r).sum::<f32>().sqrt();
+                per_t[t].push((angles, radius, signs, rnorm));
             }
         }
 
@@ -3163,14 +3185,14 @@ mod tests {
                         assert!(gpu_qjl[cell_idx] < -1e29);
                         continue;
                     }
-                    let (angles, radius, signs) = &per_t[t][kv_h];
+                    let (angles, radius, signs, rnorm) = &per_t[t][kv_h];
                     let mut polar_dot = 0.0f32;
                     for i in 0..head_dim / 2 {
                         let b = angles[i] as usize;
                         polar_dot += rq[2 * i] * lut.cos[b] + rq[2 * i + 1] * lut.sin[b];
                     }
                     let cpu_polar_score = polar_dot * radius * scale;
-                    let correction = qjl_cpu.correction_dot(signs, rq);
+                    let correction = qjl_cpu.correction_dot(signs, *rnorm, rq);
                     let cpu_qjl_score = (polar_dot * radius + correction) * scale;
 
                     let g_polar = gpu_polar[cell_idx];
@@ -3204,7 +3226,7 @@ mod tests {
     #[test]
     fn qjl_encode_matches_cpu_encode_signs() {
         use crate::compute::wgpu_backend::GpuDevice;
-        use crate::layers::gpu_polar_kv_cache::GpuPolarKvCache;
+        use crate::layers::gpu_polar_kv_cache::{seed_for_layer, GpuPolarKvCache};
         use crate::ops::{polar, qjl::QjlProjection};
         use std::sync::Arc;
 
@@ -3331,7 +3353,7 @@ mod tests {
     #[test]
     fn v_qjl_value_correction_matches_cpu() {
         use crate::compute::wgpu_backend::GpuDevice;
-        use crate::layers::gpu_polar_kv_cache::GpuPolarKvCache;
+        use crate::layers::gpu_polar_kv_cache::{seed_for_layer, GpuPolarKvCache};
         use crate::ops::{polar, qjl::QjlProjection, qjl::v_correction_gamma};
         use std::sync::Arc;
 

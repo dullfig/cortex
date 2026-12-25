@@ -52,7 +52,7 @@ RUN set -eux; \
 # Binary + the onnxruntime lib it links.
 COPY --from=build /artifacts/cortex-server /usr/local/bin/cortex-server
 COPY --from=build /artifacts/lib/ /usr/local/lib/cortex/
-ENV LD_LIBRARY_PATH=/usr/local/lib/cortex:${LD_LIBRARY_PATH}
+ENV LD_LIBRARY_PATH=/usr/local/lib/cortex
 
 # Vulkan: make the toolkit inject the NVIDIA ICD + libs. These are also
 # set in docker-compose.yml; duplicated here so a bare `docker run
@@ -61,11 +61,15 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=graphics,compute,utility
 
 COPY deploy/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh && chmod +x /usr/local/bin/entrypoint.sh
 
-# Model lands here (volume mount, or fetched by the entrypoint).
-RUN mkdir -p /models
+# Run as a dedicated non-root user; /models is owned by it so optional
+# CORTEX_MODEL_URL downloads succeed without root privileges.
+RUN useradd -r -u 10001 -s /usr/sbin/nologin cortex \
+    && mkdir -p /models \
+    && chown -R cortex:cortex /models
 VOLUME ["/models"]
+USER cortex
 
 # cortex listens here; ONLY the Caddy sidecar should reach it (compose
 # keeps it off published ports). Documented, not published by the image.

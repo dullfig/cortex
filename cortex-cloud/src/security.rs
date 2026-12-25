@@ -77,6 +77,70 @@ pub(crate) fn bearer_matches(header_value: Option<&str>, key: &str) -> bool {
     scheme.eq_ignore_ascii_case("bearer") && same(token.trim().as_bytes(), key.as_bytes())
 }
 
+/// Whether an HTTP `Host` header refers to loopback (protects unauthenticated
+/// `127.0.0.1` servers against browser DNS-rebinding attacks).
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() {
+        return false;
+    }
+    // Bracketed IPv6 literal, optionally with :port (e.g. `[::1]:8080`).
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((ip_part, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else { return false };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        return ip_part.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    // Unbracketed hostname or IPv4, optionally with :port.
+    let name = match host.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host,
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Middleware mounted on unauthenticated loopback listeners: rejects requests
+/// carrying a non-loopback `Host` header (DNS-rebinding defense).
+pub(crate) async fn require_loopback_host(req: Request, next: Next) -> Response {
+    if let Some(host_val) = req.headers().get(header::HOST) {
+        let ok = host_val.to_str().ok().is_some_and(is_loopback_host);
+        if !ok {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "invalid_host",
+                        "message": "refusing non-loopback Host header on unauthenticated loopback listener",
+                    }
+                })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// Baseline HTTP security headers on every response.
+pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    resp
+}
+
 /// Middleware: 401 unless the request carries the configured bearer key.
 pub(crate) async fn require_bearer(State(key): State<Arc<str>>, req: Request, next: Next) -> Response {
     let value = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
@@ -127,6 +191,22 @@ mod tests {
         assert!(!bearer_matches(Some("Basic s3cret-key-0123456789"), key));
         assert!(!bearer_matches(Some("s3cret-key-0123456789"), key));
         assert!(!bearer_matches(None, key));
+    }
+
+    #[test]
+    fn loopback_host_header_check() {
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("localhost:8080"));
+        assert!(is_loopback_host("LOCALHOST:8100"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.0.1:8080"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("[::1]:8080"));
+        assert!(!is_loopback_host("evil.example.com"));
+        assert!(!is_loopback_host("evil.example.com:8080"));
+        assert!(!is_loopback_host("localhost.evil.com:8080"));
+        assert!(!is_loopback_host("192.168.1.5:8080"));
+        assert!(!is_loopback_host(""));
     }
 
     #[test]

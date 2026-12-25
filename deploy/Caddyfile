@@ -25,6 +25,12 @@
 	# Bare-IP only — uncomment for a domain-less box:
 	# tls internal
 
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		-Server
+	}
+
 	# Liveness probe, unauthenticated, for orchestrator health checks.
 	handle /health {
 		reverse_proxy cortex:8100
@@ -36,8 +42,10 @@
 		reverse_proxy cortex:8100
 	}
 
-	# Missing / wrong key -> 403.
+	# Missing / wrong key -> 401 JSON matching cortex-server's auth contract.
 	handle {
-		respond "forbidden" 403
+		header WWW-Authenticate "Bearer"
+		header Content-Type "application/json"
+		respond `{"error":{"type":"unauthorized","message":"missing or wrong bearer token"}}` 401
 	}
 }

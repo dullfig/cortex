@@ -19,9 +19,12 @@
 //! 36 * 2 * 13M * 256 * 2 = 72 GB. Still needs TurboQuant compression
 //! for memex-scale, but half-precision buys 2x headroom.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::compute::wgpu_backend::GpuDevice;
+
+static NEXT_KV_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Resident KV cache on the GPU. One pair of (K, V) buffers per transformer
 /// layer, sized to `max_seq * n_kv_heads * head_dim` f16 elements each
@@ -34,6 +37,7 @@ use crate::compute::wgpu_backend::GpuDevice;
 /// backing), so a single heap is sufficient. Cache drop → heap drop →
 /// backing `wgpu::Buffer` released to wgpu.
 pub struct GpuKvCache {
+    id: u64,
     gpu: Arc<GpuDevice>,
     kv_heap: Arc<::vram_heap::VramHeap>,
     /// Per-layer K storage. `k_buffers[i]` holds `[max_seq, kv_dim/2]` u32
@@ -118,6 +122,7 @@ impl GpuKvCache {
         }
 
         Ok(Self {
+            id: NEXT_KV_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             gpu,
             kv_heap,
             k_buffers,
@@ -128,6 +133,12 @@ impl GpuKvCache {
             max_seq_len,
             len: 0,
         })
+    }
+
+    /// Monotonically unique identifier for this KV cache instance (used by
+    /// `GpuEngine`'s persistent decode cache to reuse per-cache bind groups).
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Borrow the K buffer for a specific layer.
@@ -180,6 +191,17 @@ impl GpuKvCache {
     /// `append` writes from offset 0.
     pub fn clear(&mut self) {
         self.len = 0;
+    }
+
+    /// Rewind the write cursor to `new_len` (`<= self.len`), preserving the
+    /// K/V entries in `[0..new_len)` for prefix reuse across turns.
+    pub fn truncate(&mut self, new_len: usize) {
+        assert!(
+            new_len <= self.len,
+            "GpuKvCache::truncate({new_len}) exceeds current len {}",
+            self.len,
+        );
+        self.len = new_len;
     }
 
     /// Advance the write cursor by `n` tokens. Used by the orchestrator after
