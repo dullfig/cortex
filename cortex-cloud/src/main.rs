@@ -80,6 +80,14 @@ struct Cli {
     #[arg(long)]
     behind_proxy: bool,
 
+    /// Reuse the previous stateless request's prompt K/V when the next
+    /// prompt starts the same way (faster multi-turn starts). Off by
+    /// default: with it on, a prompt stays in GPU memory until the next
+    /// request, and response timing can hint whether another client sent
+    /// the same prefix. For single-tenant servers.
+    #[arg(long)]
+    prefix_cache: bool,
+
     /// Maximum sequence length for KV cache.
     #[arg(long, default_value = "4096")]
     max_seq_len: usize,
@@ -485,6 +493,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         gpu_gate: GpuGate::new(),
         composition: Mutex::new(None),
         stateless_kv: std::sync::Mutex::new(None),
+        prefix_cache: cli.prefix_cache,
         model_name: model_name.clone(),
         weights_sha256,
         weights_file,

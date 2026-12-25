@@ -243,6 +243,11 @@ pub(crate) struct ServerState {
     /// KV bind groups warm, and skips re-prefilling unchanged conversation prefixes
     /// across follow-on chat turns.
     pub(crate) stateless_kv: std::sync::Mutex<Option<StatelessKvSlot>>,
+    /// `--prefix-cache`: keep the last prompt's K/V between stateless
+    /// requests so a conversation's next turn skips re-reading its prefix.
+    /// Off by default: the slot is wiped when every request ends, so the
+    /// api-spec "No content kept" guarantee holds (decided 2026-12-25).
+    pub(crate) prefix_cache: bool,
     pub(crate) model_name: String,
     /// SHA-256 (lowercase hex) of the loaded GGUF file, computed at startup,
     /// so a client can check the weights are the publisher's unmodified
@@ -369,7 +374,10 @@ impl std::ops::DerefMut for StatelessKvCheckout {
 impl Drop for StatelessKvCheckout {
     fn drop(&mut self) {
         if let Some(mut slot) = self.slot.take() {
-            if std::thread::panicking() || slot.cache.seq_len() != slot.tokens.len() {
+            if !self.state.prefix_cache
+                || std::thread::panicking()
+                || slot.cache.seq_len() != slot.tokens.len()
+            {
                 slot.cache.clear();
                 slot.tokens.clear();
             }

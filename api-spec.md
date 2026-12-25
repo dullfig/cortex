@@ -464,6 +464,12 @@ timed-out one (and gets it echoed in a reply), then finds the marker in no
 log line, no metric and no file.
 
 Outside this guarantee, all off by default and outside the stable API:
+- `--prefix-cache` (Docker: `CORTEX_PREFIX_CACHE=1`) keeps the last
+  stateless request's prompt K/V and token ids in GPU memory until the
+  next request, so a conversation's next turn skips re-reading its prefix.
+  Nothing is written to disk or logs, but the prompt outlives its request,
+  and response timing can hint whether another client recently sent the
+  same prefix. Meant for single-tenant servers;
 - `CORTEX_RETRIEVE_HEAD_DUMP=<dir>` (retrieve mode, for research) writes
   attention scores and shard names to files;
 - the cache endpoints log the client-chosen `cache_id`;

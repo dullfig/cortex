@@ -3725,5 +3725,33 @@ mod tests {
         assert_eq!(calls[0].function.name, "get_weather");
         assert_eq!(calls[1].function.name, "get_time");
     }
-}
 
+    // Audit 2026-12-25 (#1): tools, tool calls and response_format count
+    // toward the input cap, not just role and content.
+    #[test]
+    fn request_text_bytes_counts_tools_and_response_format() {
+        let base = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+        let req: ChatRequest = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(request_text_bytes(&req), "user".len() + "hi".len());
+
+        let big = "x".repeat(10_000);
+        let mut with_tools = base.clone();
+        with_tools["tools"] = serde_json::json!([{"type": "function",
+            "function": {"name": "f", "description": big, "parameters": {}}}]);
+        let req: ChatRequest = serde_json::from_value(with_tools).unwrap();
+        assert!(request_text_bytes(&req) > 10_000);
+
+        let mut with_calls = base.clone();
+        with_calls["messages"] = serde_json::json!([{"role": "assistant", "content": null,
+            "tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "f", "arguments": big}}]}]);
+        let req: ChatRequest = serde_json::from_value(with_calls).unwrap();
+        assert!(request_text_bytes(&req) > 10_000);
+
+        let mut with_rf = base;
+        with_rf["response_format"] = serde_json::json!({"type": "json_schema",
+            "json_schema": {"name": "s", "schema": {"description": big}}});
+        let req: ChatRequest = serde_json::from_value(with_rf).unwrap();
+        assert!(request_text_bytes(&req) > 10_000);
+    }
+}
