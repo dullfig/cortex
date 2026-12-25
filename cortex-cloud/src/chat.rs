@@ -2720,11 +2720,14 @@ pub(crate) async fn chat_completions_stream(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    // Bounded channel: small buffer so a slow client back-pressures the
-    // GPU rather than letting tokens pile up unboundedly. Each item is
-    // an Option<String>: Some(delta) for content, None for "we're done,
-    // emit the final finish_reason chunk".
-    let (tx, rx) = tokio::sync::mpsc::channel::<StreamMessage>(8);
+    // Room for the whole reply: at most one message per generated token,
+    // plus a few for the role, report, finish and error chunks. Generation
+    // then never waits on the reader, so a slow client cannot hold the GPU
+    // permit for max_tokens x send timeout (audit 2026-12-25, gemini HIGH;
+    // it used to be 8). Still bounded: the tokens are capped by the
+    // context, and tokio allocates the channel's blocks lazily.
+    let capacity = max_tokens.min(state.max_seq_len).saturating_add(16);
+    let (tx, rx) = tokio::sync::mpsc::channel::<StreamMessage>(capacity);
     // Review #24: the supervisor's sender — the channel (and so the SSE
     // stream) closes only after the generation task's outcome is known.
     let tx_supervisor = tx.clone();

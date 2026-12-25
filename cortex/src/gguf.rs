@@ -420,11 +420,17 @@ impl ModelConfig {
             }
         };
         let _ = head_dim;
+        // Audit 2026-12-25: activations are packed two f16 per u32, so an odd
+        // width loads and then panics per request in pack_f16. With
+        // key_length set, the multiple-of-head_count check above is skipped.
+        if self.embedding_dim % 2 != 0 {
+            return bad("embedding_length", self.embedding_dim, "must be even (packed-f16 activations)");
+        }
         if self.n_layers == 0 || self.n_layers > MAX_LAYERS {
             return bad("block_count", self.n_layers, "must be in 1..=1024");
         }
-        if self.intermediate_size == 0 {
-            return bad("feed_forward_length", self.intermediate_size, "must be >= 1");
+        if self.intermediate_size == 0 || self.intermediate_size % 2 != 0 {
+            return bad("feed_forward_length", self.intermediate_size, "must be even and >= 1 (packed-f16 activations)");
         }
         if self.vocab_size == 0 {
             return bad("vocab_size", self.vocab_size, "must be >= 1");
@@ -1651,6 +1657,8 @@ pub(crate) mod tests {
             ("block_count", Box::new(|c| c.n_layers = 0)),
             ("block_count", Box::new(|c| c.n_layers = u32::MAX)),
             ("feed_forward_length", Box::new(|c| c.intermediate_size = 0)),
+            ("feed_forward_length", Box::new(|c| c.intermediate_size = 5463)),
+            ("embedding_length", Box::new(|c| { c.key_length = Some(128); c.embedding_dim = 2047 })),
             ("vocab_size", Box::new(|c| c.vocab_size = 0)),
             ("context_length", Box::new(|c| c.context_length = 0)),
             ("expert_count", Box::new(|c| c.expert_count = Some(0))),
