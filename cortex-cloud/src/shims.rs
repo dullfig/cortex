@@ -804,6 +804,24 @@ pub(crate) async fn shim_put(
     });
 
     let mut shims = state.shims.lock().await;
+    // Re-check under the lock we insert with: the early check above is only
+    // a fast reject, and concurrent registrations can all pass it
+    // (audit 2026-12-25, #20).
+    if shims.len() >= MAX_REGISTERED_SHIMS && !shims.contains_key(&id) {
+        let count = shims.len();
+        drop(shims);
+        return Err((
+            StatusCode::INSUFFICIENT_STORAGE,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "shim_registry_full",
+                    "message": format!(
+                        "shim registry has {count} shims (cap {MAX_REGISTERED_SHIMS}); DELETE a shim or replace an existing id",
+                    ),
+                }
+            })),
+        ));
+    }
     let existed = shims.insert(id.clone(), registered).is_some();
     let count = shims.len();
     drop(shims);

@@ -185,35 +185,29 @@ fn detect_cpu_name() -> String {
     String::new()
 }
 
-/// Get CPU brand string via CPUID on x86_64.
+/// Get the CPU brand string from the registry (the same string CPUID
+/// reports). Read through `reg query`, like `sysctl` on macOS, so the crate
+/// keeps zero `unsafe` (audit 2026-12-25: the old `__cpuid` call was the
+/// only `unsafe` in cortex).
 #[cfg(target_os = "windows")]
 fn get_cpu_brand_string() -> Option<String> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // CPUID with EAX=0x80000002..0x80000004 returns the brand string
-        let mut brand = String::with_capacity(48);
-        for leaf in 0x80000002u32..=0x80000004u32 {
-            let result = unsafe { std::arch::x86_64::__cpuid(leaf) };
-            for &reg in &[result.eax, result.ebx, result.ecx, result.edx] {
-                let bytes = reg.to_le_bytes();
-                for &b in &bytes {
-                    if b != 0 {
-                        brand.push(b as char);
-                    }
-                }
-            }
-        }
-        let trimmed = brand.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
+    let output = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            "/v",
+            "ProcessorNameString",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        None
-    }
+    // A line like: "    ProcessorNameString    REG_SZ    AMD Ryzen 9 ..."
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().find(|l| l.contains("ProcessorNameString"))?;
+    let brand = line.split_once("REG_SZ")?.1.trim();
+    (!brand.is_empty()).then(|| brand.to_string())
 }
 
 /// Detect GPU adapters using wgpu (if the `gpu` feature is enabled).

@@ -90,6 +90,9 @@ fn main(
     for (var w: u32 = 1u; w < WARPS; w = w + 1u) {
         row_max = max(row_max, warp_red[w]);
     }
+    // Every warp must finish reading the maxima before lane 0 of any warp
+    // overwrites warp_red with its partial sum (audit 2026-12-25, #14).
+    workgroupBarrier();
 
     // 3. Softmax exp + sum (coalesced across 256 threads, subgroup-reduced).
     var local_sum: f32 = 0.0;

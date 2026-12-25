@@ -10,6 +10,7 @@
 //! let provider = CortexLocal::load("model.gguf")?;
 //! let response = provider.complete(&request)?;
 //! ```
+#![forbid(unsafe_code)]
 
 use std::sync::{Arc, Mutex};
 

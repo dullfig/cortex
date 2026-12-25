@@ -449,6 +449,11 @@ impl ModelConfig {
                 return bad("rope.scaling.factor", f, "must be finite and > 0");
             }
         }
+        // Audit 2026-12-25 (both auditors): YaRN takes ln(base) and asserts
+        // base > 1, so a base in (0, 1] must be an Err here, not a panic there.
+        if self.rope_scaling.as_deref() == Some("yarn") && self.rope_theta <= 1.0 {
+            return bad("rope.freq_base", self.rope_theta, "must be > 1 with yarn scaling");
+        }
         if let Some(orig) = self.rope_orig_context {
             if orig == 0 {
                 return bad("rope.scaling.original_context_length", orig, "must be >= 1");
@@ -1653,6 +1658,8 @@ pub(crate) mod tests {
             ("expert_used_count", Box::new(|c| { c.expert_count = Some(8); c.expert_used_count = Some(9) })),
             ("rope.freq_base", Box::new(|c| c.rope_theta = 0.0)),
             ("rope.freq_base", Box::new(|c| c.rope_theta = f32::NAN)),
+            ("rope.freq_base", Box::new(|c| { c.rope_scaling = Some("yarn".into()); c.rope_theta = 0.5 })),
+            ("rope.freq_base", Box::new(|c| { c.rope_scaling = Some("yarn".into()); c.rope_theta = 1.0 })),
             ("attention.layer_norm_rms_epsilon", Box::new(|c| c.rms_norm_eps = -1.0)),
             ("attention.layer_norm_rms_epsilon", Box::new(|c| c.rms_norm_eps = f32::INFINITY)),
         ];

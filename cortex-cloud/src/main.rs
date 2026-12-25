@@ -9,6 +9,7 @@
 //! GET  /v1/models             — list loaded model
 //! GET  /health                — readiness probe
 //! ```
+#![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
