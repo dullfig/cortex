@@ -16,6 +16,7 @@ gpu = ["wgpu", "pollster", "bytemuck", "half", "vram-heap", "device-probe"]
 thiserror = "2"
 tracing = "0.1"
 rayon = "1"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 # JSON-schema parsing for structured output (cortex::structured).
 serde_json = { version = "1", features = ["preserve_order"] }
 # wgpu upgraded 24 → 29. default-features = false drops the DX12 + GLES

@@ -131,27 +131,28 @@ impl RoPE {
     ) {
         assert!(base > 1.0 && base.is_finite(), "YaRN requires base > 1");
         assert!(factor.is_finite() && factor > 0.0, "YaRN factor must be finite and > 0");
+        assert!(beta_fast.is_finite() && beta_fast > 0.0, "YaRN beta_fast must be finite and > 0");
+        assert!(beta_slow.is_finite() && beta_slow > 0.0, "YaRN beta_slow must be finite and > 0");
         if (factor - 1.0).abs() < f32::EPSILON {
             return;
         }
         let dim = self.dim as f32;
-        let half = self.inv_freq.len();
         let ln_base = base.ln();
         let corr_dim = |rotations: f32| -> f32 {
             dim * ((orig_ctx as f32) / (rotations * 2.0 * std::f32::consts::PI)).ln()
                 / (2.0 * ln_base)
         };
+        // Audit 2026-12-25 (claude #15): match llama.cpp `ggml_rope_yarn_corr_dims`
+        // + `rope_yarn_ramp` (`high` clamped to `dim - 1`, denominator floored at
+        // 0.001 so `high <= low` steps cleanly at `low`).
         let low = corr_dim(beta_fast).floor().max(0.0);
-        let high = corr_dim(beta_slow).ceil().min((half.saturating_sub(1)) as f32);
+        let high = corr_dim(beta_slow).ceil().min((self.dim.saturating_sub(1)) as f32);
+        let span = (high - low).max(0.001);
 
         for (i, freq) in self.inv_freq.iter_mut().enumerate() {
             let f_base = *freq;
             let f_interp = f_base / factor;
-            let ramp = if high <= low {
-                if (i as f32) < low { 0.0 } else { 1.0 }
-            } else {
-                ((i as f32 - low) / (high - low)).clamp(0.0, 1.0)
-            };
+            let ramp = ((i as f32 - low) / span).clamp(0.0, 1.0);
             *freq = f_base * (1.0 - ramp) + f_interp * ramp;
         }
     }
@@ -377,6 +378,27 @@ mod tests {
                 assert!(fy <= yarn_rope.inv_freq()[i - 1]);
             }
         }
+    }
+
+    #[test]
+    fn yarn_high_clamp_matches_llama_cpp() {
+        // With dim=128, base=10_000, orig_ctx=131_072, beta_slow=1:
+        // corr_dim(1) = 128 * ln(131072 / 2π) / (2 * ln(10000)) ≈ 69.12 → ceil = 70.
+        // llama.cpp clamps `high` to `dim - 1` (127), keeping high=70 so pair 63
+        // stays on the ramp (< 1.0) rather than clamping high to `half - 1` (63).
+        let base = 10_000.0f32;
+        let factor = 4.0f32;
+        let base_rope = RoPE::new(128, base);
+        let mut yarn_rope = RoPE::new(128, base);
+        yarn_rope.apply_yarn_scaling(base, factor, 131_072, 32.0, 1.0);
+
+        let f_base_63 = base_rope.inv_freq()[63];
+        let f_interp_63 = f_base_63 / factor;
+        let got_63 = yarn_rope.inv_freq()[63];
+        assert!(
+            got_63 > f_interp_63 * 1.05 && got_63 < f_base_63,
+            "pair 63 must still be mid-ramp when high=70 > half-1, got {got_63} (interp {f_interp_63}, base {f_base_63})",
+        );
     }
 
     #[test]

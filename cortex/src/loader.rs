@@ -130,9 +130,16 @@ fn load_qk_layer(
                     let row_len = packed.words_per_row();
                     reorder_head_rows(&mut packed.words, order, row_len);
                 }
-                return Ok(Box::new(crate::layers::gpu_floatlinear::GpuFloatLinear::from_packed(
-                    gpu.clone(), packed,
-                )));
+                return Ok(Box::new(
+                    crate::layers::gpu_floatlinear::GpuFloatLinear::try_from_packed(
+                        gpu.clone(),
+                        packed,
+                    )
+                    .map_err(|e| GgufError::GpuUpload {
+                        tensor: name.to_string(),
+                        reason: e.to_string(),
+                    })?,
+                ));
             }
             Err(crate::ops::gpu_quant::PackError::Unsupported(_)) => {} // f16 below
             Err(e) => {
@@ -150,7 +157,7 @@ fn load_qk_layer(
         let cols = expected[1];
         reorder_head_rows(tensor.data_mut(), order, cols);
     }
-    Ok(build_linear(tensor, ctx))
+    build_linear(tensor, name, ctx)
 }
 
 /// Load a fused 2-D weight tensor (such as Phi-3 / Phi-4's `attn_qkv.weight`
@@ -192,10 +199,14 @@ fn load_split_linear_layers(
                         reorder_head_rows(&mut slice.words, order, row_len);
                     }
                     out.push(Box::new(
-                        crate::layers::gpu_floatlinear::GpuFloatLinear::from_packed(
+                        crate::layers::gpu_floatlinear::GpuFloatLinear::try_from_packed(
                             gpu.clone(),
                             slice,
-                        ),
+                        )
+                        .map_err(|e| GgufError::GpuUpload {
+                            tensor: name.to_string(),
+                            reason: e.to_string(),
+                        })?,
                     ) as Box<dyn LinearLayer>);
                     row_off += rows;
                 }
@@ -223,7 +234,7 @@ fn load_split_linear_layers(
             reorder_head_rows(&mut slice, order, cols);
         }
         let sub = crate::tensor::FloatTensor::new(slice, vec![rows, cols]);
-        out.push(build_linear(sub, ctx));
+        out.push(build_linear(sub, name, ctx)?);
         row_off += rows;
     }
     Ok(out)
@@ -244,19 +255,30 @@ fn reorder_head_rows<T: Copy + Default>(data: &mut [T], order: &[usize], row_len
     }
 }
 
-fn build_linear(tensor: crate::tensor::FloatTensor, ctx: &LoadCtx) -> Box<dyn LinearLayer> {
+fn build_linear(
+    tensor: crate::tensor::FloatTensor,
+    name: &str,
+    ctx: &LoadCtx,
+) -> Result<Box<dyn LinearLayer>, GgufError> {
     #[cfg(feature = "gpu")]
     if let Some(gpu) = ctx.gpu {
         // f16 packing requires even in_features; fall back to CPU if odd.
         if tensor.shape().len() == 2 && tensor.shape()[1] % 2 == 0 {
-            return Box::new(crate::layers::gpu_floatlinear::GpuFloatLinear::from_float_tensor(
-                gpu.clone(), tensor,
+            return Ok(Box::new(
+                crate::layers::gpu_floatlinear::GpuFloatLinear::try_from_float_tensor(
+                    gpu.clone(),
+                    tensor,
+                )
+                .map_err(|e| GgufError::GpuUpload {
+                    tensor: name.to_string(),
+                    reason: e.to_string(),
+                })?,
             ));
         }
     }
     #[cfg(not(feature = "gpu"))]
-    let _ = ctx;
-    Box::new(FloatLinear::from_float_tensor(tensor))
+    let _ = (name, ctx);
+    Ok(Box::new(FloatLinear::from_float_tensor(tensor)))
 }
 
 /// Room for the RoPE cos/sin tables in the weights heap. They are sized
@@ -737,10 +759,14 @@ pub fn load_from_gguf(
                         "using quantized GPU-resident tied embedding for output projection"
                     );
                     Some(OutputProjection::Linear(Box::new(
-                        crate::layers::gpu_floatlinear::GpuFloatLinear::from_packed(
+                        crate::layers::gpu_floatlinear::GpuFloatLinear::try_from_packed(
                             gpu.clone(),
                             packed,
-                        ),
+                        )
+                        .map_err(|e| GgufError::GpuUpload {
+                            tensor: "token_embd.weight".to_string(),
+                            reason: e.to_string(),
+                        })?,
                     )))
                 }
                 Err(crate::ops::gpu_quant::PackError::Unsupported(_)) => None,
