@@ -1420,6 +1420,38 @@
     }
 
     /// Larger-tensor multi-block model. n_heads != n_kv_heads (GQA).
+    /// A GPU device whose weights heap is sized for a model of this shape
+    /// with f16 weights, or `None` (with a "skipped" note) when the card's
+    /// VRAM budget can't hold it. The real-shape Qwen tests need ~5.6-6.2 GB
+    /// of weights: the default heap (half the budget, at most 7 GB) can't
+    /// hold them on an 8 GB card with a desktop running, and they used to
+    /// fail with weights_heap OutOfMemory instead of skipping.
+    fn gpu_for_f16_model(
+        n_blocks: usize, embed_dim: usize, intermediate: usize,
+        n_heads: usize, n_kv_heads: usize, vocab_size: usize,
+    ) -> Option<Arc<GpuDevice>> {
+        let head_dim = embed_dim / n_heads;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        // q + k + v + o projections, gate + up + down, plus norms/biases.
+        let per_block = q_dim * embed_dim + 2 * kv_dim * embed_dim + embed_dim * q_dim
+            + 3 * embed_dim * intermediate
+            + 4 * embed_dim + q_dim + 2 * kv_dim;
+        // Embedding and output projection, both possibly on the GPU.
+        let params = n_blocks * per_block + 2 * vocab_size * embed_dim + embed_dim;
+        let bytes = (params * 2) as u64;
+        match GpuDevice::try_new_for_weights(Some(bytes)) {
+            Some(gpu) => Some(Arc::new(gpu)),
+            None => {
+                eprintln!(
+                    "skipped: no GPU with room for {} MiB of f16 weights",
+                    bytes >> 20
+                );
+                None
+            }
+        }
+    }
+
     fn toy_gqa_multi_block_for_gpu(
         gpu: Arc<GpuDevice>, n_blocks: usize,
         embed_dim: usize, intermediate: usize,
@@ -1491,8 +1523,7 @@
 
     #[test]
     fn forward_full_gpu_qwen_shaped_with_biases_no_crash() {
-        let Some(gpu) = GpuDevice::try_new() else { return };
-        let gpu = Arc::new(gpu);
+        let Some(gpu) = gpu_for_f16_model(36, 2048, 11008, 16, 2, 32) else { return };
 
         let gpu_model = toy_gqa_multi_block_for_gpu_inner(
             gpu.clone(), 36,
@@ -1536,8 +1567,7 @@
         use crate::layers::swiglu::SwiGLU;
         use crate::layers::transformer::TransformerBlock;
 
-        let Some(gpu) = GpuDevice::try_new() else { return };
-        let gpu = Arc::new(gpu);
+        let Some(gpu) = gpu_for_f16_model(36, 2048, 11008, 16, 2, 151_936) else { return };
 
         // Smaller vocab to keep memory in check; the bug should still
         // trigger if output-proj-via-GpuFloatLinear is the cause.
@@ -1604,8 +1634,7 @@
         // If THIS panics in tests, the bug is reproducible without the
         // bench harness; if it doesn't, something about the bench's
         // execution path matters (warmup ordering, finalize_logits, etc.).
-        let Some(gpu) = GpuDevice::try_new() else { return };
-        let gpu = Arc::new(gpu);
+        let Some(gpu) = gpu_for_f16_model(36, 2048, 11008, 16, 2, 32) else { return };
 
         let gpu_model = toy_gqa_multi_block_for_gpu(
             gpu.clone(), 36,
