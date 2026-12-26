@@ -27,6 +27,8 @@
 #   CORTEX_ENABLE_CACHE / CORTEX_ENABLE_RETRIEVE /
 #   CORTEX_ENABLE_POLAR_CACHE / CORTEX_ENABLE_SHIMS / CORTEX_PREFIX_CACHE
 #                         set to "1"/"true" to add the corresponding flag
+#   CORTEX_PREFIX_CACHE_SLOTS  --prefix-cache-slots (1..=64; default 4 when
+#                         CORTEX_PREFIX_CACHE is enabled)
 #   CORTEX_QJL_PROJECTIONS / CORTEX_QJL_SEED   passthrough if set
 #   CORTEX_EXTRA_ARGS     extra args, split on whitespace (no globbing, no
 #                         quoting: one arg per word)
@@ -85,6 +87,7 @@ is_on "${CORTEX_ENABLE_RETRIEVE:-}"     && args+=(--enable-retrieve)
 is_on "${CORTEX_ENABLE_POLAR_CACHE:-}"  && args+=(--enable-polar-cache)
 is_on "${CORTEX_ENABLE_SHIMS:-}"        && args+=(--enable-shims)
 is_on "${CORTEX_PREFIX_CACHE:-}"        && args+=(--prefix-cache)
+[[ -n "${CORTEX_PREFIX_CACHE_SLOTS:-}" ]] && args+=(--prefix-cache-slots "$CORTEX_PREFIX_CACHE_SLOTS")
 [[ -n "${CORTEX_QJL_PROJECTIONS:-}" ]]  && args+=(--qjl-projections "$CORTEX_QJL_PROJECTIONS")
 [[ -n "${CORTEX_QJL_SEED:-}" ]]         && args+=(--qjl-seed "$CORTEX_QJL_SEED")
 if [[ -n "${CORTEX_EXTRA_ARGS:-}" ]]; then

@@ -1421,13 +1421,15 @@ pub(crate) fn request_timeout_err(ms: u128) -> (StatusCode, Json<serde_json::Val
 /// generation stops at its next decode step and releases the GPU.
 pub(crate) async fn chat_completions(
     State(state): State<Arc<ServerState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<ChatRequest>,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
+    let session_id = crate::state::parse_session_id(&headers)?;
     match request_deadline(req.timeout_ms)? {
-        None => chat_completions_inner(state, req, None).await,
+        None => chat_completions_inner(state, session_id, req, None).await,
         Some(d) => {
             let deadline = Some(Instant::now() + d);
-            match tokio::time::timeout(d, chat_completions_inner(state.clone(), req, deadline)).await {
+            match tokio::time::timeout(d, chat_completions_inner(state.clone(), session_id, req, deadline)).await {
                 Ok(r) => r,
                 Err(_) => {
                     state.metrics.record_timeout();
@@ -1441,6 +1443,7 @@ pub(crate) async fn chat_completions(
 
 async fn chat_completions_inner(
     state: Arc<ServerState>,
+    session_id: Option<String>,
     req: ChatRequest,
     deadline: Option<Instant>,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
@@ -1814,6 +1817,7 @@ async fn chat_completions_inner(
         // marked when the stream finishes, not at handoff.
         return chat_completions_stream(
             state,
+            session_id,
             req,
             prompt_tokens,
             sampler_config,
@@ -2674,13 +2678,14 @@ async fn chat_completions_inner(
         // the GPU permit, so this future is droppable — a disconnect trips
         // `cancel` and the loop stops at its next step, releasing the
         // permit only then.
-        let (st, prompt, steers, injects, permit, stop) = (
-            state.clone(), prompt_tokens.clone(), active_steers, inject_deltas,
+        let (st, sid, prompt, steers, injects, permit, stop) = (
+            state.clone(), session_id, prompt_tokens.clone(), active_steers, inject_deltas,
             gpu_permit, stop_when(cancel.flag(), deadline),
         );
         let generated = run_generation(move || {
             let _permit = permit;
-            let mut kv = st.checkout_stateless_kv()?;
+            let allow_prefix = injects.is_empty();
+            let mut kv = st.checkout_stateless_kv_for(sid.as_deref(), &prompt, allow_prefix)?;
             let (cache, cached_tokens) = kv.split_mut();
             Ok::<_, ::cortex::vram_heap::Error>(generate_stateless_gpu_with_cache(
                 &st.engine, cache, cached_tokens, &prompt, sampler_config, seed, eos,
@@ -2703,8 +2708,8 @@ async fn chat_completions_inner(
         // is equivalent semantically to the prior CPU path (greedy/temp=0
         // matches; sampling differs only in float-order accumulation).
         // Review #24: same droppable-task shape as the shim path above.
-        let (st, prompt, permit, stop) = (
-            state.clone(), prompt_tokens.clone(), gpu_permit, stop_when(cancel.flag(), deadline),
+        let (st, sid, prompt, permit, stop) = (
+            state.clone(), session_id, prompt_tokens.clone(), gpu_permit, stop_when(cancel.flag(), deadline),
         );
         // Structured output: plan the guide's close against the tokens this
         // generation can really produce (max_tokens, or the context left).
@@ -2712,7 +2717,7 @@ async fn chat_completions_inner(
         let guide = structured.as_ref().map(|n| structured_guide(&state, n, budget)).transpose()?;
         let generated = run_generation(move || {
             let _permit = permit;
-            let mut kv = st.checkout_stateless_kv()?;
+            let mut kv = st.checkout_stateless_kv_for(sid.as_deref(), &prompt, true)?;
             let (cache, cached_tokens) = kv.split_mut();
             Ok::<_, ::cortex::vram_heap::Error>(generate_stateless_gpu_with_cache(
                 &st.engine, cache, cached_tokens, &prompt, sampler_config, seed, eos,
@@ -2833,6 +2838,7 @@ async fn chat_completions_inner(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn chat_completions_stream(
     state: Arc<ServerState>,
+    session_id: Option<String>,
     req: ChatRequest,
     prompt_tokens: Vec<u32>,
     sampler_config: SamplerConfig,
@@ -2892,10 +2898,15 @@ pub(crate) async fn chat_completions_stream(
     let state_for_gen = state.clone();
     let steers_for_gen = active_steers;
     let inject_for_gen = inject_deltas;
-    // Reuse the single persistent stateless KV cache (allocated lazily once
-    // and returned on drop) to avoid per-request 272–544 MB Vulkan heap churn.
+    // Check out this session's (or longest-prefix) persistent stateless KV
+    // cache slot to skip re-prefilling unchanged prefixes across turns and
+    // avoid per-request 272–544 MB Vulkan heap churn.
     let mut cache = state
-        .checkout_stateless_kv()
+        .checkout_stateless_kv_for(
+            session_id.as_deref(),
+            &prompt_tokens,
+            inject_for_gen.is_empty(),
+        )
         .map_err(vram_exhausted_err)?;
     // Structured output: the guide plans its close against the tokens this
     // stream can really produce (max_tokens, or the context left).
@@ -2947,7 +2958,12 @@ pub(crate) async fn chat_completions_stream(
         }
         let prefix = cache.prepare_prefix(&prompt_tokens, allow_prefix);
         if prefix > 0 {
-            tracing::info!(prefix_reused = prefix, prompt_len = n, "stateless KV prefix cache hit");
+            tracing::info!(
+                prefix_reused = prefix,
+                prompt_len = n,
+                session_bound = cache.is_session_bound(),
+                "stateless KV prefix cache hit"
+            );
         }
         if n > 1 && n - 1 > prefix {
             let mut rest = &prompt_tokens[prefix..n - 1];

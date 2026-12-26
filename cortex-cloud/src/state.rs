@@ -250,17 +250,21 @@ pub(crate) struct ServerState {
     /// per-request alloc-and-drop of ~85 MiB buffer arrays hangs the wgpu
     /// driver after ~3 requests.
     pub(crate) composition: Mutex<Option<ComposedEntry>>,
-    /// Single-slot persistent KV cache + prefix tokens reused across stateless
+    /// Multi-slot persistent KV cache pool reused across stateless
     /// `/v1/chat/completions` requests (serialized under `gpu_gate`). Eliminates
     /// per-request 272–544 MB Vulkan heap alloc/free churn, keeps `DecodeCache`'s
-    /// KV bind groups warm, and skips re-prefilling unchanged conversation prefixes
-    /// across follow-on chat turns.
-    pub(crate) stateless_kv: std::sync::Mutex<Option<StatelessKvSlot>>,
-    /// `--prefix-cache`: keep the last prompt's K/V between stateless
-    /// requests so a conversation's next turn skips re-reading its prefix.
-    /// Off by default: the slot is wiped when every request ends, so the
-    /// api-spec "No content kept" guarantee holds (decided 2026-12-25).
+    /// KV bind groups warm, and — when `prefix_cache` is enabled — holds up to
+    /// `prefix_cache_slots` warm session/prefix slots keyed by
+    /// `x-graph-session-id` with longest-prefix LRU fallback.
+    pub(crate) stateless_kv: std::sync::Mutex<StatelessKvPool>,
+    /// `--prefix-cache`: keep prompts' K/V between stateless requests so
+    /// multi-turn agent loops skip re-reading unchanged prefixes.
+    /// Off by default: checked-out slots are wiped when every request ends,
+    /// so the api-spec "No content kept" guarantee holds (decided 2026-12-25).
     pub(crate) prefix_cache: bool,
+    /// Maximum warm slots in `stateless_kv` when `prefix_cache` is enabled
+    /// (`--prefix-cache-slots`, default 4; 1 when `prefix_cache` is off).
+    pub(crate) prefix_cache_slots: usize,
     pub(crate) model_name: String,
     /// SHA-256 (lowercase hex) of the loaded GGUF file, computed at startup,
     /// so a client can check the weights are the publisher's unmodified
@@ -303,23 +307,221 @@ pub(crate) struct ServerState {
     pub(crate) metrics: Arc<crate::metrics::Metrics>,
 }
 
-/// Persistent stateless KV cache together with the exact token sequence
-/// currently resident in positions `[0..cache.seq_len())`.
-pub(crate) struct StatelessKvSlot {
-    pub(crate) cache: GpuKvCache,
-    pub(crate) tokens: Vec<u32>,
+/// Default number of warm stateless KV slots when `--prefix-cache` is enabled.
+pub(crate) const DEFAULT_PREFIX_CACHE_SLOTS: usize = 4;
+/// Upper bound on `--prefix-cache-slots`.
+pub(crate) const MAX_PREFIX_CACHE_SLOTS: usize = 64;
+/// Optional request header binding a stateless request to a warm KV prefix-cache
+/// slot (`^[A-Za-z0-9._-]{1,128}$`, e.g. `ug-<uuidv4>`).
+pub(crate) const SESSION_ID_HEADER: &str = "x-graph-session-id";
+
+/// Resolve `--prefix-cache` and `--prefix-cache-slots` CLI flags into
+/// `(enabled, slot_count)`. Passing `--prefix-cache-slots N` implies
+/// `--prefix-cache`.
+pub(crate) fn resolve_prefix_cache_config(
+    prefix_cache_flag: bool,
+    slots_arg: Option<usize>,
+) -> Result<(bool, usize), String> {
+    match (prefix_cache_flag, slots_arg) {
+        (false, None) => Ok((false, 1)),
+        (true, None) => Ok((true, DEFAULT_PREFIX_CACHE_SLOTS)),
+        (_, Some(n)) if (1..=MAX_PREFIX_CACHE_SLOTS).contains(&n) => Ok((true, n)),
+        (_, Some(n)) => Err(format!(
+            "--prefix-cache-slots must be between 1 and {MAX_PREFIX_CACHE_SLOTS} (got {n})"
+        )),
+    }
 }
 
-/// RAII guard returning the persistent stateless `GpuKvCache` (and its tracked
-/// prefix tokens) to `ServerState` on drop. If the owning thread is panicking,
-/// the cache and token log are cleared before returning so a torn state is
-/// never reused as a prefix.
+/// Extract and validate the optional `x-graph-session-id` header
+/// (`^[A-Za-z0-9._-]{1,128}$`).
+pub(crate) fn parse_session_id(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<String>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(raw) = headers.get(SESSION_ID_HEADER) else {
+        return Ok(None);
+    };
+    let bad = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "invalid_session_id",
+                    "message": "x-graph-session-id must be 1..=128 ASCII characters in [A-Za-z0-9._-]",
+                }
+            })),
+        )
+    };
+    let s = raw.to_str().map_err(|_| bad())?.trim();
+    if s.is_empty()
+        || s.len() > 128
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(bad());
+    }
+    Ok(Some(s.to_string()))
+}
+
+/// GPU-independent metadata of one resident stateless KV cache slot.
+#[derive(Clone, Debug)]
+pub(crate) struct PrefixSlotMeta {
+    /// Bound session identifier (`x-graph-session-id`), or `None` for anonymous
+    /// / single-shot requests.
+    pub(crate) session_id: Option<String>,
+    /// Exact token sequence currently resident in positions `[0..cache.seq_len())`.
+    pub(crate) tokens: Vec<u32>,
+    /// Monotonic recency stamp from [`StatelessKvPool::clock`].
+    pub(crate) last_used_seq: u64,
+}
+
+/// Decision returned by [`choose_prefix_slot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotChoice {
+    /// Reuse resident slot `index` with its cached prefix intact.
+    Reuse(usize),
+    /// Lazily allocate a new slot (current resident count < `max_slots`).
+    AllocateNew,
+    /// Evict resident slot `index` in place (clear KV/tokens and rebind).
+    Evict(usize),
+}
+
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// Pick which resident slot to evict when the pool is full (or VRAM cannot fit
+/// another slot): prefers the least-recently-used *anonymous* slot first so
+/// bursts of single-shot utility calls (which omit `x-graph-session-id`) do not
+/// flush active named agent sessions; falls back to global LRU across named
+/// slots when all slots are named.
+pub(crate) fn eviction_victim(metas: &[PrefixSlotMeta]) -> usize {
+    debug_assert!(!metas.is_empty());
+    metas
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.session_id.is_none())
+        .min_by_key(|(_, m)| m.last_used_seq)
+        .or_else(|| {
+            metas
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, m)| m.last_used_seq)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+/// Pure slot-selection policy over resident slot metadata.
+pub(crate) fn choose_prefix_slot(
+    metas: &[PrefixSlotMeta],
+    max_slots: usize,
+    prefix_cache_enabled: bool,
+    session_id: Option<&str>,
+    prompt_tokens: &[u32],
+    allow_prefix: bool,
+) -> SlotChoice {
+    if !prefix_cache_enabled {
+        return if metas.is_empty() {
+            SlotChoice::AllocateNew
+        } else {
+            SlotChoice::Evict(0)
+        };
+    }
+
+    let max_slots = max_slots.max(1);
+    if let Some(sid) = session_id {
+        // 1. Exact session affinity match.
+        if let Some(idx) = metas.iter().position(|m| m.session_id.as_deref() == Some(sid)) {
+            return SlotChoice::Reuse(idx);
+        }
+        // 2. Reclaim an already-allocated empty anonymous buffer before
+        // allocating another multi-hundred-MB KV heap.
+        if let Some(idx) = metas
+            .iter()
+            .position(|m| m.session_id.is_none() && m.tokens.is_empty())
+        {
+            return SlotChoice::Evict(idx);
+        }
+        // 3. Grow lazily up to `max_slots`, else evict (anonymous victim first).
+        if metas.len() < max_slots {
+            SlotChoice::AllocateNew
+        } else {
+            SlotChoice::Evict(eviction_victim(metas))
+        }
+    } else {
+        let max_reuse = prompt_tokens.len().saturating_sub(1);
+        // 1. Longest token-prefix match among ANONYMOUS slots (never hijack and
+        // truncate a named session's 16K KV cache just because a single-shot
+        // utility call shares a 4-token `<|im_start|>system` header).
+        if allow_prefix && max_reuse > 0 {
+            let prefix_slice = &prompt_tokens[..max_reuse];
+            let best = metas
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.session_id.is_none())
+                .map(|(i, m)| (i, common_prefix_len(&m.tokens, prefix_slice), m.last_used_seq))
+                .filter(|&(_, pfx, _)| pfx > 0)
+                .max_by_key(|&(_, pfx, seq)| (pfx, seq));
+            if let Some((idx, _, _)) = best {
+                return SlotChoice::Reuse(idx);
+            }
+        }
+        // 2. Reuse any empty anonymous slot in place.
+        if let Some(idx) = metas
+            .iter()
+            .position(|m| m.session_id.is_none() && m.tokens.is_empty())
+        {
+            return SlotChoice::Evict(idx);
+        }
+        // 3. Grow lazily up to `max_slots` (so headerless OpenAI clients also
+        // enjoy N-way longest-prefix LRU), else evict (anonymous victim first).
+        if metas.len() < max_slots {
+            SlotChoice::AllocateNew
+        } else {
+            SlotChoice::Evict(eviction_victim(metas))
+        }
+    }
+}
+
+/// Persistent stateless KV cache together with its session affinity, token log,
+/// and LRU timestamp.
+pub(crate) struct StatelessKvSlot {
+    pub(crate) cache: GpuKvCache,
+    pub(crate) meta: PrefixSlotMeta,
+}
+
+/// Multi-slot pool of persistent stateless KV caches.
+#[derive(Default)]
+pub(crate) struct StatelessKvPool {
+    pub(crate) slots: Vec<StatelessKvSlot>,
+    pub(crate) clock: u64,
+    pub(crate) budget_capped_logged: bool,
+}
+
+impl StatelessKvPool {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// RAII guard returning the checked-out stateless `GpuKvCache` slot to
+/// `ServerState` on drop. If prefix caching is disabled, the thread is
+/// panicking, or the cache/token cursors diverged, the slot is wiped before
+/// returning so torn or un-opted-in state is never retained.
 pub(crate) struct StatelessKvCheckout {
     state: Arc<ServerState>,
     slot: Option<StatelessKvSlot>,
 }
 
 impl StatelessKvCheckout {
+    /// Whether this checkout is bound to a named `x-graph-session-id`.
+    pub(crate) fn is_session_bound(&self) -> bool {
+        self.slot
+            .as_ref()
+            .is_some_and(|s| s.meta.session_id.is_some())
+    }
+
     /// Reuse the longest matching prefix of `prompt_tokens` already resident in
     /// the cache (at most `prompt_tokens.len() - 1` so the final prompt token
     /// always runs to produce next-token logits), returning the prefix length
@@ -327,19 +529,15 @@ impl StatelessKvCheckout {
     /// to 0.
     pub(crate) fn prepare_prefix(&mut self, prompt_tokens: &[u32], allow_prefix: bool) -> usize {
         let slot = self.slot.as_mut().expect("StatelessKvCheckout slot present");
-        debug_assert_eq!(slot.cache.seq_len(), slot.tokens.len());
+        debug_assert_eq!(slot.cache.seq_len(), slot.meta.tokens.len());
         let max_reuse = prompt_tokens.len().saturating_sub(1);
         let prefix = if allow_prefix && max_reuse > 0 {
-            slot.tokens
-                .iter()
-                .zip(prompt_tokens[..max_reuse].iter())
-                .take_while(|(a, b)| a == b)
-                .count()
+            common_prefix_len(&slot.meta.tokens, &prompt_tokens[..max_reuse])
         } else {
             0
         };
         slot.cache.truncate(prefix);
-        slot.tokens.truncate(prefix);
+        slot.meta.tokens.truncate(prefix);
         prefix
     }
 
@@ -347,8 +545,8 @@ impl StatelessKvCheckout {
     /// in lockstep with `cache.seq_len()`).
     pub(crate) fn record_fed(&mut self, tokens: &[u32]) {
         let slot = self.slot.as_mut().expect("StatelessKvCheckout slot present");
-        slot.tokens.extend_from_slice(tokens);
-        debug_assert_eq!(slot.cache.seq_len(), slot.tokens.len());
+        slot.meta.tokens.extend_from_slice(tokens);
+        debug_assert_eq!(slot.cache.seq_len(), slot.meta.tokens.len());
     }
 
     /// Mutable access to the underlying KV cache.
@@ -359,7 +557,7 @@ impl StatelessKvCheckout {
     /// Borrow both the underlying KV cache and its prefix token log mutably.
     pub(crate) fn split_mut(&mut self) -> (&mut GpuKvCache, &mut Vec<u32>) {
         let slot = self.slot.as_mut().expect("StatelessKvCheckout slot present");
-        (&mut slot.cache, &mut slot.tokens)
+        (&mut slot.cache, &mut slot.meta.tokens)
     }
 
     /// Clear cached prefix state (e.g. after a shim-injected request whose K/V
@@ -367,7 +565,7 @@ impl StatelessKvCheckout {
     pub(crate) fn invalidate_prefix(&mut self) {
         let slot = self.slot.as_mut().expect("StatelessKvCheckout slot present");
         slot.cache.clear();
-        slot.tokens.clear();
+        slot.meta.tokens.clear();
     }
 }
 
@@ -387,41 +585,120 @@ impl std::ops::DerefMut for StatelessKvCheckout {
 impl Drop for StatelessKvCheckout {
     fn drop(&mut self) {
         if let Some(mut slot) = self.slot.take() {
-            if !self.state.prefix_cache
-                || std::thread::panicking()
-                || slot.cache.seq_len() != slot.tokens.len()
-            {
-                slot.cache.clear();
-                slot.tokens.clear();
-            }
-            let mut guard = self
+            let mut pool = self
                 .state
                 .stateless_kv
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *guard = Some(slot);
+            if !self.state.prefix_cache
+                || std::thread::panicking()
+                || slot.cache.seq_len() != slot.meta.tokens.len()
+            {
+                slot.cache.clear();
+                slot.meta.tokens.clear();
+                slot.meta.session_id = None;
+                slot.meta.last_used_seq = 0;
+            } else {
+                pool.clock += 1;
+                slot.meta.last_used_seq = pool.clock;
+            }
+            pool.slots.push(slot);
         }
     }
 }
 
 impl ServerState {
-    /// Borrow (or lazily allocate) the persistent stateless KV cache with its
-    /// resident prefix token log intact. Call `prepare_prefix` before prefill.
-    pub(crate) fn checkout_stateless_kv(
+    /// Check out a stateless KV cache slot for `(session_id, prompt_tokens)`:
+    /// - Reuses an existing slot bound to `session_id` (when `--prefix-cache`
+    ///   is active), or the anonymous slot with the longest matching token
+    ///   prefix;
+    /// - Lazily allocates up to `self.prefix_cache_slots` slots;
+    /// - Falls back to in-place LRU eviction (anonymous slots evicted before
+    ///   named session slots) when the pool reaches `prefix_cache_slots` OR
+    ///   when the device VRAM budget cannot fit another slot (as long as at
+    ///   least one resident slot exists).
+    pub(crate) fn checkout_stateless_kv_for(
         self: &Arc<Self>,
+        session_id: Option<&str>,
+        prompt_tokens: &[u32],
+        allow_prefix: bool,
     ) -> Result<StatelessKvCheckout, cortex::vram_heap::Error> {
-        let existing = self
-            .stateless_kv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let bound_session = if self.prefix_cache {
+            session_id.map(str::to_owned)
+        } else {
+            None
+        };
+
+        let existing = {
+            let mut pool = self
+                .stateless_kv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Drop any undersized slots if max_seq_len ever changed in tests.
+            pool.slots
+                .retain(|s| s.cache.max_seq_len() >= self.max_seq_len);
+            let metas: Vec<PrefixSlotMeta> =
+                pool.slots.iter().map(|s| s.meta.clone()).collect();
+            match choose_prefix_slot(
+                &metas,
+                self.prefix_cache_slots,
+                self.prefix_cache,
+                bound_session.as_deref(),
+                prompt_tokens,
+                allow_prefix,
+            ) {
+                SlotChoice::Reuse(idx) => Some(pool.slots.swap_remove(idx)),
+                SlotChoice::Evict(idx) => {
+                    let mut slot = pool.slots.swap_remove(idx);
+                    slot.cache.clear();
+                    slot.meta.tokens.clear();
+                    slot.meta.session_id = bound_session.clone();
+                    Some(slot)
+                }
+                SlotChoice::AllocateNew => None,
+            }
+        };
+
         let slot = match existing {
-            Some(s) if s.cache.max_seq_len() >= self.max_seq_len => s,
-            _ => StatelessKvSlot {
-                cache: self.engine.try_create_gpu_kv_cache(self.max_seq_len)?,
-                tokens: Vec::new(),
+            Some(s) => s,
+            None => match self.engine.try_create_gpu_kv_cache(self.max_seq_len) {
+                Ok(cache) => StatelessKvSlot {
+                    cache,
+                    meta: PrefixSlotMeta {
+                        session_id: bound_session,
+                        tokens: Vec::new(),
+                        last_used_seq: 0,
+                    },
+                },
+                Err(e) => {
+                    let mut pool = self
+                        .stateless_kv
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if pool.slots.is_empty() {
+                        return Err(e);
+                    }
+                    if !pool.budget_capped_logged {
+                        pool.budget_capped_logged = true;
+                        tracing::warn!(
+                            resident_slots = pool.slots.len(),
+                            requested_slots = self.prefix_cache_slots,
+                            error = %e,
+                            "VRAM budget filled before reaching --prefix-cache-slots; reusing resident slots via LRU",
+                        );
+                    }
+                    let metas: Vec<PrefixSlotMeta> =
+                        pool.slots.iter().map(|s| s.meta.clone()).collect();
+                    let idx = eviction_victim(&metas);
+                    let mut slot = pool.slots.swap_remove(idx);
+                    slot.cache.clear();
+                    slot.meta.tokens.clear();
+                    slot.meta.session_id = bound_session;
+                    slot
+                }
             },
         };
+
         Ok(StatelessKvCheckout {
             state: Arc::clone(self),
             slot: Some(slot),
@@ -568,6 +845,127 @@ mod witness_tests {
         assert!(e.check_lockstep().is_err(), "advanced caches must fail lockstep before rollback");
         e.rollback_to_tokens();
         assert_eq!(e.check_lockstep(), Ok(()));
+    }
+
+    #[test]
+    fn prefix_cache_cli_resolution_and_session_header_validation() {
+        assert_eq!(resolve_prefix_cache_config(false, None), Ok((false, 1)));
+        assert_eq!(
+            resolve_prefix_cache_config(true, None),
+            Ok((true, DEFAULT_PREFIX_CACHE_SLOTS)),
+        );
+        assert_eq!(resolve_prefix_cache_config(false, Some(6)), Ok((true, 6)));
+        assert_eq!(resolve_prefix_cache_config(true, Some(1)), Ok((true, 1)));
+        assert!(resolve_prefix_cache_config(true, Some(0)).is_err());
+        assert!(resolve_prefix_cache_config(false, Some(MAX_PREFIX_CACHE_SLOTS + 1)).is_err());
+
+        let mut h = axum::http::HeaderMap::new();
+        assert_eq!(parse_session_id(&h).unwrap(), None);
+
+        h.insert(
+            SESSION_ID_HEADER,
+            axum::http::HeaderValue::from_static("ug-550e8400-e29b-41d4-a716-446655440000"),
+        );
+        assert_eq!(
+            parse_session_id(&h).unwrap().as_deref(),
+            Some("ug-550e8400-e29b-41d4-a716-446655440000"),
+        );
+
+        for bad in ["", "   ", "has space", "bad/slash", "bad:colon"] {
+            h.insert(
+                SESSION_ID_HEADER,
+                axum::http::HeaderValue::from_str(bad).unwrap(),
+            );
+            assert_eq!(parse_session_id(&h).unwrap_err().0, StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+        let too_long = "a".repeat(129);
+        h.insert(
+            SESSION_ID_HEADER,
+            axum::http::HeaderValue::from_str(&too_long).unwrap(),
+        );
+        assert_eq!(parse_session_id(&h).unwrap_err().0, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn multi_session_slot_selection_protects_named_agents_from_utility_bursts() {
+        fn meta(sid: Option<&str>, tokens: &[u32], seq: u64) -> PrefixSlotMeta {
+            PrefixSlotMeta {
+                session_id: sid.map(str::to_owned),
+                tokens: tokens.to_vec(),
+                last_used_seq: seq,
+            }
+        }
+
+        // Disabled mode ("No content kept"): never grows past 1 slot and
+        // always clears slot 0 in place.
+        assert_eq!(
+            choose_prefix_slot(&[], 4, false, Some("ug-1"), &[1, 2, 3], true),
+            SlotChoice::AllocateNew,
+        );
+        assert_eq!(
+            choose_prefix_slot(&[meta(Some("ug-1"), &[1, 2], 1)], 4, false, Some("ug-1"), &[1, 2, 3], true),
+            SlotChoice::Evict(0),
+        );
+
+        // 3 active uni-graph agents (ug-1, ug-2, ug-3) + 1 anonymous slot in a
+        // 4-slot pool:
+        let slots = vec![
+            meta(Some("ug-1"), &[10, 11, 100, 101, 102], 1),
+            meta(Some("ug-2"), &[10, 11, 200, 201, 202], 2),
+            meta(Some("ug-3"), &[10, 11, 300, 301, 302], 3),
+            meta(None, &[99, 98, 97], 4),
+        ];
+
+        // Each named agent hits its own slot regardless of recency order.
+        assert_eq!(
+            choose_prefix_slot(&slots, 4, true, Some("ug-1"), &[10, 11, 100, 101, 102, 103], true),
+            SlotChoice::Reuse(0),
+        );
+        assert_eq!(
+            choose_prefix_slot(&slots, 4, true, Some("ug-2"), &[10, 11, 200, 201, 202, 203], true),
+            SlotChoice::Reuse(1),
+        );
+
+        // An anonymous single-shot utility call sharing `[10, 11]` (e.g.
+        // `<|im_start|>system`) MUST NOT hijack/truncate `ug-1`..`ug-3`, AND
+        // MUST recycle the anonymous slot (index 3) even though `ug-1` has an
+        // older timestamp!
+        assert_eq!(
+            choose_prefix_slot(&slots, 4, true, None, &[10, 11, 999, 888], true),
+            SlotChoice::Evict(3),
+        );
+
+        // When a 4th named agent `ug-4` arrives, it ALSO evicts the anonymous
+        // slot (index 3) before touching `ug-1`..`ug-3`.
+        assert_eq!(
+            choose_prefix_slot(&slots, 4, true, Some("ug-4"), &[10, 11, 400], true),
+            SlotChoice::Evict(3),
+        );
+
+        // Once all 4 slots hold named agents, a 5th named agent evicts the
+        // least-recently-used named agent (`ug-1` at index 0, seq=1).
+        let all_named = vec![
+            meta(Some("ug-1"), &[1, 2], 1),
+            meta(Some("ug-2"), &[1, 3], 5),
+            meta(Some("ug-3"), &[1, 4], 3),
+            meta(Some("ug-4"), &[1, 5], 4),
+        ];
+        assert_eq!(
+            choose_prefix_slot(&all_named, 4, true, Some("ug-5"), &[1, 6], true),
+            SlotChoice::Evict(0),
+        );
+
+        // Headerless OpenAI clients (all slots anonymous) get longest-prefix
+        // matching across all N slots, breaking ties by recency.
+        let anon_pool = vec![
+            meta(None, &[1, 2, 3], 10),
+            meta(None, &[1, 2, 3, 4, 5], 2),
+            meta(None, &[1, 2, 3, 4, 5], 8),
+        ];
+        assert_eq!(
+            choose_prefix_slot(&anon_pool, 4, true, None, &[1, 2, 3, 4, 5, 6], true),
+            SlotChoice::Reuse(2),
+        );
     }
 }
 

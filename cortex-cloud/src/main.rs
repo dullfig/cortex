@@ -80,13 +80,19 @@ struct Cli {
     #[arg(long)]
     behind_proxy: bool,
 
-    /// Reuse the previous stateless request's prompt K/V when the next
-    /// prompt starts the same way (faster multi-turn starts). Off by
-    /// default: with it on, a prompt stays in GPU memory until the next
-    /// request, and response timing can hint whether another client sent
-    /// the same prefix. For single-tenant servers.
+    /// Reuse stateless requests' prompt K/V across turns (faster multi-turn
+    /// agent loops). Off by default: with it on, prompts stay in GPU memory
+    /// across turns (up to `--prefix-cache-slots`), and response timing can
+    /// hint whether another client sent the same prefix. For single-tenant
+    /// servers.
     #[arg(long)]
     prefix_cache: bool,
+
+    /// Number of warm stateless KV prefix-cache slots (1..=64; default 4 when
+    /// `--prefix-cache` is set). Keyed by `x-graph-session-id` with
+    /// longest-prefix LRU fallback. Passing this flag implies `--prefix-cache`.
+    #[arg(long)]
+    prefix_cache_slots: Option<usize>,
 
     /// Maximum sequence length for KV cache.
     #[arg(long, default_value = "4096")]
@@ -420,6 +426,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // loads, so a misconfigured server fails in a second, not a minute.
     let api_key = cli.api_key_file.as_deref().map(crate::security::load_api_key).transpose()?;
     crate::security::check_exposure(&cli.bind, cli.tls_cert.is_some(), api_key.is_some(), cli.behind_proxy)?;
+    let (prefix_cache, prefix_cache_slots) =
+        crate::state::resolve_prefix_cache_config(cli.prefix_cache, cli.prefix_cache_slots)?;
 
     if cli.enable_test_hooks {
         if let Some(n) = std::env::var("CORTEX_TEST_PANIC_AFTER_TOKENS")
@@ -492,8 +500,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         next_cache_version: std::sync::atomic::AtomicU64::new(0),
         gpu_gate: GpuGate::new(),
         composition: Mutex::new(None),
-        stateless_kv: std::sync::Mutex::new(None),
-        prefix_cache: cli.prefix_cache,
+        stateless_kv: std::sync::Mutex::new(StatelessKvPool::new()),
+        prefix_cache,
+        prefix_cache_slots,
         model_name: model_name.clone(),
         weights_sha256,
         weights_file,
@@ -635,6 +644,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tls = cli.tls_cert.is_some(),
         auth = api_key.is_some(),
         behind_proxy = cli.behind_proxy,
+        prefix_cache,
+        prefix_cache_slots = if prefix_cache { prefix_cache_slots } else { 0 },
         "cortex-server ready",
     );
 
