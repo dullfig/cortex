@@ -199,7 +199,7 @@ pub(crate) fn guided_sample(sampler: &mut Sampler, guide: &mut Option<Guide<Matc
     match g.accept(t, step) {
         Ok(_) => t,
         Err(e) => {
-            tracing::error!(error = e, token = t, "structured output: the guide rejected the sampled token");
+            tracing::error!(error = e, "structured output: the guide rejected the sampled token");
             eos
         }
     }
@@ -511,29 +511,37 @@ pub(crate) fn cache_desynced_err(
 /// Review #8: after a chat turn drove ONE resident cache (f32 or polar),
 /// advance whichever other cache the shard still holds over the same
 /// tokens, so `entry.tokens` describes every cache (`check_lockstep`).
-/// Uses the same advance-only forwards `cache_append` uses; chunked by
-/// the lane/dispatch limits. Both caches were sized with the same
-/// `--max-seq-len`, so a token range that fit the driving cache fits the
-/// lagging one.
-pub(crate) fn sync_lagging_caches(engine: &GpuEngine, entry: &mut crate::state::CacheEntry) {
+/// Returns `true` if `should_stop()` tripped before every lagging cache
+/// caught up to `entry.tokens.len()`.
+pub(crate) fn sync_lagging_caches_until(
+    engine: &GpuEngine,
+    entry: &mut crate::state::CacheEntry,
+    should_stop: &dyn Fn() -> bool,
+) -> bool {
     let target = entry.tokens.len();
     if let Some(c) = entry.cache.as_mut() {
         let have = c.seq_len();
         if have < target {
             debug_assert!(target <= c.max_seq_len(), "f32 cache cannot absorb the chat turn");
-            forward_chunked_into_cache(engine, &entry.tokens[have..], c, |_, _, _, _| {});
+            if forward_chunked_into_cache_until(engine, &entry.tokens[have..], c, should_stop, |_, _, _, _| {}) {
+                return true;
+            }
         }
     }
     if let Some(p) = entry.polar.as_mut() {
         let mut have = p.seq_len();
         debug_assert!(target <= p.max_seq_len(), "polar cache cannot absorb the chat turn");
         while have < target {
+            if should_stop() {
+                return true;
+            }
             let n = engine.safe_prefill_chunk_size(have).min(target - have).max(1);
             engine.forward_full_gpu_polar_with_cache_advance_only(&entry.tokens[have..have + n], p);
             have += n;
         }
         debug_assert_eq!(p.seq_len(), target);
     }
+    false
 }
 
 /// Review #8/#12: a retrieve query is ONE unchunked traced forward appended
@@ -686,12 +694,43 @@ pub(crate) fn check_input_bytes(
     Ok(())
 }
 
+/// Audit 2026-12-25 (claude #4): an empty `messages` array is a 400.
+pub(crate) fn check_messages_non_empty(
+    messages: &[ChatMessage],
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if messages.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "invalid_request",
+                    "message": "messages must not be empty",
+                }
+            })),
+        ));
+    }
+    Ok(())
+}
+
 /// Review #5: a prompt that cannot fit the context window at all is a 400,
-/// not an `assert!("cache overflow")` inside the prefill.
+/// not an `assert!("cache overflow")` inside the prefill. Audit 2026-12-25
+/// (claude #4): a zero-token prompt is also a 400 before reaching any
+/// streaming or non-streaming forward.
 pub(crate) fn check_prompt_len(
     n: usize,
     max_seq_len: usize,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if n == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "invalid_request",
+                    "message": "prompt produced no tokens",
+                }
+            })),
+        ));
+    }
     if n > max_seq_len {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -869,19 +908,24 @@ pub(crate) fn generate_with_cache(
     // on the last token to get its logits. wgpu executes in submission
     // order, so the 1-token forward observes the advanced K/V — the same
     // guarantee cache_load -> chat already relies on.
+    let start_len = cache.seq_len();
     let n = prompt_tokens.len();
-    if n == 0 {
+    if n == 0 || should_stop() {
         return Vec::new();
     }
     // Review #26: clamped to zero (the shard has room for exactly the
     // prompt) — the prompt still enters the cache so `entry.tokens` and
     // the cache stay in lockstep, and nothing is sampled.
     if max_tokens == 0 {
-        forward_chunked_into_cache(engine, prompt_tokens, cache, |_, _, _, _| {});
+        let _ = forward_chunked_into_cache_until(engine, prompt_tokens, cache, should_stop, |_, _, _, _| {});
         return Vec::new();
     }
     if n > 1 {
-        forward_chunked_into_cache(engine, &prompt_tokens[..n - 1], cache, |_, _, _, _| {});
+        if forward_chunked_into_cache_until(engine, &prompt_tokens[..n - 1], cache, should_stop, |_, _, _, _| {})
+            || should_stop()
+        {
+            return Vec::new();
+        }
     }
     let last = &prompt_tokens[n - 1..];
 
@@ -964,13 +1008,14 @@ pub(crate) fn generate_with_cache(
         out.push(next_token);
     }
     if cancelled {
-        tracing::info!(generated = out.len(), "generation cancelled: client disconnected");
+        tracing::info!(generated = out.len(), "generation cancelled or timed out");
+        return out;
     }
     // Review #8: a token is pushed when sampled but only enters the cache
     // on the NEXT iteration's forward, so on a max_tokens / full-cache exit
     // the last token of `out` was never forwarded (EOS exits are fine: the
     // token that produced EOS was). Forward it if there is room, else drop
-    // it, so the post-condition `cache.seq_len() == n_prompt + out.len()`
+    // it, so the post-condition `cache.seq_len() == start_len + n_prompt + out.len()`
     // holds and callers can extend `entry.tokens` by exactly `out`.
     if !ended_by_eos && !out.is_empty() {
         if cache.seq_len() < cache.max_seq_len() {
@@ -979,7 +1024,7 @@ pub(crate) fn generate_with_cache(
             out.pop();
         }
     }
-    debug_assert_eq!(cache.seq_len(), n + out.len(), "generate_with_cache post-condition");
+    debug_assert_eq!(cache.seq_len(), start_len + n + out.len(), "generate_with_cache post-condition");
     out
 }
 
@@ -1007,6 +1052,10 @@ pub(crate) fn generate_with_polar_cache(
     // back to the f32 path, whose prefill IS chunked.
     if prompt_tokens.len() > engine.max_single_dispatch_tokens() {
         return None;
+    }
+    let start_len = polar_cache.seq_len();
+    if should_stop() {
+        return Some(Vec::new());
     }
     // Review #26: same clamp-to-zero rule as generate_with_cache.
     if max_tokens == 0 {
@@ -1047,7 +1096,8 @@ pub(crate) fn generate_with_polar_cache(
         out.push(next_token);
     }
     if cancelled {
-        tracing::info!(generated = out.len(), "generation cancelled: client disconnected");
+        tracing::info!(generated = out.len(), "generation cancelled or timed out");
+        return Some(out);
     }
     // Review #8: same trailing-token rule as generate_with_cache — see there.
     if !ended_by_eos && !out.is_empty() {
@@ -1057,7 +1107,7 @@ pub(crate) fn generate_with_polar_cache(
             out.pop();
         }
     }
-    debug_assert_eq!(polar_cache.seq_len(), n_prompt + out.len(), "generate_with_polar_cache post-condition");
+    debug_assert_eq!(polar_cache.seq_len(), start_len + n_prompt + out.len(), "generate_with_polar_cache post-condition");
     Some(out)
 }
 
@@ -1399,11 +1449,23 @@ async fn chat_completions_inner(
     // responses record duration up to handoff (the SSE stream itself
     // is recorded by TTFT inside chat_completions_stream).
     let mut _telemetry = metrics::RequestTimer::new(state.metrics.clone(), metrics::Endpoint::ChatCompletions);
-    // Review #24: trips when this future is dropped (client disconnect);
-    // the generation loops poll it once per decode step.
+    // Review #24 + audit 2026-12-25: trips when this future is dropped
+    // (client disconnect) OR when `deadline` passes (including inside
+    // synchronous `block_in_place` cached / retrieve regions).
     let cancel = CancelOnDrop::new();
-    let should_stop = stop_when(cancel.flag());
+    let should_stop = stop_when(cancel.flag(), deadline);
+    let timeout_ms = req.timeout_ms.unwrap_or(0) as u128;
+    let check_deadline = || -> Result<(), ApiErr> {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            state.metrics.record_timeout();
+            tracing::info!(timeout_ms = timeout_ms as u64, "request timed out; generation stopped");
+            Err(request_timeout_err(timeout_ms))
+        } else {
+            Ok(())
+        }
+    };
 
+    check_messages_non_empty(&req.messages)?;
     // Review #10: bound the bytes handed to the tokenizer before encoding
     // (the merge loop is linearithmic now, but a 2 MB body is still work
     // the window could never use).
@@ -1902,15 +1964,19 @@ async fn chat_completions_inner(
                     state.engine.log_allocator_report("before_polar_retrieve");
                     state.engine.log_vram_heap_stats("before_polar_retrieve");
                 }
-                let (q, b) = guarded_block(|| {
-                    let q = state.engine.forward_full_gpu_polar_traced(
+                check_deadline()?;
+                let q = guarded_block(|| {
+                    state.engine.forward_full_gpu_polar_traced(
                         &prompt_tokens, polar_ref, &capture_layers,
-                    );
-                    let b = state.engine.forward_full_gpu_polar_traced(
-                        &baseline_tokens, polar_ref, &capture_layers,
-                    );
-                    (q, b)
+                    )
                 })?;
+                check_deadline()?;
+                let b = guarded_block(|| {
+                    state.engine.forward_full_gpu_polar_traced(
+                        &baseline_tokens, polar_ref, &capture_layers,
+                    )
+                })?;
+                check_deadline()?;
                 if diag {
                     state.engine.log_allocator_report("after_polar_retrieve");
                     state.engine.log_vram_heap_stats("after_polar_retrieve");
@@ -1935,15 +2001,19 @@ async fn chat_completions_inner(
                     backend = "f32",
                     "retrieval mode: single-shard cached forward",
                 );
-                let (q, b) = guarded_block(|| {
-                    let q = state.engine.forward_full_gpu_with_cache_traced(
+                check_deadline()?;
+                let q = guarded_block(|| {
+                    state.engine.forward_full_gpu_with_cache_traced(
                         &prompt_tokens, cache_ref, &capture_layers,
-                    );
-                    let b = state.engine.forward_full_gpu_with_cache_traced(
-                        &baseline_tokens, cache_ref, &capture_layers,
-                    );
-                    (q, b)
+                    )
                 })?;
+                check_deadline()?;
+                let b = guarded_block(|| {
+                    state.engine.forward_full_gpu_with_cache_traced(
+                        &baseline_tokens, cache_ref, &capture_layers,
+                    )
+                })?;
+                check_deadline()?;
                 (q, b, cache_seq)
             }
         } else {
@@ -1995,12 +2065,23 @@ async fn chat_completions_inner(
                 let all_tokens: Vec<u32> = snapshot.iter()
                     .flat_map(|(_, _, t)| t.iter().copied())
                     .collect();
-                guarded_block(|| {
+                check_deadline()?;
+                let stopped = guarded_block(|| {
                     // Review #5: chunked prefill (the logits were discarded
                     // anyway) — bounded by the lane/dispatch limits, and no
                     // wasted finalize_logits over every shard token.
-                    forward_chunked_into_cache(&state.engine, &all_tokens, &mut cache_buf, |_, _, _, _| {});
+                    forward_chunked_into_cache_until(
+                        &state.engine,
+                        &all_tokens,
+                        &mut cache_buf,
+                        &should_stop,
+                        |_, _, _, _| {},
+                    )
                 })?;
+                if stopped || should_stop() {
+                    check_deadline()?;
+                    return Err(internal_generation_err("retrieve composition cancelled"));
+                }
                 *composition = Some(ComposedEntry {
                     key,
                     cache: cache_buf,
@@ -2023,15 +2104,19 @@ async fn chat_completions_inner(
                 composition = if reused { "reused" } else { "rebuilt" },
                 "retrieval mode: multi-shard composed cached forward",
             );
-            let (q, b) = guarded_block(|| {
-                let q = state.engine.forward_full_gpu_with_cache_traced(
+            check_deadline()?;
+            let q = guarded_block(|| {
+                state.engine.forward_full_gpu_with_cache_traced(
                     &prompt_tokens, cache_ref, &capture_layers,
-                );
-                let b = state.engine.forward_full_gpu_with_cache_traced(
-                    &baseline_tokens, cache_ref, &capture_layers,
-                );
-                (q, b)
+                )
             })?;
+            check_deadline()?;
+            let b = guarded_block(|| {
+                state.engine.forward_full_gpu_with_cache_traced(
+                    &baseline_tokens, cache_ref, &capture_layers,
+                )
+            })?;
+            check_deadline()?;
             (q, b, cache_seq)
         };
 
@@ -2346,6 +2431,7 @@ async fn chat_completions_inner(
                 }
             };
             effective_max_tokens = max_tokens;
+            check_deadline()?;
             // Polar-chat fast path: if the shard was loaded with
             // polar_chat=true AND the request is greedy, route through
             // the polar orchestrator. New K/V land directly in the
@@ -2407,22 +2493,36 @@ async fn chat_completions_inner(
                     })),
                 ));
             };
+            // Audit 2026-12-25: if `timeout_ms` elapsed (or the future was
+            // cancelled) during prefill/decode, roll the shard's resident KV
+            // cursor(s) back to `entry.tokens.len()` before returning 504 so
+            // the shard stays untouched and in lockstep.
+            if should_stop() {
+                entry.rollback_to_tokens();
+                debug_assert!(entry.check_lockstep().is_ok());
+                check_deadline()?;
+                return Err(internal_generation_err("cached generation cancelled"));
+            }
+            let pre_len = entry.tokens.len();
             entry.tokens.extend_from_slice(&prompt_tokens);
             entry.tokens.extend_from_slice(&generated);
-            entry.version = state.next_cache_version();
-            // Chat extends the f32 cache with prompt + generated K/V
-            // (the f32 path) OR the polar cache (the polar_chat path).
-            // For non-polar-chat shards, any polar snapshot is now
-            // stale; clear it. For polar_chat shards, polar IS the
-            // canonical state — keep it.
-            if !entry.polar_chat {
+            // Review #8: when `polar_chat` holds both caches, bring the
+            // lagging one up to `tokens`; for non-`polar_chat` shards, only
+            // `entry.cache` was driven and any polar snapshot is dropped once
+            // the turn commits.
+            if entry.polar_chat {
+                let stopped = guarded_block(|| sync_lagging_caches_until(&state.engine, entry, &should_stop))?;
+                if stopped || should_stop() {
+                    entry.tokens.truncate(pre_len);
+                    entry.rollback_to_tokens();
+                    debug_assert!(entry.check_lockstep().is_ok());
+                    check_deadline()?;
+                    return Err(internal_generation_err("cached generation cancelled"));
+                }
+            } else {
                 entry.polar = None;
             }
-            // Review #8: the turn drove one cache; bring the other one the
-            // shard still holds (f32 after a polar turn, polar after the
-            // non-greedy f32 fallback) up to `tokens`, so the next turn,
-            // append or retrieve sees one consistent shard.
-            guarded_block(|| sync_lagging_caches(&state.engine, entry))?;
+            entry.version = state.next_cache_version();
             debug_assert!(entry.check_lockstep().is_ok(), "single-shard chat left {:?}", entry.check_lockstep());
             entry.last_used = Instant::now();
             let len = generated.len() as u32;
@@ -2457,14 +2557,33 @@ async fn chat_completions_inner(
                 ));
             }
             // Review #6: a refused VRAM budget is a 503, not a panic.
+            check_deadline()?;
             let _composed_flush = cortex::layers::gpu_engine::PollFlush(&state.engine);
             let mut composed_cache = state
                 .engine
                 .try_create_gpu_kv_cache(state.max_seq_len)
                 .map_err(vram_exhausted_err)?;
-            guarded_block(|| {
-                forward_chunked_into_cache(&state.engine, &all_tokens, &mut composed_cache, |_, _, _, _| {});
+            let stopped = guarded_block(|| {
+                forward_chunked_into_cache_until(
+                    &state.engine,
+                    &all_tokens,
+                    &mut composed_cache,
+                    &should_stop,
+                    |_, _, _, _| {},
+                )
             })?;
+            if stopped || should_stop() {
+                check_deadline()?;
+                return Err(internal_generation_err("composed generation cancelled"));
+            }
+
+            // Like the single-shard path (review #1): bound generation by the
+            // room the composed shards leave, so a reply that fills the
+            // window reports finish_reason "length", not "stop" (audit
+            // 2026-12-25). The prompt fits: checked just above.
+            let room = state.max_seq_len - all_tokens.len();
+            let max_tokens = max_tokens.min(room - prompt_tokens.len());
+            effective_max_tokens = max_tokens;
 
             // Now generate with the composed cache
             let generated = guarded_block(|| {
@@ -2479,6 +2598,10 @@ async fn chat_completions_inner(
                     &should_stop,
                 )
             })?;
+            if should_stop() {
+                check_deadline()?;
+                return Err(internal_generation_err("composed generation cancelled"));
+            }
 
             // Update the LAST shard with the new tokens (the user's shard
             // is conventionally the last in the list). The shared shards
@@ -2495,13 +2618,39 @@ async fn chat_completions_inner(
             if let Some(last_shard) = shards.last() {
                 if let Some(entry) = pool.get_mut(last_shard) {
                     if entry.cache.is_some() {
+                        let pre_len = entry.tokens.len();
                         entry.tokens.extend_from_slice(&prompt_tokens);
                         entry.tokens.extend_from_slice(&generated);
-                        entry.version = state.next_cache_version();
+                        // Advance only the f32 cache while preserving any
+                        // polar snapshot until commit so a mid-sync timeout
+                        // can still roll back cleanly.
+                        let stopped = guarded_block(|| {
+                            let target = entry.tokens.len();
+                            let c = entry.cache.as_mut().unwrap();
+                            let have = c.seq_len();
+                            if have < target {
+                                forward_chunked_into_cache_until(
+                                    &state.engine,
+                                    &entry.tokens[have..],
+                                    c,
+                                    &should_stop,
+                                    |_, _, _, _| {},
+                                )
+                            } else {
+                                false
+                            }
+                        })?;
+                        if stopped || should_stop() {
+                            entry.tokens.truncate(pre_len);
+                            entry.rollback_to_tokens();
+                            debug_assert!(entry.check_lockstep().is_ok());
+                            check_deadline()?;
+                            return Err(internal_generation_err("composed generation cancelled"));
+                        }
                         // The polar snapshot of this shard is stale after the
                         // chat append (multi-shard path).
                         entry.polar = None;
-                        guarded_block(|| sync_lagging_caches(&state.engine, entry))?;
+                        entry.version = state.next_cache_version();
                         debug_assert!(entry.check_lockstep().is_ok(), "multi-shard chat left {:?}", entry.check_lockstep());
                         entry.last_used = Instant::now();
                     } else {
@@ -2527,7 +2676,7 @@ async fn chat_completions_inner(
         // permit only then.
         let (st, prompt, steers, injects, permit, stop) = (
             state.clone(), prompt_tokens.clone(), active_steers, inject_deltas,
-            gpu_permit, stop_when(cancel.flag()),
+            gpu_permit, stop_when(cancel.flag(), deadline),
         );
         let generated = run_generation(move || {
             let _permit = permit;
@@ -2555,7 +2704,7 @@ async fn chat_completions_inner(
         // matches; sampling differs only in float-order accumulation).
         // Review #24: same droppable-task shape as the shim path above.
         let (st, prompt, permit, stop) = (
-            state.clone(), prompt_tokens.clone(), gpu_permit, stop_when(cancel.flag()),
+            state.clone(), prompt_tokens.clone(), gpu_permit, stop_when(cancel.flag(), deadline),
         );
         // Structured output: plan the guide's close against the tokens this
         // generation can really produce (max_tokens, or the context left).
@@ -2787,6 +2936,15 @@ pub(crate) async fn chat_completions_stream(
         // KV prefix reuse across multi-turn stateless conversations.
         let allow_prefix = inject_for_gen.is_empty();
         let n = prompt_tokens.len();
+        // Audit 2026-12-25 (claude #4): match the non-streaming zero-token
+        // guard so a direct caller with an empty prompt never reaches the
+        // GPU forward's `n_tokens > 0` assert or `len - 1` underflow.
+        if n == 0 {
+            telemetry.mark_success();
+            let report = Some(cortex_extension(settings, guide.as_ref().map(structured_report)));
+            let _ = send_bounded(&tx, StreamMessage::Finish("stop".to_string(), report));
+            return;
+        }
         let prefix = cache.prepare_prefix(&prompt_tokens, allow_prefix);
         if prefix > 0 {
             tracing::info!(prefix_reused = prefix, prompt_len = n, "stateless KV prefix cache hit");
@@ -2800,7 +2958,7 @@ pub(crate) async fn chat_completions_stream(
                         state_for_gen.metrics.record_timeout();
                         let _ = rt_handle.block_on(tokio::time::timeout(
                             std::time::Duration::from_millis(100),
-                            tx.send(StreamMessage::Error("request timeout_ms elapsed during prefill".into())),
+                            tx.send(StreamMessage::Timeout("the request's timeout_ms passed during prefill; generation was stopped".into())),
                         ));
                     }
                     if !allow_prefix {
@@ -2969,7 +3127,7 @@ pub(crate) async fn chat_completions_stream(
                         state_for_gen.metrics.record_tokens(0, generated.len() as u64);
                         let _ = rt_handle.block_on(tokio::time::timeout(
                             std::time::Duration::from_millis(100),
-                            tx.send(StreamMessage::Error("request timeout_ms elapsed".into())),
+                            tx.send(StreamMessage::Timeout("the request's timeout_ms passed; generation was stopped".into())),
                         ));
                         tracing::info!(generated = generated.len(), "stream timed out");
                         return;
@@ -3124,6 +3282,11 @@ pub(crate) enum StreamMessage {
     /// error event; the last message of the stream, with no `[DONE]` after
     /// it.
     Error(String),
+    /// The request's `timeout_ms` passed mid-stream: a `request_timeout`
+    /// error event (the same type as the non-streaming 504), last on the
+    /// stream, no `[DONE]`. It used to go out as `internal_generation_error`
+    /// (audit 2026-12-25).
+    Timeout(String),
 }
 
 /// Review #24: the wire payloads one [`StreamMessage`] becomes. Pure so the
@@ -3155,6 +3318,13 @@ pub(crate) fn stream_message_payloads(
             "error": {
                 "type": "internal_generation_error",
                 "message": format!("generation failed: {message}"),
+            }
+        })
+        .to_string()],
+        StreamMessage::Timeout(message) => vec![serde_json::json!({
+            "error": {
+                "type": "request_timeout",
+                "message": message,
             }
         })
         .to_string()],
@@ -3357,11 +3527,15 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// A `should_stop` closure over a cancellation flag.
+/// A `should_stop` closure over a cancellation flag and optional request deadline.
 pub(crate) fn stop_when(
     flag: Arc<std::sync::atomic::AtomicBool>,
+    deadline: Option<Instant>,
 ) -> impl Fn() -> bool + Send + Sync + 'static {
-    move || flag.load(std::sync::atomic::Ordering::SeqCst)
+    move || {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+            || deadline.is_some_and(|dl| Instant::now() >= dl)
+    }
 }
 
 /// Review #24 e2e hook: armed only by `--enable-test-hooks` plus
@@ -3455,6 +3629,10 @@ mod tests {
         assert!(e[0].contains("\"internal_generation_error\""));
         assert!(e[0].contains("boom"));
         assert!(!e.iter().any(|p| p == "[DONE]"));
+        let t = done(StreamMessage::Timeout("late".into()));
+        assert_eq!(t.len(), 1, "a timeout is the last event: no [DONE]");
+        assert!(t[0].contains("\"request_timeout\""), "{}", t[0]);
+        assert!(!t[0].contains("internal_generation_error"));
     }
 
     /// The structured-output report rides on the finish chunk, which keeps
@@ -3472,10 +3650,17 @@ mod tests {
     #[test]
     fn cancel_on_drop_trips_the_flag() {
         let cancel = CancelOnDrop::new();
-        let stop = stop_when(cancel.flag());
+        let stop = stop_when(cancel.flag(), None);
         assert!(!stop());
         drop(cancel);
         assert!(stop(), "dropping the handler-side guard must trip should_stop");
+
+        // An expired deadline trips `stop_when` even while `CancelOnDrop` is alive.
+        let live = CancelOnDrop::new();
+        let expired = stop_when(live.flag(), Some(Instant::now() - std::time::Duration::from_millis(1)));
+        assert!(expired(), "an elapsed deadline must trip should_stop");
+        let future = stop_when(live.flag(), Some(Instant::now() + std::time::Duration::from_secs(60)));
+        assert!(!future());
     }
 
     #[test]
@@ -3683,9 +3868,13 @@ mod tests {
         assert!(sampler_config_for(0.7).is_ok());
     }
 
-    /// #5 / #11: length and token-id checks.
+    /// #5 / #11 / claude #4: empty messages, zero-token prompt, length and token-id checks.
     #[test]
     fn prompt_len_and_token_id_checks() {
+        assert!(check_messages_non_empty(&[]).is_err());
+        assert_eq!(check_messages_non_empty(&[]).unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert!(check_messages_non_empty(&[msg("user", "hi")]).is_ok());
+        assert_eq!(check_prompt_len(0, 4096).unwrap_err().0, StatusCode::BAD_REQUEST);
         assert!(check_prompt_len(4096, 4096).is_ok());
         assert_eq!(check_prompt_len(4097, 4096).unwrap_err().0, StatusCode::BAD_REQUEST);
         assert!(check_token_ids(&[0, 1, 151_935], 151_936).is_ok());

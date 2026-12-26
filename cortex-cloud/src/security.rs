@@ -36,8 +36,13 @@ pub(crate) fn load_api_key(path: &str) -> Result<Arc<str>, String> {
 }
 
 /// Whether `bind` only accepts connections from this machine.
+/// Accepts bracketed IPv6 literals such as `[::1]` (audit 2026-12-25).
 pub(crate) fn is_loopback(bind: &str) -> bool {
-    bind.eq_ignore_ascii_case("localhost") || bind.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    let host = bind
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(bind);
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The startup rule: a non-loopback listener needs TLS and a key. A proxy
@@ -109,25 +114,69 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Middleware mounted on unauthenticated loopback listeners: rejects requests
-/// carrying a non-loopback `Host` header (DNS-rebinding defense).
-pub(crate) async fn require_loopback_host(req: Request, next: Next) -> Response {
-    if let Some(host_val) = req.headers().get(header::HOST) {
-        let ok = host_val.to_str().ok().is_some_and(is_loopback_host);
-        if !ok {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "error": {
-                        "type": "invalid_host",
-                        "message": "refusing non-loopback Host header on unauthenticated loopback listener",
-                    }
-                })),
-            )
-                .into_response();
+/// Whether a request carries a loopback `Host` header and/or HTTP/2
+/// `:authority` (in `uri.authority()`), with no non-loopback authority in
+/// either place and at least one present (audit 2026-12-25, claude #5).
+pub(crate) fn request_has_loopback_host(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> bool {
+    let mut saw_any = false;
+    for val in headers.get_all(header::HOST) {
+        saw_any = true;
+        if !val.to_str().ok().is_some_and(is_loopback_host) {
+            return false;
         }
     }
+    if let Some(auth) = uri.authority() {
+        saw_any = true;
+        if !is_loopback_host(auth.as_str()) {
+            return false;
+        }
+    }
+    saw_any
+}
+
+/// Middleware mounted on unauthenticated loopback listeners: rejects requests
+/// missing a loopback `Host` / `:authority` or carrying a non-loopback one
+/// (DNS-rebinding defense).
+pub(crate) async fn require_loopback_host(req: Request, next: Next) -> Response {
+    if !request_has_loopback_host(req.headers(), req.uri()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "invalid_host",
+                    "message": "refusing missing or non-loopback Host/authority on unauthenticated loopback listener",
+                }
+            })),
+        )
+            .into_response();
+    }
     next.run(req).await
+}
+
+/// Mounts the DNS-rebinding `Host`/`:authority` check (on unauthenticated
+/// loopback listeners), bearer auth (when configured), and baseline HTTP
+/// security headers outermost so every response — `401` and `403` included —
+/// carries `X-Content-Type-Options` and `X-Frame-Options` (audit 2026-12-25,
+/// claude #5, #13).
+pub(crate) fn apply_security_layers(
+    app: axum::Router,
+    bind: &str,
+    api_key: Option<Arc<str>>,
+    behind_proxy: bool,
+) -> axum::Router {
+    let app = if is_loopback(bind) && api_key.is_none() && !behind_proxy {
+        app.layer(axum::middleware::from_fn(require_loopback_host))
+    } else {
+        app
+    };
+    let app = match api_key {
+        Some(key) => app.layer(axum::middleware::from_fn_with_state(key, require_bearer)),
+        None => app,
+    };
+    app.layer(axum::middleware::from_fn(security_headers))
 }
 
 /// Baseline HTTP security headers on every response.
@@ -169,10 +218,13 @@ mod tests {
     fn loopback_binds() {
         assert!(is_loopback("127.0.0.1"));
         assert!(is_loopback("::1"));
+        assert!(is_loopback("[::1]"));
         assert!(is_loopback("localhost"));
         assert!(!is_loopback("0.0.0.0"));
         assert!(!is_loopback("192.168.1.20"));
         assert!(!is_loopback("::"));
+        assert!(!is_loopback("[::]"));
+        assert!(!is_loopback("[::1"));
     }
 
     #[test]
@@ -214,6 +266,81 @@ mod tests {
         assert!(!is_loopback_host("localhost.evil.com:8080"));
         assert!(!is_loopback_host("192.168.1.5:8080"));
         assert!(!is_loopback_host(""));
+
+        use axum::http::{HeaderMap, HeaderValue, Uri};
+        let empty = HeaderMap::new();
+        // Neither Host nor URI authority -> rejected (claude #5).
+        assert!(!request_has_loopback_host(&empty, &Uri::from_static("/v1/models")));
+        // HTTP/2 `:authority` in URI without Host header -> checked.
+        assert!(request_has_loopback_host(
+            &empty,
+            &Uri::from_static("http://[::1]:8080/v1/models"),
+        ));
+        assert!(!request_has_loopback_host(
+            &empty,
+            &Uri::from_static("http://evil.example.com:8080/v1/models"),
+        ));
+        // Duplicate Host headers or Host/:authority disagreement -> rejected.
+        let mut dup = HeaderMap::new();
+        dup.append(header::HOST, HeaderValue::from_static("localhost:8080"));
+        dup.append(header::HOST, HeaderValue::from_static("evil.example.com:8080"));
+        assert!(!request_has_loopback_host(&dup, &Uri::from_static("/v1/models")));
+
+        let mut good_host = HeaderMap::new();
+        good_host.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        assert!(!request_has_loopback_host(
+            &good_host,
+            &Uri::from_static("http://evil.example.com:8080/v1/models"),
+        ));
+    }
+
+    #[tokio::test]
+    async fn security_headers_present_on_401_and_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn raw_get(app: axum::Router, raw_req: &[u8]) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(raw_req).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            server.abort();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        // 401 from bearer auth still carries X-Content-Type-Options and X-Frame-Options (claude #13).
+        let authed = apply_security_layers(
+            axum::Router::new().route("/health", axum::routing::get(|| async { "ok" })),
+            "127.0.0.1",
+            Some(Arc::from("s3cret-key-0123456789")),
+            false,
+        );
+        let resp_401 = raw_get(
+            authed,
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let lower_401 = resp_401.to_ascii_lowercase();
+        assert!(lower_401.starts_with("http/1.1 401 "), "{resp_401}");
+        assert!(lower_401.contains("x-content-type-options: nosniff"), "{resp_401}");
+        assert!(lower_401.contains("x-frame-options: deny"), "{resp_401}");
+
+        // 403 from missing Host on HTTP/1.0 loopback listener also carries security headers (claude #5, #13).
+        let loopback = apply_security_layers(
+            axum::Router::new().route("/health", axum::routing::get(|| async { "ok" })),
+            "[::1]",
+            None,
+            false,
+        );
+        let resp_403 = raw_get(loopback, b"GET /health HTTP/1.0\r\n\r\n").await;
+        let lower_403 = resp_403.to_ascii_lowercase();
+        assert!(lower_403.contains(" 403 "), "{resp_403}");
+        assert!(lower_403.contains("x-content-type-options: nosniff"), "{resp_403}");
+        assert!(lower_403.contains("x-frame-options: deny"), "{resp_403}");
     }
 
     #[test]

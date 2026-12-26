@@ -107,6 +107,19 @@ impl CacheEntry {
             Err(LockstepError { tokens_len, f32_len, polar_len })
         }
     }
+
+    /// Rewind every resident KV cache back to `self.tokens.len()`, restoring
+    /// lockstep when a cancelled or timed-out generation advanced a GPU cursor
+    /// without committing the turn to `self.tokens` (audit 2026-12-25).
+    pub(crate) fn rollback_to_tokens(&mut self) {
+        let target = self.tokens.len();
+        if let Some(c) = self.cache.as_mut() {
+            c.truncate(target);
+        }
+        if let Some(p) = self.polar.as_mut() {
+            p.truncate(target);
+        }
+    }
 }
 
 /// What `CacheEntry::check_lockstep` found when the invariant is broken.
@@ -539,6 +552,22 @@ mod witness_tests {
             w = e.witness();
         }
         assert!(relookup(&pool, "a", w).is_ok());
+    }
+
+    #[test]
+    fn rollback_to_tokens_restores_lockstep() {
+        let Some(gpu) = cortex::compute::wgpu_backend::GpuDevice::try_new() else { return };
+        let gpu = Arc::new(gpu);
+        let mut f32_kv = GpuKvCache::new(gpu.clone(), 2, 2, 8, 16);
+        let mut polar_kv = cortex::layers::gpu_polar_kv_cache::GpuPolarKvCache::new(gpu, 2, 2, 8, 16, 42);
+        f32_kv.advance(10);
+        polar_kv.set_len(10);
+        let mut e = entry(1, 6);
+        e.cache = Some(f32_kv);
+        e.polar = Some(polar_kv);
+        assert!(e.check_lockstep().is_err(), "advanced caches must fail lockstep before rollback");
+        e.rollback_to_tokens();
+        assert_eq!(e.check_lockstep(), Ok(()));
     }
 }
 

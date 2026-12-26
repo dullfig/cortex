@@ -466,9 +466,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::io::ErrorKind::Unsupported,
             "cortex-server requires a discrete GPU; none detected",
         ))?;
-    let engine = cortex::layers::gpu_engine::GpuEngine::with_max_seq(
+    let engine = cortex::layers::gpu_engine::GpuEngine::try_with_max_seq(
         loaded.model, gpu, cli.max_seq_len,
-    );
+    )?;
 
     // Polar caching only meaningful when retrieval is enabled. Refuse the
     // confusing combination at startup rather than silently ignoring.
@@ -612,22 +612,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // is a 413 before deserialization.
     let app = app
         .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
-        .layer(axum::middleware::from_fn(crate::security::security_headers))
         .with_state(state);
-    // On unauthenticated loopback listeners, reject non-loopback Host headers
-    // to defend against browser DNS-rebinding attacks.
-    let app = if crate::security::is_loopback(&cli.bind) && api_key.is_none() && !cli.behind_proxy {
-        app.layer(axum::middleware::from_fn(crate::security::require_loopback_host))
-    } else {
-        app
-    };
-    // Bearer auth wraps every route (outermost, so a 401 costs nothing).
-    let app = match &api_key {
-        Some(key) => app.layer(axum::middleware::from_fn_with_state(key.clone(), crate::security::require_bearer)),
-        None => app,
-    };
+    let app = crate::security::apply_security_layers(
+        app,
+        &cli.bind,
+        api_key.clone(),
+        cli.behind_proxy,
+    );
 
-    let addr = format!("{}:{}", cli.bind, cli.port);
+    let addr = if cli.bind.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{}]:{}", cli.bind, cli.port)
+    } else {
+        format!("{}:{}", cli.bind, cli.port)
+    };
     info!(
         addr = %addr,
         model = %model_name,

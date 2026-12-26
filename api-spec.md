@@ -132,10 +132,20 @@ request, and the reply is:
                "message": "the request's timeout_ms (1500) passed; generation was stopped"}}
 ```
 
-Out of range is `400 invalid_timeout`. Absent: no deadline. It applies to
-stateless requests; a cached (`cache_shards`) generation cannot be
-interrupted and runs to its end. On a stream it covers the time to the
-first byte. Timeouts are counted in `cortex_request_timeouts_total`.
+Out of range is `400 invalid_timeout`. Absent: no deadline. On a cached
+(`cache_shards`) request, a timeout stops generation and rolls the shard
+back to its pre-request state so resident shards stay consistent. On a
+stream, a deadline that passes
+before the first byte is the 504 above; one that passes after it stops
+generation and ends the stream with the same error as an event (no
+`[DONE]` follows):
+
+```
+data: {"error": {"type": "request_timeout",
+                 "message": "the request's timeout_ms passed; generation was stopped"}}
+```
+
+Timeouts are counted in `cortex_request_timeouts_total`.
 
 **Extended field — `cache_id`:**
 

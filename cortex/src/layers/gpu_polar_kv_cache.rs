@@ -616,6 +616,17 @@ impl GpuPolarKvCache {
         self.len = len;
     }
 
+    /// Rewind the cursor to `new_len` (`<= self.len`), preserving compressed
+    /// entries in `[0..new_len)`.
+    pub fn truncate(&mut self, new_len: usize) {
+        assert!(
+            new_len <= self.len,
+            "GpuPolarKvCache::truncate({new_len}) exceeds current len {}",
+            self.len,
+        );
+        self.len = new_len;
+    }
+
     /// Reset the cursor; buffers stay allocated.
     pub fn clear(&mut self) {
         self.len = 0;

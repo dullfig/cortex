@@ -43,14 +43,33 @@ pub(crate) fn forward_chunked_into_cache<F>(
     engine: &GpuEngine,
     tokens: &[u32],
     cache: &mut GpuKvCache,
-    mut progress: F,
+    progress: F,
 )
+where
+    F: FnMut(usize, usize, usize, u64),
+{
+    let _ = forward_chunked_into_cache_until(engine, tokens, cache, &|| false, progress);
+}
+
+/// Cancellable [`forward_chunked_into_cache`]: checks `should_stop()` before
+/// each chunk and returns `true` if stopped before all `tokens` were
+/// forwarded.
+pub(crate) fn forward_chunked_into_cache_until<F>(
+    engine: &GpuEngine,
+    tokens: &[u32],
+    cache: &mut GpuKvCache,
+    should_stop: &dyn Fn() -> bool,
+    mut progress: F,
+) -> bool
 where
     F: FnMut(usize, usize, usize, u64),
 {
     let mut tokens_remaining = tokens;
     let mut chunk_idx = 0usize;
     while !tokens_remaining.is_empty() {
+        if should_stop() {
+            return true;
+        }
         let start = cache.seq_len();
         let chunk_size = engine.safe_prefill_chunk_size(start).min(tokens_remaining.len());
         let chunk = &tokens_remaining[..chunk_size];
@@ -67,6 +86,7 @@ where
         progress(chunk_idx, chunk_size, cache.seq_len(), t0.elapsed().as_millis() as u64);
         tokens_remaining = &tokens_remaining[chunk_size..];
     }
+    false
 }
 use crate::api::*;
 use crate::shims::*;
