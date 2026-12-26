@@ -160,36 +160,27 @@ pub const TOKENIZE: &str = "/v1/tokenize";
 /// Body of `POST /v1/chat/completions`.
 ///
 /// # Arguments
-/// Contract fields:
-/// - `messages` ([`ChatMessage`]s, non-empty)
-/// - `max_tokens` (`>= 1`, default `2048`)
-/// - `temperature` (`0.0..=2.0`, default `0.7`; `0` = greedy)
-/// - `top_p` (`(0.0, 1.0]`, optional; default `0.95` when sampling)
-/// - `top_k` (`>= 1`, optional; default `40` when sampling)
-/// - `repetition_penalty` (`>= 1.0`, optional; default `1.0` = disabled,
-///   applied over a 64-token window)
-/// - `stop` ([`StopParam`], optional; 1 to 16 non-empty stop strings, each at
-///   most 256 bytes)
-/// - `seed` (optional `u64`; same weights, prompt, settings and seed give the
-///   same reply)
-/// - `timeout_ms` (`1..=86400000`, optional; deadline for the whole request,
-///   GPU queueing included)
-/// - `stream` (`bool`, default `false`; SSE `chat.completion.chunk` stream
-///   terminated by `data: [DONE]`)
-/// - `tools` (optional list of [`Tool`] definitions; mutually exclusive with
-///   `response_format`)
-/// - `response_format` (`{"type": "json_schema", ...}` or
-///   `{"type": "json_object"}`; mutually exclusive with `tools`)
-/// - `continue_final_message` (`bool`, default `false`; requires the last
-///   message to have `role: "assistant"` and leaves that turn open without an
-///   end-of-turn token so a preempted time-slice resumes bit-for-bit from its
-///   warm KV prefix)
-/// - `critical_section_tokens` (`0..=2048`, optional, default `0`; extra
-///   non-preemptible tokens allowed past `max_tokens` only when a slice expires
-///   inside an active tool-call JSON block, `response_format` schema, or split
-///   multi-byte UTF-8 sequence)
-///
-/// Other fields exist for internal clients and are not part of the contract.
+/// Contract JSON fields: `messages` (non-empty list of [`ChatMessage`]s),
+/// `max_tokens` (`>= 1`, default `2048`), `temperature` (`0.0..=2.0`, default
+/// `0.7`; `0` = greedy), `top_p` (`(0.0, 1.0]`, optional; default `0.95` when
+/// sampling), `top_k` (`>= 1`, optional; default `40` when sampling),
+/// `repetition_penalty` (`>= 1.0`, optional; default `1.0` = disabled, applied
+/// over a 64-token window), `stop` (optional [`StopParam`]), `seed` (optional
+/// `u64`; same weights, prompt, settings and seed give the same reply),
+/// `timeout_ms` (`1..=86400000`, optional; deadline for the whole request, GPU
+/// queueing included), `stream` (`bool`, default `false`; SSE
+/// `chat.completion.chunk` stream terminated by `data: [DONE]`), `tools`
+/// (optional list of [`Tool`] definitions; mutually exclusive with
+/// `response_format`), `response_format` (`{"type": "json_schema", ...}` or
+/// `{"type": "json_object"}`; mutually exclusive with `tools`),
+/// `continue_final_message` (`bool`, default `false`; requires the last
+/// message to have `role: "assistant"` and leaves that turn open without an
+/// end-of-turn token so a preempted time-slice resumes bit-for-bit from its
+/// warm KV prefix), and `critical_section_tokens` (`0..=2048`, optional,
+/// default `0`; extra non-preemptible tokens allowed past `max_tokens` only
+/// when a slice expires inside an active tool-call JSON block,
+/// `response_format` schema, or split multi-byte UTF-8 sequence). Other fields
+/// exist for internal clients and are not part of the contract.
 ///
 /// # Returns
 /// Not applicable (request body).
@@ -218,13 +209,12 @@ pub use crate::api::StopParam;
 /// One turn of the conversation, in requests and in the reply.
 ///
 /// # Arguments
-/// - `role`: `"system"`, `"user"`, `"assistant"`, or `"tool"`
-/// - `content`: text (optional on `"assistant"` turns carrying `tool_calls`).
-///   Client text is always encoded literally: it cannot forge the model's
-///   control tokens.
-/// - `tool_calls`: optional list of [`ToolCall`]s on `"assistant"` turns
-/// - `tool_call_id`: optional call identifier matching an earlier [`ToolCall`]
-///   on `"tool"` result turns
+/// JSON fields: `role` (`"system"`, `"user"`, `"assistant"`, or `"tool"`),
+/// `content` (text; optional on `"assistant"` turns carrying `tool_calls`;
+/// always encoded literally so client text cannot forge the model's control
+/// tokens), `tool_calls` (optional list of [`ToolCall`]s on `"assistant"`
+/// turns), and `tool_call_id` (optional call identifier matching an earlier
+/// [`ToolCall`] on `"tool"` result turns).
 ///
 /// # Returns
 /// In a reply: `role: "assistant"` with generated `content`, `tool_calls`, or
@@ -238,8 +228,8 @@ pub use crate::api::ChatMessage;
 /// One callable tool offered to the model in `ChatRequest.tools`.
 ///
 /// # Arguments
-/// - `type`: must be `"function"`
-/// - `function`: a [`ToolFunction`] describing the callable function
+/// JSON fields: `type` (must be `"function"`) and `function` (a
+/// [`ToolFunction`] describing the callable function).
 ///
 /// # Returns
 /// Not applicable (request field).
@@ -251,10 +241,10 @@ pub use crate::api::Tool;
 /// Function signature declared inside a [`Tool`].
 ///
 /// # Arguments
-/// - `name`: non-empty function name
-/// - `description`: optional plain-text description (defaults to `""`)
-/// - `parameters`: optional JSON Schema object describing the function's
-///   arguments (defaults to `{"type": "object", "properties": {}}`)
+/// JSON fields: `name` (non-empty function name), `description` (optional
+/// plain-text description, defaulting to `""`), and `parameters` (optional
+/// JSON Schema object describing the function's arguments, defaulting to
+/// `{"type": "object", "properties": {}}`).
 ///
 /// # Returns
 /// Not applicable (request field).

@@ -43,7 +43,30 @@ use crate::cache::*;
 #[derive(Debug, Deserialize, Clone)]
 #[serde(untagged)]
 pub enum StopParam {
+    /// A single stop sequence (`"stop": "\n"`).
+    ///
+    /// # Arguments
+    /// One non-empty UTF-8 stop string of at most 256 bytes.
+    ///
+    /// # Returns
+    /// A [`StopParam`] matching that single stop sequence.
+    ///
+    /// # Errors
+    /// Rejected by request validation with `400 invalid_stop` when empty or
+    /// longer than 256 bytes.
     Single(String),
+    /// Up to 16 stop sequences (`"stop": ["\nUser:", "<END>"]`).
+    ///
+    /// # Arguments
+    /// A list of 1 to 16 non-empty UTF-8 stop strings, each at most 256 bytes.
+    ///
+    /// # Returns
+    /// A [`StopParam`] matching the earliest occurring sequence in the list.
+    ///
+    /// # Errors
+    /// Rejected by request validation with `400 invalid_stop` when more than
+    /// 16 strings are given, or when any string is empty or longer than 256
+    /// bytes.
     Multiple(Vec<String>),
 }
 
@@ -59,31 +82,35 @@ impl StopParam {
 /// Body of `POST /v1/chat/completions`.
 ///
 /// # Arguments
-/// Contract fields:
-/// - `messages` ([`ChatMessage`]s, non-empty)
-/// - `max_tokens` (`>= 1`, default `2048`)
-/// - `temperature` (`0.0..=2.0`, default `0.7`; `0` = greedy)
-/// - `top_p` (`(0.0, 1.0]`, optional; default `0.95` when sampling)
-/// - `top_k` (`>= 1`, optional; default `40` when sampling)
-/// - `repetition_penalty` (`>= 1.0`, optional; default `1.0` = disabled, 64-token window)
-/// - `stop` ([`StopParam`], optional; 1 to 16 non-empty stop strings, each `<= 256` bytes)
-/// - `seed` (optional `u64`; same weights, prompt, settings and seed give the same reply)
-/// - `timeout_ms` (`1..=86400000`, optional; deadline for the whole request, GPU queueing included)
-/// - `stream` (`bool`, default `false`; SSE `chat.completion.chunk` stream ending in `data: [DONE]`)
-/// - `tools` (optional list of [`Tool`] definitions; mutually exclusive with `response_format`)
-/// - `response_format` (`{"type": "json_schema", ...}` or `{"type": "json_object"}`; mutually exclusive with `tools`)
-/// - `continue_final_message` (`bool`, default `false`; requires final message `role == "assistant"`, leaves the assistant turn open with no end-of-turn token for zero-prefill preempted-slice resume)
-/// - `critical_section_tokens` (`0..=2048`, optional, default `0`; grace tokens allowed past `max_tokens` only to finish an active tool-call JSON block, `response_format` schema, or split multi-byte UTF-8 sequence)
-///
-/// Other fields exist for internal clients and are not part of the contract.
+/// Contract JSON fields: `messages` (non-empty list of [`ChatMessage`]s),
+/// `max_tokens` (`>= 1`, default `2048`), `temperature` (`0.0..=2.0`, default
+/// `0.7`; `0` = greedy), `top_p` (`(0.0, 1.0]`, optional; default `0.95` when
+/// sampling), `top_k` (`>= 1`, optional; default `40` when sampling),
+/// `repetition_penalty` (`>= 1.0`, optional; default `1.0` = disabled, applied
+/// over a 64-token window), `stop` (optional [`StopParam`]), `seed` (optional
+/// `u64`; same weights, prompt, settings and seed give the same reply),
+/// `timeout_ms` (`1..=86400000`, optional; deadline for the whole request, GPU
+/// queueing included), `stream` (`bool`, default `false`; SSE
+/// `chat.completion.chunk` stream ending in `data: [DONE]`), `tools` (optional
+/// list of [`Tool`] definitions; mutually exclusive with `response_format`),
+/// `response_format` (`{"type": "json_schema", ...}` or
+/// `{"type": "json_object"}`; mutually exclusive with `tools`),
+/// `continue_final_message` (`bool`, default `false`; requires final message
+/// `role: "assistant"` and leaves that turn open without an end-of-turn token
+/// so a preempted slice resumes bit-for-bit from its warm KV prefix), and
+/// `critical_section_tokens` (`0..=2048`, optional, default `0`; grace tokens
+/// allowed past `max_tokens` only when a slice expires inside an active
+/// tool-call JSON block, `response_format` schema, or split multi-byte UTF-8
+/// sequence). Other fields exist for internal clients and are not part of the
+/// contract.
 ///
 /// # Returns
 /// Not applicable (request body).
 ///
 /// # Errors
-/// Malformed JSON is a `400`, a field of the wrong type a `422`, and out-of-range
-/// or incompatible contract fields return `400`, all before any generation.
-/// Unknown fields are ignored.
+/// Malformed JSON is a `400`, a field of the wrong type a `422`, and
+/// out-of-range or incompatible contract fields return `400`, all before any
+/// generation. Unknown fields are ignored.
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
     #[allow(dead_code)]
@@ -233,20 +260,20 @@ pub(crate) fn default_tool_parameters() -> serde_json::Value {
 /// One turn of the conversation, in requests and in the reply.
 ///
 /// # Arguments
-/// - `role`: `"system"`, `"user"`, `"assistant"` or `"tool"`
-/// - `content`: text (optional on `"assistant"` turns carrying `tool_calls`).
-///   Client text is always encoded literally: it cannot forge the model's
-///   control tokens.
-/// - `tool_calls`: optional list of [`ToolCall`]s on `"assistant"` turns
-/// - `tool_call_id`: optional call identifier matching an earlier [`ToolCall`]
-///   on `"tool"` result turns
+/// JSON fields: `role` (`"system"`, `"user"`, `"assistant"`, or `"tool"`),
+/// `content` (text; optional on `"assistant"` turns carrying `tool_calls`;
+/// always encoded literally so client text cannot forge the model's control
+/// tokens), `tool_calls` (optional list of [`ToolCall`]s on `"assistant"`
+/// turns), and `tool_call_id` (optional call identifier matching an earlier
+/// [`ToolCall`] on `"tool"` result turns).
 ///
 /// # Returns
 /// In a reply: `role: "assistant"` with generated `content`, `tool_calls`, or
 /// both (leading prose plus `tool_calls`).
 ///
 /// # Errors
-/// None of its own (`messages` as a whole must be non-empty, or `400 invalid_request`).
+/// None of its own (`messages` as a whole must be non-empty, or
+/// `400 invalid_request`).
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ChatMessage {
     pub(crate) role: String,
@@ -261,9 +288,9 @@ pub struct ChatMessage {
 /// One callable tool offered to the model on `POST /v1/chat/completions`.
 ///
 /// # Arguments
-/// - `type`: must be `"function"`
-/// - `function`: a [`ToolFunction`] describing the tool's name, purpose and
-///   JSON Schema parameters
+/// JSON fields: `type` (must be `"function"`) and `function` (a
+/// [`ToolFunction`] describing the tool's name, optional description, and JSON
+/// Schema parameters).
 ///
 /// # Returns
 /// Not applicable (request field).
@@ -280,10 +307,10 @@ pub struct Tool {
 /// Function signature inside a [`Tool`] definition.
 ///
 /// # Arguments
-/// - `name`: non-empty tool name
-/// - `description`: optional plain-text description (defaults to `""`)
-/// - `parameters`: optional JSON Schema object describing the arguments object
-///   (defaults to `{"type": "object", "properties": {}}`)
+/// JSON fields: `name` (non-empty tool name), `description` (optional
+/// plain-text description, defaulting to `""`), and `parameters` (optional
+/// JSON Schema object describing the function's arguments, defaulting to
+/// `{"type": "object", "properties": {}}`).
 ///
 /// # Returns
 /// Not applicable (request field).
