@@ -819,12 +819,108 @@ pub(crate) fn cache_pool_full_err(
     )
 }
 
-/// Try to parse one or more tool calls from generated text.
+/// Normalize a parsed tool-call `arguments` value so `function.arguments` is
+/// always a valid JSON object string (`"{...}"`), never `""` or a
+/// double-encoded string literal.
+pub(crate) fn normalize_tool_arguments(val: Option<&serde_json::Value>) -> String {
+    match val {
+        None | Some(serde_json::Value::Null) => "{}".to_string(),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                "{}".to_string()
+            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if v.is_object() {
+                    serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string())
+                } else {
+                    serde_json::json!({ "value": v }).to_string()
+                }
+            } else {
+                serde_json::json!({ "value": s }).to_string()
+            }
+        }
+        Some(v @ serde_json::Value::Object(_)) => {
+            serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
+        }
+        Some(other) => serde_json::json!({ "value": other }).to_string(),
+    }
+}
+
+/// Validate caller-provided `tools` definitions up front.
+pub(crate) fn validate_tools(
+    tools: Option<&[Tool]>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let Some(list) = tools else { return Ok(()) };
+    for (i, tool) in list.iter().enumerate() {
+        if tool.tool_type != "function" {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "invalid_tools",
+                        "message": format!("tools[{i}].type must be 'function', got '{}'", tool.tool_type),
+                    }
+                })),
+            ));
+        }
+        if tool.function.name.trim().is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "invalid_tools",
+                        "message": format!("tools[{i}].function.name must not be empty"),
+                    }
+                })),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Strip trailing tool-call wrapper markers (`<tool_call>`, opening markdown
+/// fences ```` ```json ```` / ```` ``` ````) from prose preceding a parsed tool
+/// call JSON object.
+fn clean_leading_tool_prose(raw: &str) -> String {
+    let mut s = raw.trim_end();
+    if let Some(stripped) = s.strip_suffix("<tool_call>") {
+        s = stripped.trim_end();
+    }
+    if let Some(fence_pos) = s.rfind("```") {
+        let after = &s[fence_pos + 3..];
+        if after.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            s = s[..fence_pos].trim_end();
+        }
+    }
+    s.to_string()
+}
+
+/// Prefix of `s` guaranteed not to contain the start of a tool-call JSON object
+/// (`{`), markdown code fence (`` ` ``), or `<tool_call>` tag (`<`), used while
+/// live-streaming prose on `stream: true` requests that carry `tools`.
+pub(crate) fn tool_stream_safe_prefix(s: &str) -> &str {
+    match s.find(['{', '`', '<']) {
+        Some(idx) => s[..idx].trim_end(),
+        None => s,
+    }
+}
+
+/// Try to parse one or more tool calls from generated text, returning
+/// `(leading_prose, tool_calls)`.
 ///
-/// Scans balanced JSON objects for `{"tool_call": {"name": "...", "arguments": {...}}}`
-/// regardless of surrounding prose or JSON whitespace / pretty-printing.
-pub(crate) fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
+/// Recognizes:
+/// 1. Explicit `{"tool_call": {"name": "...", "arguments"|"parameters": ...}}`
+///    (always recognized, even on a typoed name so the agent harness can return
+///    an unknown-tool error for model self-correction);
+/// 2. Unwrapped `{"name": "...", "arguments"|"parameters": ...}` (inside
+///    `<tool_call>...</tool_call>`, ```` ```json ... ``` ````, or bare) when
+///    `allowed_tools` is provided and `name` matches a declared tool.
+pub(crate) fn parse_tool_calls_for(
+    text: &str,
+    allowed_tools: Option<&[Tool]>,
+) -> Option<(String, Vec<ToolCall>)> {
     let mut calls = Vec::new();
+    let mut first_call_start: Option<usize> = None;
     let mut offset = 0usize;
     while offset < text.len() {
         let Some(rel) = text[offset..].find('{') else { break };
@@ -832,29 +928,64 @@ pub(crate) fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
         if let Some(obj) = extract_json_object(&text[start..]) {
             let obj_len = obj.len();
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&obj) {
-                if let Some(tc) = parsed.get("tool_call") {
-                    if let Some(name) = tc.get("name").and_then(|v| v.as_str()) {
-                        let arguments = tc
-                            .get("arguments")
-                            .map(|a| serde_json::to_string(a).unwrap_or_default())
-                            .unwrap_or_default();
-                        calls.push(ToolCall {
-                            id: format!("call_{}", &uuid::Uuid::new_v4().to_string()[..8]),
-                            call_type: "function".to_string(),
-                            function: ToolCallFunction {
-                                name: name.to_string(),
-                                arguments,
-                            },
+                let extracted: Option<(String, Option<&serde_json::Value>)> =
+                    if let Some(tc) = parsed.get("tool_call") {
+                        tc.get("name")
+                            .and_then(|v| v.as_str())
+                            .filter(|n| !n.trim().is_empty())
+                            .map(|name| {
+                                (
+                                    name.to_string(),
+                                    tc.get("arguments").or_else(|| tc.get("parameters")),
+                                )
+                            })
+                    } else if let (Some(map), Some(tools)) = (parsed.as_object(), allowed_tools) {
+                        let only_tool_keys = map.keys().all(|k| {
+                            matches!(k.as_str(), "name" | "arguments" | "parameters" | "type")
                         });
-                        offset = start + obj_len;
-                        continue;
-                    }
+                        if only_tool_keys {
+                            map.get("name")
+                                .and_then(|v| v.as_str())
+                                .filter(|name| tools.iter().any(|t| t.function.name == *name))
+                                .map(|name| {
+                                    (
+                                        name.to_string(),
+                                        map.get("arguments").or_else(|| map.get("parameters")),
+                                    )
+                                })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                if let Some((name, raw_args)) = extracted {
+                    first_call_start.get_or_insert(start);
+                    let arguments = normalize_tool_arguments(raw_args);
+                    calls.push(ToolCall {
+                        id: format!("call_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+                        call_type: "function".to_string(),
+                        function: ToolCallFunction { name, arguments },
+                    });
+                    offset = start + obj_len;
+                    continue;
                 }
             }
         }
         offset = start + 1;
     }
-    if calls.is_empty() { None } else { Some(calls) }
+    if calls.is_empty() {
+        None
+    } else {
+        let prose = clean_leading_tool_prose(&text[..first_call_start.unwrap_or(0)]);
+        Some((prose, calls))
+    }
+}
+
+/// Try to parse one or more tool calls from generated text.
+pub(crate) fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
+    parse_tool_calls_for(text, None).map(|(_, calls)| calls)
 }
 
 /// Extract a balanced JSON object starting from the first `{`.
@@ -1491,6 +1622,8 @@ async fn chat_completions_inner(
         req.repetition_penalty,
     )?;
     let stop_sequences = validate_stop_sequences(req.stop.clone())?;
+    validate_tools(req.tools.as_deref())?;
+    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
 
     let uses_cache = req.cache_shards.as_ref().is_some_and(|v| !v.is_empty()) || req.cache_id.is_some();
     if uses_cache && !state.cache_enabled {
@@ -1515,14 +1648,14 @@ async fn chat_completions_inner(
             })),
         ));
     }
-    if req.stream && (uses_cache || is_retrieve || req.tools.is_some()) {
+    if req.stream && (uses_cache || is_retrieve) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": {
                     "type": "unsupported",
                     "message": "stream=true currently supports stateless generate only \
-                                (no cache_shards / cache_id, no tools, not retrieve mode). \
+                                (no cache_shards / cache_id, not retrieve mode). \
                                 Cached + streaming is a planned follow-up.",
                 }
             })),
@@ -1531,7 +1664,7 @@ async fn chat_completions_inner(
     if structured.is_some() {
         if uses_cache
             || is_retrieve
-            || req.tools.is_some()
+            || has_tools
             || !req.gate_shims.is_empty()
             || !req.steer_shims.is_empty()
             || !req.inject_shims.is_empty()
@@ -2754,10 +2887,15 @@ async fn chat_completions_inner(
         tool_call_id: None,
     };
 
-    if req.tools.is_some() {
-        if let Some(tool_calls) = parse_tool_calls(&text) {
+    if has_tools {
+        if let Some((leading_prose, tool_calls)) =
+            parse_tool_calls_for(&text, req.tools.as_deref())
+        {
             finish_reason = "tool_calls".to_string();
             response_msg.tool_calls = Some(tool_calls);
+            if !leading_prose.is_empty() {
+                response_msg.content = Some(leading_prose);
+            }
         } else {
             let forced_trunc = structured_out
                 .as_ref()
@@ -2913,6 +3051,15 @@ pub(crate) async fn chat_completions_stream(
     let structured = parse_response_format(&req.response_format)?;
     let budget = max_tokens.min(state.max_seq_len.saturating_sub(prompt_tokens.len()));
     let mut guide = structured.as_ref().map(|n| structured_guide(&state, n, budget)).transpose()?;
+    let req_tools = req.tools.clone();
+    let has_tools = req_tools.as_ref().is_some_and(|t| !t.is_empty());
+    let keepalive_interval = std::time::Duration::from_secs(
+        std::env::var("CORTEX_STREAM_KEEPALIVE_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&s| s >= 1)
+            .unwrap_or(15),
+    );
     let rt_handle = tokio::runtime::Handle::current();
     let gen_handle = tokio::task::spawn_blocking(move || {
         let _gpu_permit = gpu_permit; // held until this task returns or unwinds
@@ -2947,16 +3094,29 @@ pub(crate) async fn chat_completions_stream(
         // KV prefix reuse across multi-turn stateless conversations.
         let allow_prefix = inject_for_gen.is_empty();
         let n = prompt_tokens.len();
+        let prompt_token_count = n as u32;
         // Audit 2026-12-25 (claude #4): match the non-streaming zero-token
         // guard so a direct caller with an empty prompt never reaches the
         // GPU forward's `n_tokens > 0` assert or `len - 1` underflow.
         if n == 0 {
             telemetry.mark_success();
             let report = Some(cortex_extension(settings, guide.as_ref().map(structured_report)));
-            let _ = send_bounded(&tx, StreamMessage::Finish("stop".to_string(), report));
+            let _ = send_bounded(
+                &tx,
+                StreamMessage::Finish {
+                    reason: "stop".to_string(),
+                    usage: Some(StreamUsage {
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        cached_tokens: 0,
+                    }),
+                    report,
+                },
+            );
             return;
         }
         let prefix = cache.prepare_prefix(&prompt_tokens, allow_prefix);
+        let cached_token_count = prefix as u32;
         if prefix > 0 {
             tracing::info!(
                 prefix_reused = prefix,
@@ -3061,27 +3221,29 @@ pub(crate) async fn chat_completions_stream(
             .max()
             .unwrap_or(0);
         let mut hit_stop_seq = false;
+        let mut last_sse_send = Instant::now();
 
-        // Hold back trailing incomplete multi-byte UTF-8 sequences (`\u{FFFD}`)
-        // AND up to `max_stop_len - 1` bytes when `stop` sequences are active,
-        // flushing everything on `is_final = true`. Returns:
-        //  - `Ok(true)`  => hit a stop sequence (emitted prefix before stop)
-        //  - `Ok(false)` => continue streaming
-        //  - `Err(())`   => client disconnected or send backpressure timed out
-        let push_delta = |generated: &Vec<u32>,
-                          emitted_text: &mut String,
-                          tx: &tokio::sync::mpsc::Sender<StreamMessage>,
-                          is_final: bool|
+        // Hold back trailing incomplete multi-byte UTF-8 sequences (`\u{FFFD}`),
+        // up to `max_stop_len - 1` bytes when `stop` sequences are active, and
+        // any potential tool-call JSON / fence suffix when `has_tools` is set.
+        // While holding back buffered tool tokens, emits periodic
+        // `data: {"choices":[]}` keepalive chunks so SSE `data:` idle timers
+        // never trip on slow GPUs (c-053).
+        let mut push_delta = |generated: &Vec<u32>,
+                              emitted_text: &mut String,
+                              tx: &tokio::sync::mpsc::Sender<StreamMessage>,
+                              is_final: bool|
          -> Result<bool, ()> {
             let full = state_for_gen.tokenizer.decode(generated);
             if !stop_sequences.is_empty() {
                 if let Some(pos) = find_earliest_stop(&full, &stop_sequences) {
-                    if pos > emitted_text.len() && full.starts_with(emitted_text.as_str()) {
+                    if !has_tools && pos > emitted_text.len() && full.starts_with(emitted_text.as_str()) {
                         let delta = full[emitted_text.len()..pos].to_string();
                         *emitted_text = full[..pos].to_string();
                         if !send_bounded(tx, StreamMessage::Delta(delta)) {
                             return Err(());
                         }
+                        last_sse_send = Instant::now();
                     }
                     return Ok(true);
                 }
@@ -3089,7 +3251,8 @@ pub(crate) async fn chat_completions_stream(
             let safe = if is_final {
                 full.as_str()
             } else {
-                safe_prefix_before_holdback(full.trim_end_matches('\u{FFFD}'), holdback_bytes)
+                let s = safe_prefix_before_holdback(full.trim_end_matches('\u{FFFD}'), holdback_bytes);
+                if has_tools { tool_stream_safe_prefix(s) } else { s }
             };
             if safe.len() > emitted_text.len() && safe.starts_with(emitted_text.as_str()) {
                 let delta = safe[emitted_text.len()..].to_string();
@@ -3097,12 +3260,19 @@ pub(crate) async fn chat_completions_stream(
                 if !send_bounded(tx, StreamMessage::Delta(delta)) {
                     return Err(());
                 }
+                last_sse_send = Instant::now();
             } else if is_final && safe.len() > emitted_text.len() {
                 let delta = safe[emitted_text.len()..].to_string();
                 *emitted_text = safe.to_string();
                 if !send_bounded(tx, StreamMessage::Delta(delta)) {
                     return Err(());
                 }
+                last_sse_send = Instant::now();
+            } else if !is_final && has_tools && last_sse_send.elapsed() >= keepalive_interval {
+                if !send_bounded(tx, StreamMessage::KeepAlive) {
+                    return Err(());
+                }
+                last_sse_send = Instant::now();
             } else if tx.is_closed() {
                 return Err(());
             }
@@ -3209,24 +3379,63 @@ pub(crate) async fn chat_completions_stream(
                     }
                 }
             }
-            if !hit_stop_seq {
+            if !hit_stop_seq && !has_tools {
                 // Flush any trailing held-back bytes at stream end.
                 let _ = push_delta(&generated, &mut emitted_text, &tx, true);
             }
         }
 
+        let mut emitted_tool_calls = false;
+        if has_tools && !generated.is_empty() {
+            let mut final_text = state_for_gen.tokenizer.decode(&generated);
+            if !stop_sequences.is_empty() {
+                if let Some(pos) = find_earliest_stop(&final_text, &stop_sequences) {
+                    final_text.truncate(pos);
+                }
+            }
+            if let Some((leading_prose, tool_calls)) =
+                parse_tool_calls_for(&final_text, req_tools.as_deref())
+            {
+                if leading_prose.len() > emitted_text.len()
+                    && leading_prose.starts_with(emitted_text.as_str())
+                {
+                    let delta = leading_prose[emitted_text.len()..].to_string();
+                    let _ = send_bounded(&tx, StreamMessage::Delta(delta));
+                }
+                let _ = send_bounded(&tx, StreamMessage::ToolCalls(tool_calls));
+                emitted_tool_calls = true;
+            } else if final_text.len() > emitted_text.len() {
+                let delta = final_text[emitted_text.len()..].to_string();
+                let _ = send_bounded(&tx, StreamMessage::Delta(delta));
+            }
+        }
+
         let forced_trunc = guide.as_ref().is_some_and(|g| g.forced_tokens() > 0);
-        let finish = if hit_stop_seq {
+        let finish = if emitted_tool_calls {
+            "tool_calls"
+        } else if hit_stop_seq {
             "stop"
         } else if generated.len() >= effective_max || forced_trunc {
             "length"
         } else {
             "stop"
         };
-        state_for_gen.metrics.record_tokens(0, generated.len() as u64);
+        let completion_token_count = generated.len() as u64;
+        state_for_gen.metrics.record_tokens(0, completion_token_count);
         telemetry.mark_success();
         let report = Some(cortex_extension(settings, guide.as_ref().map(structured_report)));
-        let _ = send_bounded(&tx, StreamMessage::Finish(finish.to_string(), report));
+        let _ = send_bounded(
+            &tx,
+            StreamMessage::Finish {
+                reason: finish.to_string(),
+                usage: Some(StreamUsage {
+                    prompt_tokens: prompt_token_count,
+                    completion_tokens: completion_token_count as u32,
+                    cached_tokens: cached_token_count,
+                }),
+                report,
+            },
+        );
         // Cache dropped on scope exit (flushed by `_flush`).
     });
     // Review #24: a panic in the generation task used to end the stream
@@ -3282,18 +3491,31 @@ pub(crate) async fn chat_completions_stream(
         .into_response())
 }
 
+/// Token-count telemetry attached to the terminal SSE chunk (`c-053`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamUsage {
+    pub(crate) prompt_tokens: u32,
+    pub(crate) completion_tokens: u32,
+    pub(crate) cached_tokens: u32,
+}
+
 /// One unit of work crossing the gen-thread → SSE-stream boundary.
 pub(crate) enum StreamMessage {
     /// Newly-detokenized text since the last chunk.
     Delta(String),
+    /// Completed tool calls emitted as `choices[0].delta.tool_calls` (`c-053`).
+    ToolCalls(Vec<ToolCall>),
+    /// Empty `choices: []` chunk resetting SSE `data:` idle timers while long
+    /// tool-call JSON is buffered (`c-053`).
+    KeepAlive,
     /// Generation finished; emit the final chunk with this finish_reason
-    /// ("stop" or "length") and then `[DONE]`. The last message on a
-    /// successful stream.
-    /// The second field is the structured-output report, if any: added to
-    /// the finish chunk as a `cortex` field (clients ignore unknown fields;
-    /// a separate chunk with empty `choices` broke clients that read
-    /// `choices[0]` of every chunk).
-    Finish(String, Option<serde_json::Value>),
+    /// ("stop", "length", or "tool_calls"), optional `usage` and `cortex`
+    /// report, and then `[DONE]`. The last message on a successful stream.
+    Finish {
+        reason: String,
+        usage: Option<StreamUsage>,
+        report: Option<serde_json::Value>,
+    },
     /// Review #24: the generation task panicked. Rendered as an OpenAI-style
     /// error event; the last message of the stream, with no `[DONE]` after
     /// it.
@@ -3320,9 +3542,54 @@ pub(crate) fn stream_message_payloads(
             stream_chunk_payload(id, created, model, Some(serde_json::json!({"content": text})), None)
                 .to_string(),
         ],
-        StreamMessage::Finish(reason, report) => vec![
+        StreamMessage::ToolCalls(calls) => {
+            let delta_calls: Vec<serde_json::Value> = calls
+                .into_iter()
+                .enumerate()
+                .map(|(index, tc)| {
+                    serde_json::json!({
+                        "index": index,
+                        "id": tc.id,
+                        "type": tc.call_type,
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments,
+                        }
+                    })
+                })
+                .collect();
+            vec![
+                stream_chunk_payload(
+                    id,
+                    created,
+                    model,
+                    Some(serde_json::json!({ "tool_calls": delta_calls })),
+                    None,
+                )
+                .to_string(),
+            ]
+        }
+        StreamMessage::KeepAlive => vec![serde_json::json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [],
+        })
+        .to_string()],
+        StreamMessage::Finish { reason, usage, report } => vec![
             {
                 let mut p = stream_finish_payload(id, created, model, reason, gate_metadata);
+                if let Some(u) = usage {
+                    p["usage"] = serde_json::json!({
+                        "prompt_tokens": u.prompt_tokens,
+                        "completion_tokens": u.completion_tokens,
+                        "total_tokens": u.prompt_tokens + u.completion_tokens,
+                        "prompt_tokens_details": {
+                            "cached_tokens": u.cached_tokens,
+                        },
+                    });
+                }
                 if let Some(r) = report {
                     p["cortex"] = r;
                 }
@@ -3636,9 +3903,42 @@ mod tests {
         let d = done(StreamMessage::Delta("hi".into()));
         assert_eq!(d.len(), 1);
         assert!(d[0].contains("\"content\":\"hi\""));
-        let f = done(StreamMessage::Finish("stop".into(), None));
+        let ka = done(StreamMessage::KeepAlive);
+        assert_eq!(ka.len(), 1);
+        let ka_json: serde_json::Value = serde_json::from_str(&ka[0]).unwrap();
+        assert_eq!(ka_json["choices"], serde_json::json!([]));
+        let tc = done(StreamMessage::ToolCalls(vec![ToolCall {
+            id: "call_12345678".into(),
+            call_type: "function".into(),
+            function: ToolCallFunction {
+                name: "read_file".into(),
+                arguments: "{\"path\":\"src/main.rs\"}".into(),
+            },
+        }]));
+        assert_eq!(tc.len(), 1);
+        let tc_json: serde_json::Value = serde_json::from_str(&tc[0]).unwrap();
+        assert_eq!(tc_json["choices"][0]["delta"]["tool_calls"][0]["index"], 0);
+        assert_eq!(tc_json["choices"][0]["delta"]["tool_calls"][0]["function"]["name"], "read_file");
+        assert_eq!(
+            tc_json["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
+            "{\"path\":\"src/main.rs\"}",
+        );
+        let f = done(StreamMessage::Finish {
+            reason: "stop".into(),
+            usage: Some(StreamUsage {
+                prompt_tokens: 40,
+                completion_tokens: 12,
+                cached_tokens: 30,
+            }),
+            report: None,
+        });
         assert_eq!(f.len(), 2);
-        assert!(f[0].contains("\"finish_reason\":\"stop\""));
+        let f_json: serde_json::Value = serde_json::from_str(&f[0]).unwrap();
+        assert_eq!(f_json["choices"][0]["finish_reason"], "stop");
+        assert_eq!(f_json["usage"]["prompt_tokens"], 40);
+        assert_eq!(f_json["usage"]["completion_tokens"], 12);
+        assert_eq!(f_json["usage"]["total_tokens"], 52);
+        assert_eq!(f_json["usage"]["prompt_tokens_details"]["cached_tokens"], 30);
         assert_eq!(f[1], "[DONE]");
         let e = done(StreamMessage::Error("boom".into()));
         assert_eq!(e.len(), 1, "an error is the last event: no [DONE]");
@@ -3656,7 +3956,17 @@ mod tests {
     #[test]
     fn structured_report_rides_on_the_finish_chunk() {
         let report = serde_json::json!({"structured": {"low_confidence": [], "forced_tokens": 0}});
-        let f = stream_message_payloads(StreamMessage::Finish("stop".into(), Some(report.clone())), "id", 0, "m", None);
+        let f = stream_message_payloads(
+            StreamMessage::Finish {
+                reason: "stop".into(),
+                usage: None,
+                report: Some(report.clone()),
+            },
+            "id",
+            0,
+            "m",
+            None,
+        );
         let chunk: serde_json::Value = serde_json::from_str(&f[0]).unwrap();
         assert_eq!(chunk["choices"][0]["finish_reason"], "stop");
         assert_eq!(chunk["cortex"], report);
@@ -3929,6 +4239,55 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].function.name, "get_weather");
         assert_eq!(calls[1].function.name, "get_time");
+
+        // Omitted arguments become "{}" (valid JSON), stringified JSON objects
+        // are not double-encoded, and unwrapped <tool_call> / ```json blocks
+        // matching declared tools are extracted while stripping fence wrappers.
+        let tools = vec![
+            Tool {
+                tool_type: "function".into(),
+                function: ToolFunction {
+                    name: "get_time".into(),
+                    description: "Current time".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+            },
+            Tool {
+                tool_type: "function".into(),
+                function: ToolFunction {
+                    name: "read_file".into(),
+                    description: "Read file".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+            },
+        ];
+        assert!(validate_tools(Some(&tools)).is_ok());
+        assert!(validate_tools(Some(&[Tool {
+            tool_type: "other".into(),
+            function: tools[0].function.clone(),
+        }])).is_err());
+
+        let no_args = "{\"tool_call\": {\"name\": \"get_time\"}}";
+        let (_, c0) = parse_tool_calls_for(no_args, Some(&tools)).unwrap();
+        assert_eq!(c0[0].function.arguments, "{}");
+
+        let pre_str = "{\"tool_call\": {\"name\": \"read_file\", \"arguments\": \"{\\\"path\\\":\\\"a.rs\\\"}\"}}";
+        let (_, c1) = parse_tool_calls_for(pre_str, Some(&tools)).unwrap();
+        assert_eq!(c1[0].function.arguments, "{\"path\":\"a.rs\"}");
+
+        let fenced_direct = "Let me check that:\n```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"b.rs\"}}\n```";
+        let (prose, c2) = parse_tool_calls_for(fenced_direct, Some(&tools)).unwrap();
+        assert_eq!(prose, "Let me check that:");
+        assert_eq!(c2[0].function.name, "read_file");
+        assert_eq!(c2[0].function.arguments, "{\"path\":\"b.rs\"}");
+
+        // Unrelated JSON in prose whose `"name"` is not a declared tool is NOT
+        // mistaken for a tool call.
+        assert!(parse_tool_calls_for("Example config: {\"name\": \"alice\", \"arguments\": {}}", Some(&tools)).is_none());
+
+        assert_eq!(tool_stream_safe_prefix("Hello world"), "Hello world");
+        assert_eq!(tool_stream_safe_prefix("Checking:\n```json\n{\"tool_call\""), "Checking:");
+        assert_eq!(tool_stream_safe_prefix("Checking: <tool_call>"), "Checking:");
     }
 
     // Audit 2026-12-25 (#1): tools, tool calls and response_format count

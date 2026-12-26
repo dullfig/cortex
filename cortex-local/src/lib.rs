@@ -227,7 +227,8 @@ impl CortexLocal {
             return Err(LocalError::InvalidRequest("messages must not be empty".into()));
         }
         let structured = response_format::parse(req.response_format.as_ref()).map_err(LocalError::InvalidRequest)?;
-        if structured.is_some() && req.tools.is_some() {
+        let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+        if structured.is_some() && has_tools {
             return Err(LocalError::InvalidRequest("response_format with tools is not supported (v1)".into()));
         }
         let mut messages = req.messages.clone();
@@ -345,7 +346,7 @@ impl CortexLocal {
             &text,
             completion_len,
             effective_max_tokens as u32,
-            req.tools.is_some(),
+            req.tools.as_deref(),
         );
         if forced_trunc && finish_reason == "stop" {
             finish_reason = "length".to_string();
@@ -523,7 +524,15 @@ impl CortexLocal {
                         body.push('\n');
                     }
                 }
-                owned.push(("system".to_string(), body));
+                match owned.first_mut().filter(|(role, _)| role == "system") {
+                    Some((_, sys)) => {
+                        if !sys.is_empty() {
+                            sys.push_str("\n\n");
+                        }
+                        sys.push_str(&body);
+                    }
+                    None => owned.insert(0, ("system".to_string(), body)),
+                }
             }
         }
 
@@ -539,7 +548,7 @@ impl CortexLocal {
         text: &str,
         completion_len: u32,
         max_tokens: u32,
-        has_tools: bool,
+        tools: Option<&[Tool]>,
     ) -> (String, ChatMessage) {
         let mut msg = ChatMessage {
             role: "assistant".to_string(),
@@ -548,9 +557,12 @@ impl CortexLocal {
             tool_call_id: None,
         };
 
-        if has_tools {
-            if let Some(tool_calls) = parse_tool_calls(text) {
+        if let Some(tools_slice) = tools.filter(|t| !t.is_empty()) {
+            if let Some((prose, tool_calls)) = parse_tool_calls_for(text, Some(tools_slice)) {
                 msg.tool_calls = Some(tool_calls);
+                if !prose.is_empty() {
+                    msg.content = Some(prose);
+                }
                 return ("tool_calls".to_string(), msg);
             }
         }
@@ -565,22 +577,107 @@ impl CortexLocal {
 // Tool call parsing (shared logic)
 // ---------------------------------------------------------------------------
 
-fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
-    let start = text.find("{\"tool_call\"")?;
-    let obj = extract_json_object(&text[start..])?;
-    let parsed: serde_json::Value = serde_json::from_str(&obj).ok()?;
-    let tc = parsed.get("tool_call")?;
-    let name = tc.get("name")?.as_str()?.to_string();
-    let arguments = tc
-        .get("arguments")
-        .map(|a| serde_json::to_string(a).unwrap_or_default())
-        .unwrap_or_default();
+fn normalize_tool_arguments(val: Option<&serde_json::Value>) -> String {
+    match val {
+        None | Some(serde_json::Value::Null) => "{}".to_string(),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                "{}".to_string()
+            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if v.is_object() {
+                    serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string())
+                } else {
+                    serde_json::json!({ "value": v }).to_string()
+                }
+            } else {
+                serde_json::json!({ "value": s }).to_string()
+            }
+        }
+        Some(v @ serde_json::Value::Object(_)) => {
+            serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
+        }
+        Some(other) => serde_json::json!({ "value": other }).to_string(),
+    }
+}
 
-    Some(vec![ToolCall {
-        id: format!("call_{}", &uuid::Uuid::new_v4().to_string()[..8]),
-        call_type: "function".to_string(),
-        function: ToolCallFunction { name, arguments },
-    }])
+fn parse_tool_calls_for(text: &str, allowed_tools: Option<&[Tool]>) -> Option<(String, Vec<ToolCall>)> {
+    let mut calls = Vec::new();
+    let mut first_call_start: Option<usize> = None;
+    let mut offset = 0usize;
+    while offset < text.len() {
+        let Some(rel) = text[offset..].find('{') else { break };
+        let start = offset + rel;
+        if let Some(obj) = extract_json_object(&text[start..]) {
+            let obj_len = obj.len();
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&obj) {
+                let extracted: Option<(String, Option<&serde_json::Value>)> =
+                    if let Some(tc) = parsed.get("tool_call") {
+                        tc.get("name")
+                            .and_then(|v| v.as_str())
+                            .filter(|n| !n.trim().is_empty())
+                            .map(|name| {
+                                (
+                                    name.to_string(),
+                                    tc.get("arguments").or_else(|| tc.get("parameters")),
+                                )
+                            })
+                    } else if let (Some(map), Some(tools)) = (parsed.as_object(), allowed_tools) {
+                        let only_tool_keys = map.keys().all(|k| {
+                            matches!(k.as_str(), "name" | "arguments" | "parameters" | "type")
+                        });
+                        if only_tool_keys {
+                            map.get("name")
+                                .and_then(|v| v.as_str())
+                                .filter(|name| tools.iter().any(|t| t.function.name == *name))
+                                .map(|name| {
+                                    (
+                                        name.to_string(),
+                                        map.get("arguments").or_else(|| map.get("parameters")),
+                                    )
+                                })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                if let Some((name, raw_args)) = extracted {
+                    first_call_start.get_or_insert(start);
+                    let arguments = normalize_tool_arguments(raw_args);
+                    calls.push(ToolCall {
+                        id: format!("call_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+                        call_type: "function".to_string(),
+                        function: ToolCallFunction { name, arguments },
+                    });
+                    offset = start + obj_len;
+                    continue;
+                }
+            }
+        }
+        offset = start + 1;
+    }
+    if calls.is_empty() {
+        None
+    } else {
+        let mut s = text[..first_call_start.unwrap_or(0)].trim_end();
+        if let Some(stripped) = s.strip_suffix("<tool_call>") {
+            s = stripped.trim_end();
+        }
+        if let Some(fence_pos) = s.rfind("```") {
+            let after = &s[fence_pos + 3..];
+            if after.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                s = s[..fence_pos].trim_end();
+            }
+        }
+        Some((s.to_string(), calls))
+    }
+}
+
+#[allow(dead_code)]
+fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
+    parse_tool_calls_for(text, None).map(|(_, calls)| calls)
 }
 
 fn extract_json_object(s: &str) -> Option<String> {
