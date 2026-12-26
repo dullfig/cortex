@@ -1,6 +1,7 @@
 # Caddy reverse proxy for cortex-server (Phase Q).
-# TLS termination + static API-key (Bearer) gate. cortex itself has no
-# auth — this is the only door.
+# TLS termination + static API-key (Bearer) gate. cortex-server checks the
+# same key itself (CORTEX_API_KEY, passed to both containers), so this is
+# the first door, not the only one.
 #
 # Config via env (see docker-compose.yml / .env):
 #   CORTEX_DOMAIN   public hostname -> automatic Let's Encrypt TLS.
@@ -31,9 +32,16 @@
 		-Server
 	}
 
-	# Liveness probe, unauthenticated, for orchestrator health checks.
+	# Liveness probe, unauthenticated from outside, for orchestrator health
+	# checks. cortex-server requires the key on every route, so Caddy adds
+	# it for this one path (whatever the client sent is replaced).
 	handle /health {
-		reverse_proxy cortex:8100
+		# Forward exactly /health (no query, no other path), so the key
+		# added below can never reach any other route.
+		rewrite * /health
+		reverse_proxy cortex:8100 {
+			header_up Authorization "Bearer {$CORTEX_API_KEY}"
+		}
 	}
 
 	# Everything else requires Authorization: Bearer <CORTEX_API_KEY>.

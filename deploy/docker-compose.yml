@@ -25,6 +25,12 @@ services:
       CORTEX_MODEL: "${CORTEX_MODEL:-/models/model.gguf}"
       CORTEX_MODEL_URL: "${CORTEX_MODEL_URL:-}"
       CORTEX_MAX_SEQ: "${CORTEX_MAX_SEQ:-4096}"
+      # The same key Caddy checks: cortex-server checks it too, so the
+      # server is never open even if its port gets published by mistake.
+      CORTEX_API_KEY: "${CORTEX_API_KEY:?set CORTEX_API_KEY in .env}"
+      # Optional: verify the GGUF at every start.
+      CORTEX_MODEL_SHA256: "${CORTEX_MODEL_SHA256:-}"
+      CORTEX_PREFIX_CACHE: "${CORTEX_PREFIX_CACHE:-}"
       CORTEX_ENABLE_RETRIEVE: "${CORTEX_ENABLE_RETRIEVE:-1}"
       CORTEX_ENABLE_POLAR_CACHE: "${CORTEX_ENABLE_POLAR_CACHE:-1}"
       # Vulkan via the NVIDIA toolkit — `graphics` is the load-bearing
@@ -50,7 +56,8 @@ services:
       - "443:443"
       - "80:80"            # ACME http-01 challenge when using a domain
     environment:
-      CORTEX_DOMAIN: "${CORTEX_DOMAIN:-}"     # blank => internal TLS (bare IP)
+      CORTEX_DOMAIN: "${CORTEX_DOMAIN:-}"     # blank => bare-IP :443; uncomment
+                                               # `tls internal` in the Caddyfile
       CORTEX_API_KEY: "${CORTEX_API_KEY:?set CORTEX_API_KEY in .env}"
     volumes:
       - "./Caddyfile:/etc/caddy/Caddyfile:ro"

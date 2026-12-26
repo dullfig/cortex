@@ -21,7 +21,7 @@ Orchestr --provider API-------> launch / stop the box
 | `Dockerfile` | multistage build of `cortex-server`; slim Vulkan+onnxruntime runtime |
 | `entrypoint.sh` | resolves the model (mount or `CORTEX_MODEL_URL`), exec's the server with env-configured flags |
 | `docker-compose.yml` | `cortex` (private) + `caddy` (public :443); GPU wired |
-| `Caddyfile` | TLS termination + Bearer API-key gate (`/health` open) |
+| `Caddyfile` | TLS termination + Bearer API-key gate (`/health` open; cortex-server checks the key too) |
 | `.env.example` | copy to `.env`, fill secrets |
 
 ## ⚠️ The one gotcha: Vulkan needs the `graphics` capability
@@ -57,9 +57,13 @@ docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
 
 - **Mount** (default): put `model.gguf` in `CORTEX_MODELS_DIR` (default
   `./models`), mounted to `/models`.
-- **Fetch at boot**: set `CORTEX_MODEL_URL` to a GGUF URL; the entrypoint
-  downloads it on first start (good for ephemeral instances + object
-  storage). One small image serves any model.
+- **Fetch at boot**: set `CORTEX_MODEL_URL` to an `https://` GGUF URL
+  (plain http and http redirects are refused); the entrypoint downloads it
+  on first start (good for ephemeral instances + object storage). One
+  small image serves any model.
+- **Verify**: set `CORTEX_MODEL_SHA256` (lowercase hex) and the entrypoint
+  checks the model at every start, downloaded or mounted, and refuses to
+  start on a mismatch.
 - *(Alternative, not default)* bake the GGUF into the image for a fully
   self-contained artifact — simplest to launch, but a multi-GB,
   per-model image.
@@ -78,9 +82,12 @@ docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
 ## Auth
 
 Every request except `/health` needs `Authorization: Bearer
-$CORTEX_API_KEY`. Set the key in `.env` (never commit it). cortex has no
-auth of its own by design — Caddy is the only door, and cortex never
-publishes a host port.
+$CORTEX_API_KEY`. Set the key in `.env` (never commit it). The key is
+checked twice: by Caddy, and by cortex-server itself (compose passes the
+same `CORTEX_API_KEY` to both containers). `--behind-proxy` waives only
+TLS, so even if cortex's port gets published by mistake it is never open.
+For `/health`, Caddy forwards exactly that path with the key added, so
+orchestrator health checks need no key.
 
 ```bash
 curl -H "Authorization: Bearer $CORTEX_API_KEY" https://HOST/health
