@@ -193,6 +193,8 @@ were generated (e.g., very short response).
 - `tools` support is available on both non-streaming and streaming (`stream: true`) stateless requests: on a stream, completed tool calls emit as `choices[0].delta.tool_calls` (`{ index, id, type: "function", function: { name, arguments } }`) followed by a terminal `finish_reason: "tool_calls"` chunk (carrying `usage` with `prompt_tokens_details.cached_tokens`) and `[DONE]`, with periodic `data: {"choices":[]}` keepalive chunks while tool JSON is buffered
 - `tool_calls[].function.arguments` is always a valid **JSON object string** (e.g. `"{}"` when a tool takes no arguments), not a raw object or empty string (OpenAI convention)
 - `finish_reason`: `"stop"` for normal completion, `"tool_calls"` when the model invokes tools, `"length"` if max_tokens hit
+- `continue_final_message` (boolean, default `false`): when `true`, the final message must have `role: "assistant"` and is encoded without a closing end-of-turn token (`<|im_end|>`, `<|eot_id|>`, `</s>`) so a time-sliced generation resumes seamlessly from its resident KV prefix
+- `critical_section_tokens` (integer `0..=2048`, optional, default `0`): grace budget granted past `max_tokens` only when a time-slice quantum expires inside an active critical section (an unclosed tool-call JSON block, `response_format` JSON schema, or split multi-byte UTF-8 character) so preemptive schedulers (`MultiSlice`) never context-switch mid-JSON
 - `id` can be any unique string, `"cortex-"` + uuid is fine
 
 **Error contract (adversarial-review hardening, 2026-09):** every error is

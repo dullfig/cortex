@@ -48,6 +48,15 @@ pub(crate) fn apply_chat_template(
     tools: Option<&[Tool]>,
     tokenizer: &Tokenizer,
 ) -> Vec<u32> {
+    apply_chat_template_with_options(messages, tools, false, tokenizer)
+}
+
+pub(crate) fn apply_chat_template_with_options(
+    messages: &[ChatMessage],
+    tools: Option<&[Tool]>,
+    continue_final_message: bool,
+    tokenizer: &Tokenizer,
+) -> Vec<u32> {
     // The format (ChatML for Qwen, Llama 3 headers, ...) is detected from
     // the tokenizer; `cortex::ChatFormat::encode` keeps review #2: template
     // scaffolding is special-parsed, every client string (role, content,
@@ -106,7 +115,11 @@ pub(crate) fn apply_chat_template(
         .iter()
         .map(|(role, content)| cortex::Turn { role, content })
         .collect();
-    cortex::ChatFormat::detect(tokenizer).encode(tokenizer, &turns)
+    cortex::ChatFormat::detect(tokenizer).encode_with_options(
+        tokenizer,
+        &turns,
+        continue_final_message,
+    )
 }
 
 /// The system-turn text that tells the model which tools it may call and
@@ -895,6 +908,146 @@ fn clean_leading_tool_prose(raw: &str) -> String {
     s.to_string()
 }
 
+/// Upper bound on `critical_section_tokens` (grace window past `max_tokens` to
+/// finish an active tool-call / `response_format` JSON block).
+pub(crate) const MAX_CRITICAL_SECTION_TOKENS: u32 = 2048;
+
+/// Validate `continue_final_message` and `critical_section_tokens` (`c-054`).
+pub(crate) fn check_preemption_options(
+    messages: &[ChatMessage],
+    continue_final_message: bool,
+    critical_section_tokens: Option<u32>,
+) -> Result<usize, (StatusCode, Json<serde_json::Value>)> {
+    if continue_final_message && messages.last().map(|m| m.role.as_str()) != Some("assistant") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "invalid_request",
+                    "message": "continue_final_message=true requires the last message to have role 'assistant'",
+                }
+            })),
+        ));
+    }
+    let slack = critical_section_tokens.unwrap_or(0);
+    if slack > MAX_CRITICAL_SECTION_TOKENS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "invalid_request",
+                    "message": format!(
+                        "critical_section_tokens must be <= {MAX_CRITICAL_SECTION_TOKENS} (got {slack})"
+                    ),
+                }
+            })),
+        ));
+    }
+    Ok(slack as usize)
+}
+
+/// Find the byte offset of an unclosed top-level `{` in `s` (respecting JSON
+/// string quotes and backslash escapes), if any.
+fn find_unclosed_json_start(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut open_idx = None;
+    for (i, ch) in s.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_string => escape = true,
+            '"' => in_string = !in_string,
+            '{' if !in_string => {
+                if depth == 0 {
+                    open_idx = Some(i);
+                }
+                depth += 1;
+            }
+            '}' if !in_string => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        open_idx = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth > 0 { open_idx } else { None }
+}
+
+/// Whether `text` is currently mid-way through a tool-call JSON block (an
+/// unclosed `{"tool_call": ...` or declared `{"name": "<tool>", ...` object,
+/// an unclosed `<tool_call>` tag, or a just-opened ```` ```json ```` fence),
+/// while returning `false` for ordinary braces in prose or source code (e.g.
+/// `fn main() {`). Used by critical-section non-preemption (`c-054`).
+pub(crate) fn is_in_tool_critical_section(
+    text: &str,
+    allowed_tools: Option<&[Tool]>,
+) -> bool {
+    if let Some(open_idx) = find_unclosed_json_start(text) {
+        let inner = text[open_idx + 1..].trim_start();
+        if inner.is_empty() {
+            return true;
+        }
+        if "\"tool_call\"".starts_with(inner) || inner.starts_with("\"tool_call\"") {
+            return true;
+        }
+        if let Some(tools) = allowed_tools.filter(|t| !t.is_empty()) {
+            if "\"name\"".starts_with(inner) {
+                return true;
+            }
+            if let Some(after_key) = inner.strip_prefix("\"name\"") {
+                let after_key = after_key.trim_start();
+                if after_key.is_empty() {
+                    return true;
+                }
+                if let Some(after_colon) = after_key.strip_prefix(':') {
+                    let val_start = after_colon.trim_start();
+                    if val_start.is_empty() {
+                        return true;
+                    }
+                    if let Some(name_rest) = val_start.strip_prefix('"') {
+                        return match name_rest.find('"') {
+                            Some(end_q) => {
+                                let candidate = &name_rest[..end_q];
+                                tools.iter().any(|t| t.function.name == candidate)
+                            }
+                            None => tools.iter().any(|t| t.function.name.starts_with(name_rest)),
+                        };
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    if let Some(tag) = text.rfind("<tool_call>") {
+        let after = &text[tag + "<tool_call>".len()..];
+        if !after.contains("</tool_call>") {
+            return true;
+        }
+    }
+    if let Some(lt) = text.rfind('<') {
+        let tail = &text[lt..];
+        if tail.len() < "<tool_call>".len() && "<tool_call>".starts_with(tail) {
+            return true;
+        }
+    }
+    if let Some(fence) = text.rfind("```") {
+        let tail = &text[fence + 3..];
+        if tail.len() <= 12 && (tail.trim().is_empty() || "json".starts_with(tail.trim())) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Prefix of `s` guaranteed not to contain the start of a tool-call JSON object
 /// (`{`), markdown code fence (`` ` ``), or `<tool_call>` tag (`<`), used while
 /// live-streaming prose on `stream: true` requests that carry `tools`.
@@ -1309,6 +1462,9 @@ pub(crate) fn generate_stateless_gpu(
         eos,
         stop_tokens,
         max_tokens,
+        0,
+        None,
+        None,
         max_seq_len,
         steers,
         inject_deltas,
@@ -1331,6 +1487,9 @@ pub(crate) fn generate_stateless_gpu_with_cache(
     eos: u32,
     stop_tokens: &[u32],
     max_tokens: usize,
+    critical_section_tokens: usize,
+    tokenizer_for_cs: Option<&Tokenizer>,
+    tools_for_cs: Option<&[Tool]>,
     max_seq_len: usize,
     steers: &[Arc<RegisteredShim>],
     inject_deltas: &[Option<wgpu::Buffer>],
@@ -1339,10 +1498,18 @@ pub(crate) fn generate_stateless_gpu_with_cache(
 ) -> (Vec<u32>, Option<serde_json::Value>) {
     let allow_prefix = inject_deltas.is_empty();
     let n = prompt_tokens.len();
-    let effective_max = max_tokens.min(max_seq_len.saturating_sub(n));
+    let room = max_seq_len.saturating_sub(n);
+    let effective_max = if guide.is_some() {
+        max_tokens.saturating_add(critical_section_tokens).min(room)
+    } else {
+        max_tokens.min(room)
+    };
     if n == 0 || effective_max == 0 {
         return (Vec::new(), None);
     }
+    let hard_max = max_tokens.saturating_add(critical_section_tokens).min(room);
+    let utf8_max = max_tokens.saturating_add(critical_section_tokens.min(3)).min(room);
+    let has_tools_cs = tools_for_cs.is_some_and(|t| !t.is_empty());
 
     let max_reuse = n.saturating_sub(1);
     let prefix = if allow_prefix && max_reuse > 0 && cached_tokens.len() == cache.seq_len() {
@@ -1450,7 +1617,20 @@ pub(crate) fn generate_stateless_gpu_with_cache(
     }
     out.push(next_token);
 
-    for _ in 1..effective_max {
+    while out.len() < hard_max {
+        if out.len() >= effective_max {
+            let keep_going = match tokenizer_for_cs {
+                Some(tk) => {
+                    let decoded = tk.decode(&out);
+                    (decoded.ends_with('\u{FFFD}') && out.len() < utf8_max)
+                        || (has_tools_cs && is_in_tool_critical_section(&decoded, tools_for_cs))
+                }
+                None => false,
+            };
+            if !keep_going {
+                break;
+            }
+        }
         if should_stop() {
             tracing::info!(generated = out.len(), "generation cancelled: client disconnected");
             break;
@@ -1608,6 +1788,11 @@ async fn chat_completions_inner(
     // with room for exactly the prompt) is an empty completion — the loops
     // below return before sampling when `max_tokens == 0`.
     check_max_tokens(req.max_tokens)?;
+    let critical_section_tokens = check_preemption_options(
+        &req.messages,
+        req.continue_final_message,
+        req.critical_section_tokens,
+    )?;
     // Structured output: v1 constrains stateless chat without tools, shims,
     // cached shards or retrieve mode; other combinations are a clear 400.
     let structured = parse_response_format(&req.response_format)?;
@@ -1681,7 +1866,12 @@ async fn chat_completions_inner(
         _ => req.messages.clone(),
     };
     let prompt_tokens = tokio::task::block_in_place(|| {
-        apply_chat_template(&messages, req.tools.as_deref(), &state.tokenizer)
+        apply_chat_template_with_options(
+            &messages,
+            req.tools.as_deref(),
+            req.continue_final_message,
+            &state.tokenizer,
+        )
     });
     // Review #5: one check here covers stateless, streaming (dispatched
     // below with these tokens), gate/inject and the cached paths.
@@ -2811,9 +3001,9 @@ async fn chat_completions_inner(
         // the GPU permit, so this future is droppable — a disconnect trips
         // `cancel` and the loop stops at its next step, releasing the
         // permit only then.
-        let (st, sid, prompt, steers, injects, permit, stop) = (
+        let (st, sid, prompt, steers, injects, req_tools, permit, stop) = (
             state.clone(), session_id, prompt_tokens.clone(), active_steers, inject_deltas,
-            gpu_permit, stop_when(cancel.flag(), deadline),
+            req.tools.clone(), gpu_permit, stop_when(cancel.flag(), deadline),
         );
         let generated = run_generation(move || {
             let _permit = permit;
@@ -2823,7 +3013,9 @@ async fn chat_completions_inner(
             Ok::<_, ::cortex::vram_heap::Error>(generate_stateless_gpu_with_cache(
                 &st.engine, cache, cached_tokens, &prompt, sampler_config, seed, eos,
                 st.tokenizer.stop_token_ids(),
-                max_tokens, st.max_seq_len, &steers, &injects, &stop, None,
+                max_tokens, critical_section_tokens,
+                Some(&st.tokenizer), req_tools.as_deref(),
+                st.max_seq_len, &steers, &injects, &stop, None,
             ))
         })
         .await?
@@ -2841,13 +3033,19 @@ async fn chat_completions_inner(
         // is equivalent semantically to the prior CPU path (greedy/temp=0
         // matches; sampling differs only in float-order accumulation).
         // Review #24: same droppable-task shape as the shim path above.
-        let (st, sid, prompt, permit, stop) = (
-            state.clone(), session_id, prompt_tokens.clone(), gpu_permit, stop_when(cancel.flag(), deadline),
+        let (st, sid, prompt, req_tools, permit, stop) = (
+            state.clone(), session_id, prompt_tokens.clone(), req.tools.clone(),
+            gpu_permit, stop_when(cancel.flag(), deadline),
         );
         // Structured output: plan the guide's close against the tokens this
-        // generation can really produce (max_tokens, or the context left).
-        let budget = max_tokens.min(state.max_seq_len.saturating_sub(prompt_tokens.len()));
-        let guide = structured.as_ref().map(|n| structured_guide(&state, n, budget)).transpose()?;
+        // generation can really produce (`max_tokens + critical_section_tokens`,
+        // or the context left).
+        let room = state.max_seq_len.saturating_sub(prompt_tokens.len());
+        let guide_budget = max_tokens.saturating_add(critical_section_tokens).min(room);
+        if structured.is_some() {
+            effective_max_tokens = guide_budget;
+        }
+        let guide = structured.as_ref().map(|n| structured_guide(&state, n, guide_budget)).transpose()?;
         let generated = run_generation(move || {
             let _permit = permit;
             let mut kv = st.checkout_stateless_kv_for(sid.as_deref(), &prompt, true)?;
@@ -2855,7 +3053,9 @@ async fn chat_completions_inner(
             Ok::<_, ::cortex::vram_heap::Error>(generate_stateless_gpu_with_cache(
                 &st.engine, cache, cached_tokens, &prompt, sampler_config, seed, eos,
                 st.tokenizer.stop_token_ids(),
-                max_tokens, st.max_seq_len, &[], &[], &stop, guide,
+                max_tokens, critical_section_tokens,
+                Some(&st.tokenizer), req_tools.as_deref(),
+                st.max_seq_len, &[], &[], &stop, guide,
             ))
         })
         .await?
@@ -3047,9 +3247,18 @@ pub(crate) async fn chat_completions_stream(
         )
         .map_err(vram_exhausted_err)?;
     // Structured output: the guide plans its close against the tokens this
-    // stream can really produce (max_tokens, or the context left).
+    // stream can really produce (`max_tokens + critical_section_tokens` when a
+    // critical-section grace budget is set, bounded by the context left).
     let structured = parse_response_format(&req.response_format)?;
-    let budget = max_tokens.min(state.max_seq_len.saturating_sub(prompt_tokens.len()));
+    let cs_slack = req.critical_section_tokens.unwrap_or(0) as usize;
+    let room = state.max_seq_len.saturating_sub(prompt_tokens.len());
+    let budget = if structured.is_some() {
+        max_tokens.saturating_add(cs_slack).min(room)
+    } else {
+        max_tokens.min(room)
+    };
+    let hard_max = max_tokens.saturating_add(cs_slack).min(room);
+    let utf8_max = max_tokens.saturating_add(cs_slack.min(3)).min(room);
     let mut guide = structured.as_ref().map(|n| structured_guide(&state, n, budget)).transpose()?;
     let req_tools = req.tools.clone();
     let has_tools = req_tools.as_ref().is_some_and(|t| !t.is_empty());
@@ -3307,7 +3516,15 @@ pub(crate) async fn chat_completions_stream(
             }
 
             if !hit_stop_seq {
-                for _ in 1..effective_max {
+                while generated.len() < hard_max {
+                    if generated.len() >= effective_max {
+                        let decoded = state_for_gen.tokenizer.decode(&generated);
+                        let in_cs = (decoded.ends_with('\u{FFFD}') && generated.len() < utf8_max)
+                            || (has_tools && is_in_tool_critical_section(&decoded, req_tools.as_deref()));
+                        if !in_cs {
+                            break;
+                        }
+                    }
                     if deadline_exceeded() {
                         state_for_gen.metrics.record_timeout();
                         state_for_gen.metrics.record_tokens(0, generated.len() as u64);
@@ -4288,6 +4505,51 @@ mod tests {
         assert_eq!(tool_stream_safe_prefix("Hello world"), "Hello world");
         assert_eq!(tool_stream_safe_prefix("Checking:\n```json\n{\"tool_call\""), "Checking:");
         assert_eq!(tool_stream_safe_prefix("Checking: <tool_call>"), "Checking:");
+
+        // Critical-section non-preemption (`c-054`): active tool calls hold
+        // non-preemption until the JSON / tag closes; ordinary Rust braces or
+        // unrelated JSON objects do NOT hold non-preemption.
+        assert!(is_in_tool_critical_section(
+            "Let me read:\n{\"tool_call\": {\"name\": \"read_file\", \"arguments\": {\"path\": \"src/",
+            Some(&tools),
+        ));
+        assert!(!is_in_tool_critical_section(
+            "Let me read:\n{\"tool_call\": {\"name\": \"read_file\", \"arguments\": {\"path\": \"src/main.rs\"}}}",
+            Some(&tools),
+        ));
+        assert!(is_in_tool_critical_section(
+            "```json\n{\"name\": \"read_f",
+            Some(&tools),
+        ));
+        assert!(is_in_tool_critical_section(
+            "<tool_call>\n{\"name\": \"get_time\"}",
+            Some(&tools),
+        ));
+        assert!(!is_in_tool_critical_section(
+            "<tool_call>\n{\"name\": \"get_time\"}\n</tool_call>",
+            Some(&tools),
+        ));
+        assert!(!is_in_tool_critical_section(
+            "```rust\nfn main() {\n    let x = 1;",
+            Some(&tools),
+        ));
+        assert!(!is_in_tool_critical_section(
+            "{\"name\": \"alice\", \"role\": \"admin\"",
+            Some(&tools),
+        ));
+
+        // Preemption options validation.
+        assert_eq!(
+            check_preemption_options(&[msg("user", "hi"), msg("assistant", "part ")], true, Some(256)).unwrap(),
+            256,
+        );
+        assert!(check_preemption_options(&[msg("user", "hi")], true, None).is_err());
+        assert!(check_preemption_options(
+            &[msg("assistant", "part")],
+            false,
+            Some(MAX_CRITICAL_SECTION_TOKENS + 1),
+        )
+        .is_err());
     }
 
     // Audit 2026-12-25 (#1): tools, tool calls and response_format count

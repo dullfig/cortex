@@ -178,6 +178,21 @@ pub struct ChatRequest {
     /// the schema). Kept raw so an unsupported shape is a 400 naming it.
     #[serde(default)]
     pub(crate) response_format: Option<serde_json::Value>,
+
+    /// OpenAI / vLLM / llama.cpp extension for preemptive time-slicing: when
+    /// `true`, the final message must have `role: "assistant"` and is left open
+    /// (no `<|im_end|>` / `<|eot_id|>` / EOS appended) so generation continues
+    /// seamlessly from the resident KV prefix (`c-054`).
+    #[serde(default)]
+    pub(crate) continue_final_message: bool,
+
+    /// Optional grace budget (`0..=2048` tokens, default `0`) granted past
+    /// `max_tokens` ONLY when a time-slice quantum expires inside a critical
+    /// section (an active tool-call JSON block, `response_format` JSON schema,
+    /// or a split multi-byte UTF-8 character) so preemptive schedulers never
+    /// context-switch mid-JSON (`c-054`).
+    #[serde(default)]
+    pub(crate) critical_section_tokens: Option<u32>,
 }
 
 pub(crate) fn default_top_k() -> usize { 10 }
