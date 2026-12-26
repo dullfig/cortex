@@ -72,6 +72,9 @@ pub enum GgufError {
     #[error("tensor '{tensor}' has shape {actual:?}, expected {expected:?}")]
     DimensionMismatch { tensor: String, expected: Vec<usize>, actual: Vec<usize> },
 
+    #[error("failed to upload tensor '{tensor}' to GPU weights heap: {reason}")]
+    GpuUpload { tensor: String, reason: String },
+
     // Review #21: tokenizer metadata that does not describe the vocabulary
     // (mismatched array lengths, out-of-range ids, wrong element types).
     #[error("invalid tokenizer metadata: {field}: {message}")]
@@ -357,6 +360,18 @@ pub struct ModelConfig {
 /// models are well under 200 layers; the cap exists so a hostile value
 /// cannot size a `Vec::with_capacity` into an allocation abort.
 pub const MAX_LAYERS: u32 = 1024;
+/// Upper bound on `attention.head_count` / `attention.head_count_kv`.
+pub const MAX_HEADS: u32 = 4096;
+/// Upper bound on per-head dimension (`attention.key_length` or `embedding_length / head_count`).
+pub const MAX_HEAD_DIM: u32 = 4096;
+/// Upper bound on `embedding_length`.
+pub const MAX_EMBEDDING_DIM: u32 = 262_144;
+/// Upper bound on `feed_forward_length`.
+pub const MAX_INTERMEDIATE_SIZE: u32 = 1_048_576;
+/// Upper bound on `vocab_size`.
+pub const MAX_VOCAB_SIZE: u32 = 4_194_304;
+/// Upper bound on `context_length` / `rope.scaling.original_context_length`.
+pub const MAX_CONTEXT_LENGTH: u32 = 16_777_216;
 
 impl ModelConfig {
     /// Per-head dimension: explicit `attention.key_length` when present, else
@@ -373,11 +388,11 @@ impl ModelConfig {
         fn bad<T: std::fmt::Display>(key: &str, value: T, reason: &'static str) -> Result<()> {
             Err(GgufError::InvalidConfig { key: key.to_string(), value: value.to_string(), reason })
         }
-        if self.n_heads == 0 {
-            return bad("attention.head_count", self.n_heads, "must be >= 1");
+        if self.n_heads == 0 || self.n_heads > MAX_HEADS {
+            return bad("attention.head_count", self.n_heads, "must be in 1..=4096");
         }
-        if self.n_kv_heads == 0 {
-            return bad("attention.head_count_kv", self.n_kv_heads, "must be >= 1");
+        if self.n_kv_heads == 0 || self.n_kv_heads > MAX_HEADS {
+            return bad("attention.head_count_kv", self.n_kv_heads, "must be in 1..=4096");
         }
         if self.n_heads % self.n_kv_heads != 0 {
             return bad(
@@ -386,16 +401,16 @@ impl ModelConfig {
                 "head_count must be a multiple of head_count_kv",
             );
         }
-        if self.embedding_dim == 0 {
-            return bad("embedding_length", self.embedding_dim, "must be >= 1");
+        if self.embedding_dim == 0 || self.embedding_dim > MAX_EMBEDDING_DIM {
+            return bad("embedding_length", self.embedding_dim, "must be in 1..=262144");
         }
         let head_dim = match self.key_length {
             Some(kd) => {
-                if kd == 0 || kd % 4 != 0 {
+                if kd == 0 || kd > MAX_HEAD_DIM || kd % 4 != 0 {
                     return bad(
                         "attention.key_length",
                         kd,
-                        "must be a non-zero multiple of 4 (packed-f16 RoPE)",
+                        "must be a non-zero multiple of 4 up to 4096 (packed-f16 RoPE)",
                     );
                 }
                 kd
@@ -409,11 +424,11 @@ impl ModelConfig {
                     );
                 }
                 let hd = self.embedding_dim / self.n_heads;
-                if hd % 4 != 0 {
+                if hd > MAX_HEAD_DIM || hd % 4 != 0 {
                     return bad(
                         "embedding_length",
                         format!("{} (head_dim {hd})", self.embedding_dim),
-                        "head_dim must be a multiple of 4 (packed-f16 RoPE)",
+                        "head_dim must be a multiple of 4 up to 4096 (packed-f16 RoPE)",
                     );
                 }
                 hd
@@ -429,14 +444,14 @@ impl ModelConfig {
         if self.n_layers == 0 || self.n_layers > MAX_LAYERS {
             return bad("block_count", self.n_layers, "must be in 1..=1024");
         }
-        if self.intermediate_size == 0 || self.intermediate_size % 2 != 0 {
-            return bad("feed_forward_length", self.intermediate_size, "must be even and >= 1 (packed-f16 activations)");
+        if self.intermediate_size == 0 || self.intermediate_size > MAX_INTERMEDIATE_SIZE || self.intermediate_size % 2 != 0 {
+            return bad("feed_forward_length", self.intermediate_size, "must be even and in 2..=1048576 (packed-f16 activations)");
         }
-        if self.vocab_size == 0 {
-            return bad("vocab_size", self.vocab_size, "must be >= 1");
+        if self.vocab_size == 0 || self.vocab_size > MAX_VOCAB_SIZE {
+            return bad("vocab_size", self.vocab_size, "must be in 1..=4194304");
         }
-        if self.context_length == 0 {
-            return bad("context_length", self.context_length, "must be >= 1");
+        if self.context_length == 0 || self.context_length > MAX_CONTEXT_LENGTH {
+            return bad("context_length", self.context_length, "must be in 1..=16777216");
         }
         if let Some(n) = self.expert_count {
             if n == 0 || n > MAX_LAYERS {
@@ -461,8 +476,20 @@ impl ModelConfig {
             return bad("rope.freq_base", self.rope_theta, "must be > 1 with yarn scaling");
         }
         if let Some(orig) = self.rope_orig_context {
-            if orig == 0 {
-                return bad("rope.scaling.original_context_length", orig, "must be >= 1");
+            if orig == 0 || orig > MAX_CONTEXT_LENGTH {
+                return bad("rope.scaling.original_context_length", orig, "must be in 1..=16777216");
+            }
+        }
+        // Audit 2026-12-25 (claude #3): beta_fast / beta_slow <= 0 or
+        // non-finite silently made YaRN a no-op or degenerated its ramp.
+        if let Some(bf) = self.rope_yarn_beta_fast {
+            if !(bf.is_finite() && bf > 0.0) {
+                return bad("rope.scaling.yarn_beta_fast", bf, "must be finite and > 0");
+            }
+        }
+        if let Some(bs) = self.rope_yarn_beta_slow {
+            if !(bs.is_finite() && bs > 0.0) {
+                return bad("rope.scaling.yarn_beta_slow", bs, "must be finite and > 0");
             }
         }
         if !(self.rms_norm_eps.is_finite() && self.rms_norm_eps > 0.0) {
@@ -1668,6 +1695,20 @@ pub(crate) mod tests {
             ("rope.freq_base", Box::new(|c| c.rope_theta = f32::NAN)),
             ("rope.freq_base", Box::new(|c| { c.rope_scaling = Some("yarn".into()); c.rope_theta = 0.5 })),
             ("rope.freq_base", Box::new(|c| { c.rope_scaling = Some("yarn".into()); c.rope_theta = 1.0 })),
+            ("rope.scaling.yarn_beta_fast", Box::new(|c| c.rope_yarn_beta_fast = Some(0.0))),
+            ("rope.scaling.yarn_beta_fast", Box::new(|c| c.rope_yarn_beta_fast = Some(-1.0))),
+            ("rope.scaling.yarn_beta_fast", Box::new(|c| c.rope_yarn_beta_fast = Some(f32::NAN))),
+            ("rope.scaling.yarn_beta_slow", Box::new(|c| c.rope_yarn_beta_slow = Some(0.0))),
+            ("rope.scaling.yarn_beta_slow", Box::new(|c| c.rope_yarn_beta_slow = Some(f32::INFINITY))),
+            ("attention.head_count", Box::new(|c| c.n_heads = MAX_HEADS + 1)),
+            ("attention.head_count_kv", Box::new(|c| { c.n_heads = MAX_HEADS; c.n_kv_heads = MAX_HEADS + 1 })),
+            ("embedding_length", Box::new(|c| { c.key_length = Some(128); c.embedding_dim = MAX_EMBEDDING_DIM + 2 })),
+            ("attention.key_length", Box::new(|c| c.key_length = Some(MAX_HEAD_DIM + 4))),
+            ("embedding_length", Box::new(|c| { c.n_heads = 1; c.n_kv_heads = 1; c.embedding_dim = MAX_HEAD_DIM + 4 })),
+            ("feed_forward_length", Box::new(|c| c.intermediate_size = MAX_INTERMEDIATE_SIZE + 2)),
+            ("vocab_size", Box::new(|c| c.vocab_size = MAX_VOCAB_SIZE + 1)),
+            ("context_length", Box::new(|c| c.context_length = MAX_CONTEXT_LENGTH + 1)),
+            ("rope.scaling.original_context_length", Box::new(|c| c.rope_orig_context = Some(MAX_CONTEXT_LENGTH + 1))),
             ("attention.layer_norm_rms_epsilon", Box::new(|c| c.rms_norm_eps = -1.0)),
             ("attention.layer_norm_rms_epsilon", Box::new(|c| c.rms_norm_eps = f32::INFINITY)),
         ];

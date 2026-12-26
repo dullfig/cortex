@@ -47,6 +47,16 @@ pub struct GpuFloatLinear {
 impl GpuFloatLinear {
     /// Upload an f32 weight tensor to the GPU as f16-packed, resident for the layer's life.
     pub fn from_float_tensor(gpu: Arc<GpuDevice>, tensor: FloatTensor) -> Self {
+        Self::try_from_float_tensor(gpu, tensor)
+            .expect("weights_heap capacity for GpuFloatLinear weights")
+    }
+
+    /// Fallible [`Self::from_float_tensor`]: returns `Err` when `weights_heap`
+    /// has no room instead of panicking at load (audit 2026-12-25).
+    pub fn try_from_float_tensor(
+        gpu: Arc<GpuDevice>,
+        tensor: FloatTensor,
+    ) -> Result<Self, ::vram_heap::Error> {
         assert_eq!(tensor.shape().len(), 2, "expected 2D tensor");
         let rows = tensor.shape()[0];
         let cols = tensor.shape()[1];
@@ -62,10 +72,10 @@ impl GpuFloatLinear {
             bytes.len() as u64,
             ::vram_heap::STORAGE_BUFFER_OFFSET_ALIGNMENT_NVIDIA,
             "gpu_floatlinear.weights",
-        ).expect("weights_heap capacity for GpuFloatLinear weights");
+        )?;
         weight_buf.write(&gpu.queue, bytes);
 
-        Self { gpu, weight_buf, format: GpuWeightFormat::F16, rows, cols }
+        Ok(Self { gpu, weight_buf, format: GpuWeightFormat::F16, rows, cols })
     }
 
     /// Upload weights already packed for the GPU (`ops::gpu_quant::pack`),
@@ -75,14 +85,24 @@ impl GpuFloatLinear {
     /// # Panics
     /// When `weights_heap` has no room (same as `from_float_tensor`).
     pub fn from_packed(gpu: Arc<GpuDevice>, packed: PackedWeights) -> Self {
+        Self::try_from_packed(gpu, packed)
+            .expect("weights_heap capacity for GpuFloatLinear packed weights")
+    }
+
+    /// Fallible [`Self::from_packed`]: returns `Err` when `weights_heap` has
+    /// no room instead of panicking at load (audit 2026-12-25).
+    pub fn try_from_packed(
+        gpu: Arc<GpuDevice>,
+        packed: PackedWeights,
+    ) -> Result<Self, ::vram_heap::Error> {
         let bytes: &[u8] = bytemuck::cast_slice(&packed.words);
         let weight_buf = gpu.allocate_weight_static(
             bytes.len() as u64,
             ::vram_heap::STORAGE_BUFFER_OFFSET_ALIGNMENT_NVIDIA,
             "gpu_floatlinear.weights.packed",
-        ).expect("weights_heap capacity for GpuFloatLinear packed weights");
+        )?;
         weight_buf.write(&gpu.queue, bytes);
-        Self { gpu, weight_buf, format: packed.format.into(), rows: packed.rows, cols: packed.cols }
+        Ok(Self { gpu, weight_buf, format: packed.format.into(), rows: packed.rows, cols: packed.cols })
     }
 
     /// The weight storage format.

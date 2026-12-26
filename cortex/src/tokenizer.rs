@@ -1186,14 +1186,65 @@ fn qwen2_pre_tokenize(text: &str) -> Vec<String> {
 /// `|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*`
 /// `|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 fn tekken_pre_tokenize(text: &str) -> Vec<String> {
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
     let is_nl = |c: char| c == '\r' || c == '\n';
-    let is_letter = |c: char| c.is_alphabetic();
-    let is_number = |c: char| c.is_numeric();
-    // Upper/title/caseless letter (`\p{Lu}\p{Lt}\p{Lm}\p{Lo}`) vs lower/caseless (`\p{Ll}\p{Lm}\p{Lo}`).
-    let is_upper_side = |c: char| c.is_alphabetic() && !c.is_lowercase();
-    let is_lower_side = |c: char| c.is_alphabetic() && !c.is_uppercase();
+    let is_letter = |c: char| {
+        matches!(
+            c.general_category(),
+            GeneralCategory::UppercaseLetter
+                | GeneralCategory::LowercaseLetter
+                | GeneralCategory::TitlecaseLetter
+                | GeneralCategory::ModifierLetter
+                | GeneralCategory::OtherLetter
+        )
+    };
+    let is_mark = |c: char| {
+        matches!(
+            c.general_category(),
+            GeneralCategory::NonspacingMark
+                | GeneralCategory::SpacingMark
+                | GeneralCategory::EnclosingMark
+        )
+    };
+    let is_word = |c: char| is_letter(c) || is_mark(c);
+    let is_number = |c: char| {
+        matches!(
+            c.general_category(),
+            GeneralCategory::DecimalNumber
+                | GeneralCategory::LetterNumber
+                | GeneralCategory::OtherNumber
+        )
+    };
+    // Audit 2026-12-25 (claude #16): Tekken's word classes include `\p{M}`
+    // (combining marks) on both sides alongside `\p{Lm}\p{Lo}`:
+    // upper side = `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`,
+    // lower side = `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`.
+    let is_upper_side = |c: char| {
+        matches!(
+            c.general_category(),
+            GeneralCategory::UppercaseLetter
+                | GeneralCategory::TitlecaseLetter
+                | GeneralCategory::ModifierLetter
+                | GeneralCategory::OtherLetter
+                | GeneralCategory::NonspacingMark
+                | GeneralCategory::SpacingMark
+                | GeneralCategory::EnclosingMark
+        )
+    };
+    let is_lower_side = |c: char| {
+        matches!(
+            c.general_category(),
+            GeneralCategory::LowercaseLetter
+                | GeneralCategory::ModifierLetter
+                | GeneralCategory::OtherLetter
+                | GeneralCategory::NonspacingMark
+                | GeneralCategory::SpacingMark
+                | GeneralCategory::EnclosingMark
+        )
+    };
     let mut result = Vec::new();
     let mut i = 0;
 
@@ -1205,37 +1256,43 @@ fn tekken_pre_tokenize(text: &str) -> Vec<String> {
 
         // Alternatives 1 & 2: optional non-[\r\n\p{L}\p{N}] prefix followed by
         // either `[upper]*[lower]+` or `[upper]+[lower]*` (CamelCase splitting).
-        let letter_start = if is_letter(c) {
+        let word_start = if is_word(c) {
             Some(i)
-        } else if !is_nl(c) && !is_number(c) && i + 1 < n && is_letter(chars[i + 1]) {
+        } else if !is_nl(c) && !is_letter(c) && !is_number(c) && i + 1 < n && is_word(chars[i + 1]) {
             Some(i + 1)
         } else {
             None
         };
-        if let Some(ls) = letter_start {
-            // Alt 1: `[upper_side]* [lower_side]+`
-            // Backtrack greedy upper_side if needed to match at least one lower_side.
-            let mut u_end = ls;
-            while u_end < n && is_upper_side(chars[u_end]) {
-                u_end += 1;
+        if let Some(ls) = word_start {
+            let mut u_run_end = ls;
+            while u_run_end < n && is_upper_side(chars[u_run_end]) {
+                u_run_end += 1;
             }
-            if u_end < n && is_lower_side(chars[u_end]) {
-                let mut l_end = u_end;
+            // Alt 1: `[upper_side]* [lower_side]+`. Try greedy `u_run_end`
+            // first, then backtrack `u_end` down to `ls` so characters in
+            // `\p{Lm}|\p{Lo}|\p{M}` can satisfy `[lower_side]+`.
+            let mut matched_end = None;
+            for bt in (ls..=u_run_end).rev() {
+                if bt < n && is_lower_side(chars[bt]) {
+                    let mut l_end = bt + 1;
+                    while l_end < n && is_lower_side(chars[l_end]) {
+                        l_end += 1;
+                    }
+                    matched_end = Some(l_end);
+                    break;
+                }
+            }
+            // Alt 2: `[upper_side]+ [lower_side]*` (all-uppercase run).
+            if matched_end.is_none() && u_run_end > ls {
+                let mut l_end = u_run_end;
                 while l_end < n && is_lower_side(chars[l_end]) {
                     l_end += 1;
                 }
-                take(&mut result, i, l_end);
-                i = l_end;
-                continue;
+                matched_end = Some(l_end);
             }
-            // Alt 2: `[upper_side]+ [lower_side]*` (all-uppercase run or caseless)
-            if u_end > ls {
-                let mut l_end = u_end;
-                while l_end < n && is_lower_side(chars[l_end]) {
-                    l_end += 1;
-                }
-                take(&mut result, i, l_end);
-                i = l_end;
+            if let Some(end) = matched_end {
+                take(&mut result, i, end);
+                i = end;
                 continue;
             }
         }
@@ -2506,6 +2563,11 @@ mod tests {
         assert_eq!(tekken_pre_tokenize("CamelCase"), vec!["Camel", "Case"]);
         assert_eq!(tekken_pre_tokenize("PO-1234"), vec!["PO", "-", "1", "2", "3", "4"]);
         assert_eq!(tekken_pre_tokenize("hello  world"), vec!["hello", " ", " world"]);
+        // Audit 2026-12-25 (claude #16): combining marks (`\p{M}`) stay attached
+        // to words in NFD Latin and Indic scripts rather than splitting words.
+        assert_eq!(tekken_pre_tokenize("cafe\u{0301} Re\u{0301}sume\u{0301}"), vec!["cafe\u{0301}", " Re\u{0301}sume\u{0301}"]);
+        assert_eq!(tekken_pre_tokenize("CAFE\u{0301}"), vec!["CAFE\u{0301}"]);
+        assert_eq!(tekken_pre_tokenize("नमस्ते दुनिया"), vec!["नमस्ते", " दुनिया"]);
         let sample = "Rev B: 42 pcs @ $19.95/ea\nLine 2";
         assert_eq!(tekken_pre_tokenize(sample).concat(), sample);
     }

@@ -175,11 +175,12 @@ impl CortexLocal {
         #[cfg(feature = "gpu")]
         let backend = match loaded.gpu {
             Some(gpu) => {
-                let engine = cortex::layers::gpu_engine::GpuEngine::with_max_seq(
+                let engine = cortex::layers::gpu_engine::GpuEngine::try_with_max_seq(
                     loaded.model,
                     gpu,
                     max_seq_len,
-                );
+                )
+                .map_err(|e| LocalError::Load(format!("GPU engine init failed: {e}")))?;
                 info!(
                     model = %model_name,
                     max_seq_len,
@@ -222,6 +223,9 @@ impl CortexLocal {
     /// This is the equivalent of `POST /v1/chat/completions` but in-process.
     pub fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, LocalError> {
         use cortex::structured::{response_format, Guide, TokenIndex};
+        if req.messages.is_empty() {
+            return Err(LocalError::InvalidRequest("messages must not be empty".into()));
+        }
         let structured = response_format::parse(req.response_format.as_ref()).map_err(LocalError::InvalidRequest)?;
         if structured.is_some() && req.tools.is_some() {
             return Err(LocalError::InvalidRequest("response_format with tools is not supported (v1)".into()));

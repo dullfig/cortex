@@ -120,9 +120,6 @@ struct GpuBlock {
     v_bias_buf: Option<::vram_heap::VramAllocation>,
 }
 
-/// Per-block scratch buffers reused across all dispatches inside a single
-/// `forward_block_gpu` call. Caller allocates once per forward pass and
-/// reuses across blocks (since dimensions are constant).
 /// Output of `forward_full_gpu_with_hidden_capture`. Read-side hook
 /// surface for cortex shims (`project_cortex_v1_shim_api.md`):
 ///
@@ -498,20 +495,38 @@ impl GpuEngine {
         Self::with_max_seq(cpu, gpu, 4096)
     }
 
+    /// Fallible [`Self::from_cpu_model`].
+    pub fn try_from_cpu_model(
+        cpu: TransformerModel,
+        gpu: Arc<GpuDevice>,
+    ) -> Result<Self, ::vram_heap::Error> {
+        Self::try_with_max_seq(cpu, gpu, 4096)
+    }
+
     /// Wrap a CPU `TransformerModel` with a shared GPU context, sizing the
     /// RoPE cos/sin lookup tables to `max_seq` positions.
     pub fn with_max_seq(cpu: TransformerModel, gpu: Arc<GpuDevice>, max_seq: usize) -> Self {
+        Self::try_with_max_seq(cpu, gpu, max_seq)
+            .expect("weights_heap capacity for GpuEngine static weights")
+    }
+
+    /// Fallible [`Self::with_max_seq`]: returns `Err` when `weights_heap`
+    /// lacks capacity for norms, biases, RoPE tables or a packed LM head
+    /// instead of panicking at load (audit 2026-12-25).
+    pub fn try_with_max_seq(
+        cpu: TransformerModel,
+        gpu: Arc<GpuDevice>,
+        max_seq: usize,
+    ) -> Result<Self, ::vram_heap::Error> {
         // Phase G: all static weight buffers (final norm + per-block norms +
         // optional biases + RoPE + LM head) allocate from gpu.weights_heap
         // via allocate_static. Heap drop at process exit emits no leak
         // warning. Helper closures wrap the alloc + write pattern.
         let align = ::vram_heap::STORAGE_BUFFER_OFFSET_ALIGNMENT_NVIDIA;
-        let upload_static = |bytes: &[u8], label: &str| -> ::vram_heap::VramAllocation {
-            let alloc = gpu.allocate_weight_static(
-                bytes.len() as u64, align, label,
-            ).expect("weights_heap capacity");
+        let upload_static = |bytes: &[u8], label: &str| -> Result<::vram_heap::VramAllocation, ::vram_heap::Error> {
+            let alloc = gpu.allocate_weight_static(bytes.len() as u64, align, label)?;
             alloc.write(&gpu.queue, bytes);
-            alloc
+            Ok(alloc)
         };
 
         let embed_dim = cpu.embed_dim();
@@ -525,46 +540,47 @@ impl GpuEngine {
         let final_norm_weight_buf = upload_static(
             bytemuck::cast_slice(final_norm.weight()),
             "gpu_engine.final_norm.weight",
-        );
+        )?;
         let final_norm_eps = final_norm.eps();
 
         // Per-block norms + optional Q/K/V biases (Qwen2)
-        let blocks_gpu: Vec<GpuBlock> = cpu.blocks().iter().enumerate().map(|(i, blk)| {
+        let mut blocks_gpu: Vec<GpuBlock> = Vec::with_capacity(cpu.blocks().len());
+        for (i, blk) in cpu.blocks().iter().enumerate() {
             let an = blk.attn_norm();
             let fn_ = blk.ffn_norm();
             let attn = blk.attention();
             assert_eq!(an.dim(), embed_dim, "block {i} attn_norm length must match embed_dim");
             assert_eq!(fn_.dim(), embed_dim, "block {i} ffn_norm length must match embed_dim");
-            GpuBlock {
+            blocks_gpu.push(GpuBlock {
                 attn_norm_weight_buf: upload_static(
                     bytemuck::cast_slice(an.weight()),
                     &format!("gpu_engine.block{i}.attn_norm.weight"),
-                ),
+                )?,
                 attn_norm_eps: an.eps(),
                 ffn_norm_weight_buf: upload_static(
                     bytemuck::cast_slice(fn_.weight()),
                     &format!("gpu_engine.block{i}.ffn_norm.weight"),
-                ),
+                )?,
                 ffn_norm_eps: fn_.eps(),
-                q_bias_buf: attn.q_bias().map(|b| upload_static(
-                    bytemuck::cast_slice(b),
-                    &format!("gpu_engine.block{i}.q_bias"),
-                )),
-                k_bias_buf: attn.k_bias().map(|b| upload_static(
-                    bytemuck::cast_slice(b),
-                    &format!("gpu_engine.block{i}.k_bias"),
-                )),
-                v_bias_buf: attn.v_bias().map(|b| upload_static(
-                    bytemuck::cast_slice(b),
-                    &format!("gpu_engine.block{i}.v_bias"),
-                )),
-            }
-        }).collect();
+                q_bias_buf: attn
+                    .q_bias()
+                    .map(|b| upload_static(bytemuck::cast_slice(b), &format!("gpu_engine.block{i}.q_bias")))
+                    .transpose()?,
+                k_bias_buf: attn
+                    .k_bias()
+                    .map(|b| upload_static(bytemuck::cast_slice(b), &format!("gpu_engine.block{i}.k_bias")))
+                    .transpose()?,
+                v_bias_buf: attn
+                    .v_bias()
+                    .map(|b| upload_static(bytemuck::cast_slice(b), &format!("gpu_engine.block{i}.v_bias")))
+                    .transpose()?,
+            });
+        }
 
         // RoPE tables. All blocks share one rope (same base + head_dim).
         let attn0 = cpu.blocks()[0].attention();
         let (rope_cos_buf, rope_sin_buf) =
-            Self::build_rope_tables(&gpu, attn0.rope().inv_freq(), max_seq);
+            Self::try_build_rope_tables(&gpu, attn0.rope().inv_freq(), max_seq)?;
 
         // Timestamp infrastructure — only allocated if the device
         // supports the required features. Capacity 64 covers
@@ -642,7 +658,7 @@ impl GpuEngine {
                     let buf = upload_static(
                         bytemuck::cast_slice(&packed),
                         "gpu_engine.lm_head.float",
-                    );
+                    )?;
                     Some(LmHead {
                         weight_buf: LmHeadWeights::Owned(buf),
                         format: crate::ops::gpu_quant::GpuWeightFormat::F16,
@@ -655,7 +671,7 @@ impl GpuEngine {
                     let buf = upload_static(
                         bytemuck::cast_slice(&packed),
                         "gpu_engine.lm_head.tied",
-                    );
+                    )?;
                     Some(LmHead {
                         weight_buf: LmHeadWeights::Owned(buf),
                         format: crate::ops::gpu_quant::GpuWeightFormat::F16,
@@ -670,7 +686,7 @@ impl GpuEngine {
 
         let env = EngineEnvFlags::from_env();
 
-        Self {
+        Ok(Self {
             cpu,
             gpu,
             final_norm_weight_buf,
@@ -685,7 +701,7 @@ impl GpuEngine {
             lm_head,
             env,
             decode_cache: std::sync::OnceLock::new(),
-        }
+        })
     }
 
     /// Storage format of the GPU-resident LM head, or `None` if unavailable.
@@ -745,6 +761,16 @@ impl GpuEngine {
         inv_freq: &[f32],
         max_seq: usize,
     ) -> (::vram_heap::VramAllocation, ::vram_heap::VramAllocation) {
+        Self::try_build_rope_tables(gpu, inv_freq, max_seq)
+            .expect("weights_heap capacity for RoPE cos/sin")
+    }
+
+    /// Fallible [`Self::build_rope_tables`].
+    pub fn try_build_rope_tables(
+        gpu: &GpuDevice,
+        inv_freq: &[f32],
+        max_seq: usize,
+    ) -> Result<(::vram_heap::VramAllocation, ::vram_heap::VramAllocation), ::vram_heap::Error> {
         let half_dim = inv_freq.len();
         let mut cos = Vec::with_capacity(max_seq * half_dim);
         let mut sin = Vec::with_capacity(max_seq * half_dim);
@@ -762,13 +788,13 @@ impl GpuEngine {
         let sin_bytes = bytemuck::cast_slice(&sin);
         let cos_buf = gpu.allocate_weight_static(
             cos_bytes.len() as u64, align, "gpu_engine.rope.cos",
-        ).expect("weights_heap capacity for RoPE cos");
+        )?;
         cos_buf.write(&gpu.queue, cos_bytes);
         let sin_buf = gpu.allocate_weight_static(
             sin_bytes.len() as u64, align, "gpu_engine.rope.sin",
-        ).expect("weights_heap capacity for RoPE sin");
+        )?;
         sin_buf.write(&gpu.queue, sin_bytes);
-        (cos_buf, sin_buf)
+        Ok((cos_buf, sin_buf))
     }
 
     /// Borrow the underlying CPU model (for delegation in tests / debug).

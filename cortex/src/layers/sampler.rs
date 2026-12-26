@@ -145,7 +145,9 @@ impl Sampler {
         };
         let top = &candidates[..k];
 
-        // Greedy or non-finite safety fallback (pick highest finite candidate).
+        // Greedy or non-finite safety fallback (pick highest finite candidate,
+        // falling back to NaN-safe ordering if no candidate is finite; audit
+        // 2026-12-25, claude #10).
         if greedy_temperature(self.config.temperature)
             || k == 1
             || top.iter().any(|(_, v)| v.is_nan() || *v == f32::INFINITY)
@@ -154,7 +156,12 @@ impl Sampler {
             let best = top
                 .iter()
                 .copied()
+                .filter(|(_, v)| v.is_finite())
                 .max_by(|a, b| a.1.total_cmp(&b.1))
+                .or_else(|| {
+                    let key = |v: f32| if v.is_nan() { f32::NEG_INFINITY } else { v };
+                    top.iter().copied().max_by(|a, b| key(a.1).total_cmp(&key(b.1)))
+                })
                 .map(|(id, _)| id)
                 .unwrap_or(top[0].0);
             self.record_token(best);
@@ -798,5 +805,24 @@ mod tests {
         let mut s = Sampler::new(SamplerConfig::greedy(), 1);
         assert_eq!(s.sample(&logits), 0);
         assert_eq!(s.sample(&logits), 0);
+    }
+
+    // Audit 2026-12-25 (claude #10): NaN / +inf in top-k candidates must not
+    // beat finite candidates via `f32::total_cmp`.
+    #[test]
+    fn top_k_candidates_fallback_picks_highest_finite() {
+        let mut s = Sampler::new(SamplerConfig::top_k(5, 0.8), 1);
+        let cands = [
+            (10u32, f32::NAN),
+            (11, f32::INFINITY),
+            (12, 2.5),
+            (13, 4.0),
+            (14, f32::NEG_INFINITY),
+        ];
+        assert_eq!(s.sample_top_k_candidates(&cands), 13);
+
+        // If nothing is finite, NaN still cannot beat -inf.
+        let all_non_finite = [(20u32, f32::NAN), (21, f32::NEG_INFINITY)];
+        assert_eq!(s.sample_top_k_candidates(&all_non_finite), 21);
     }
 }
