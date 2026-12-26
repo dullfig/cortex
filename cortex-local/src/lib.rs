@@ -40,6 +40,10 @@ pub struct ChatRequest {
     /// semantics as cortex-server's `response_format`.
     #[serde(default)]
     pub response_format: Option<serde_json::Value>,
+    /// When `true`, the final message must have `role == "assistant"` and is
+    /// left open without an end-of-turn token so generation continues directly.
+    #[serde(default)]
+    pub continue_final_message: bool,
 }
 
 /// Below this share of the model's own probability on allowed tokens, a
@@ -226,6 +230,13 @@ impl CortexLocal {
         if req.messages.is_empty() {
             return Err(LocalError::InvalidRequest("messages must not be empty".into()));
         }
+        if req.continue_final_message
+            && req.messages.last().map(|m| m.role.as_str()) != Some("assistant")
+        {
+            return Err(LocalError::InvalidRequest(
+                "continue_final_message=true requires the last message to have role 'assistant'".into(),
+            ));
+        }
         let structured = response_format::parse(req.response_format.as_ref()).map_err(LocalError::InvalidRequest)?;
         let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
         if structured.is_some() && has_tools {
@@ -248,9 +259,10 @@ impl CortexLocal {
                 ),
             }
         }
-        let prompt_tokens = self.apply_chat_template(
+        let prompt_tokens = self.apply_chat_template_with_options(
             &messages,
             req.tools.as_deref(),
+            req.continue_final_message,
         );
         let prompt_len = prompt_tokens.len() as u32;
 
@@ -382,6 +394,7 @@ impl CortexLocal {
             temperature,
             tools: Some(tools),
             response_format: None,
+            continue_final_message: false,
         })
     }
 
@@ -492,10 +505,11 @@ impl CortexLocal {
         Ok(out)
     }
 
-    fn apply_chat_template(
+    fn apply_chat_template_with_options(
         &self,
         messages: &[ChatMessage],
         tools: Option<&[Tool]>,
+        continue_final_message: bool,
     ) -> Vec<u32> {
         // Mirrors cortex-cloud: the format (ChatML, Llama 3, ...) is detected
         // from the tokenizer, and `cortex::ChatFormat::encode` keeps review
@@ -540,7 +554,7 @@ impl CortexLocal {
             .iter()
             .map(|(role, content)| cortex::Turn { role, content })
             .collect();
-        cortex::ChatFormat::detect(tk).encode(tk, &turns)
+        cortex::ChatFormat::detect(tk).encode_with_options(tk, &turns, continue_final_message)
     }
 
     fn build_response_message(
@@ -731,6 +745,7 @@ mod tests {
             temperature: 0.0,
             tools: None,
             response_format,
+            continue_final_message: false,
         }
     }
 

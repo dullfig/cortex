@@ -112,6 +112,32 @@ impl ChatFormat {
     /// turn for the model to complete. Adds BOS when the tokenizer asks
     /// for it.
     pub fn encode(&self, tokenizer: &Tokenizer, turns: &[Turn<'_>]) -> Vec<u32> {
+        self.encode_with_options(tokenizer, turns, false)
+    }
+
+    /// Encodes `turns` into prompt tokens. When `continue_final_message` is
+    /// `true` and the last turn has `role == "assistant"`, omits the closing
+    /// end-of-turn marker (`<|im_end|>`, `<|eot_id|>`, `</s>`) and does not
+    /// open a second assistant header — producing the exact prefix tokens of
+    /// `encode(&turns[..turns.len() - 1])` followed by the literal encoding of
+    /// the partial assistant text so preempted generations resume seamlessly
+    /// from their warm KV prefix.
+    pub fn encode_with_options(
+        &self,
+        tokenizer: &Tokenizer,
+        turns: &[Turn<'_>],
+        continue_final_message: bool,
+    ) -> Vec<u32> {
+        if continue_final_message {
+            if let Some((last, prefix_turns)) = turns.split_last() {
+                if last.role == "assistant" {
+                    let mut tokens = self.encode_with_options(tokenizer, prefix_turns, false);
+                    tokens.extend(tokenizer.encode_literal(last.content));
+                    return tokens;
+                }
+            }
+        }
+
         let mut tokens: Vec<u32> = tokenizer.encode("", tokenizer.add_bos_default());
         let special = |t: &mut Vec<u32>, s: &str| t.extend(tokenizer.encode(s, false));
         let literal = |t: &mut Vec<u32>, s: &str| t.extend(tokenizer.encode_literal(s));
@@ -459,5 +485,37 @@ mod tests {
         assert_eq!(count(&toks, esp), 0);
         assert_eq!(count(&toks, inst), 1);
         assert_eq!(count(&toks, einst), 1);
+    }
+
+    #[test]
+    fn continue_final_message_omits_turn_end_and_matches_open_assistant_prefix() {
+        let base_turns = [
+            Turn { role: "system", content: "You are concise." },
+            Turn { role: "user", content: "Explain preemption." },
+        ];
+        let partial = "Preemptive scheduling slices ";
+        let resumed_turns = [
+            base_turns[0],
+            base_turns[1],
+            Turn { role: "assistant", content: partial },
+        ];
+
+        // ChatML
+        let chatml_tok = fixture(false);
+        let p1 = ChatFormat::ChatMl.encode(&chatml_tok, &base_turns);
+        let p2 = ChatFormat::ChatMl.encode_with_options(&chatml_tok, &resumed_turns, true);
+        assert!(p2.starts_with(&p1), "ChatML continuation must preserve exact prompt prefix");
+        assert_eq!(&p2[p1.len()..], chatml_tok.encode_literal(partial).as_slice());
+        // Only 2 <|im_end|> tokens (system + user), never a 3rd closing the assistant turn.
+        assert_eq!(count(&p2, id(&chatml_tok, "<|im_end|>")), 2);
+        assert_eq!(count(&p2, id(&chatml_tok, "<|im_start|>")), 3);
+
+        // Llama 3 (trailing space on `partial` must NOT be trimmed!)
+        let llama_tok = fixture(true);
+        let l1 = ChatFormat::Llama3.encode(&llama_tok, &base_turns);
+        let l2 = ChatFormat::Llama3.encode_with_options(&llama_tok, &resumed_turns, true);
+        assert!(l2.starts_with(&l1), "Llama3 continuation must preserve exact prompt prefix");
+        assert_eq!(&l2[l1.len()..], llama_tok.encode_literal(partial).as_slice());
+        assert_eq!(count(&l2, id(&llama_tok, "<|eot_id|>")), 2);
     }
 }
