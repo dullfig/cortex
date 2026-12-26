@@ -23,7 +23,10 @@ pub struct SamplerConfig {
     /// this value (if > 1.0). 1.0 = disabled. Typical: 1.1–1.3.
     pub repetition_penalty: f32,
     /// Number of recent tokens to consider for repetition penalty.
-    /// 0 = disabled (no penalty window).
+    /// 0 = disabled (no penalty window). Defaults to
+    /// [`DEFAULT_REPETITION_WINDOW`]: it used to default to 0, which made
+    /// every caller's `repetition_penalty` a silent no-op (audit
+    /// 2026-12-25).
     pub repetition_window: usize,
 }
 
@@ -34,10 +37,14 @@ impl Default for SamplerConfig {
             top_k: 0,
             top_p: 1.0,
             repetition_penalty: 1.0,
-            repetition_window: 0,
+            repetition_window: DEFAULT_REPETITION_WINDOW,
         }
     }
 }
+
+/// Recent generated tokens the repetition penalty looks at by default
+/// (llama.cpp's `repeat_last_n` default).
+pub const DEFAULT_REPETITION_WINDOW: usize = 64;
 
 impl SamplerConfig {
     /// Greedy (argmax) sampling.
@@ -274,12 +281,18 @@ impl Sampler {
             candidates = positive;
         }
 
-        // 5. Apply top-p (nucleus) filter
+        // 5. Apply top-p (nucleus) filter over the top-k candidates'
+        // renormalized mass (HF / llama.cpp order, and what the GPU top-k
+        // path does). It used to use the full-vocab mass, so the same
+        // request kept more candidates here than on the GPU (audit
+        // 2026-12-25, #2).
         if self.config.top_p < 1.0 {
+            let kept: f32 = indices[..candidates].iter().map(|&i| probs[i]).sum();
+            let threshold = self.config.top_p * kept;
             let mut cumulative = 0.0f32;
             for i in 0..candidates {
                 cumulative += probs[indices[i]];
-                if cumulative >= self.config.top_p {
+                if cumulative >= threshold {
                     candidates = i + 1;
                     break;
                 }
@@ -750,5 +763,40 @@ mod tests {
             if tok == 2 { saw_2 = true; }
         }
         assert!(saw_1 && saw_2, "sample_with_prob should remain stochastic under -inf mask");
+    }
+
+    // Audit 2026-12-25 (#2): top_p over the top-k candidates' renormalized
+    // mass, on the CPU path as on the GPU top-k path. Probabilities
+    // 0.4 / 0.3 / 0.3 with top_k=2, top_p=0.5: renormalized, token 0 alone
+    // holds 0.57 >= 0.5, so only token 0 may be picked. (Over the full-vocab
+    // mass it held 0.4 < 0.5 and token 1 was kept too.)
+    #[test]
+    fn top_p_uses_top_k_renormalized_mass_on_cpu_and_gpu_paths() {
+        let logits = [0.4f32.ln(), 0.3f32.ln(), 0.3f32.ln()];
+        let config = SamplerConfig { temperature: 1.0, top_k: 2, top_p: 0.5, ..Default::default() };
+        let mut cpu = Sampler::new(config.clone(), 7);
+        let mut gpu = Sampler::new(config, 7);
+        let candidates = [(0u32, logits[0]), (1, logits[1])];
+        for _ in 0..200 {
+            assert_eq!(cpu.sample(&logits), 0);
+            assert_eq!(gpu.sample_top_k_candidates(&candidates), 0);
+        }
+    }
+
+    // Audit 2026-12-25: repetition_window defaulted to 0, so a penalty set
+    // through any preset or `..Default::default()` never applied.
+    #[test]
+    fn repetition_penalty_applies_with_default_config() {
+        let config = SamplerConfig { repetition_penalty: 2.0, ..SamplerConfig::greedy() };
+        let mut s = Sampler::new(config, 1);
+        let logits = [3.0f32, 2.0, 0.0];
+        assert_eq!(s.sample(&logits), 0);
+        // Token 0 is penalized to 1.5, below token 1's 2.0.
+        assert_eq!(s.sample(&logits), 1);
+
+        // No penalty: greedy keeps picking token 0.
+        let mut s = Sampler::new(SamplerConfig::greedy(), 1);
+        assert_eq!(s.sample(&logits), 0);
+        assert_eq!(s.sample(&logits), 0);
     }
 }
