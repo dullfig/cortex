@@ -2466,6 +2466,14 @@ async fn chat_completions_inner(
                 forward_chunked_into_cache(&state.engine, &all_tokens, &mut composed_cache, |_, _, _, _| {});
             })?;
 
+            // Like the single-shard path (review #1): bound generation by the
+            // room the composed shards leave, so a reply that fills the
+            // window reports finish_reason "length", not "stop" (audit
+            // 2026-12-25). The prompt fits: checked just above.
+            let room = state.max_seq_len - all_tokens.len();
+            let max_tokens = max_tokens.min(room - prompt_tokens.len());
+            effective_max_tokens = max_tokens;
+
             // Now generate with the composed cache
             let generated = guarded_block(|| {
                 generate_with_cache(
@@ -2800,7 +2808,7 @@ pub(crate) async fn chat_completions_stream(
                         state_for_gen.metrics.record_timeout();
                         let _ = rt_handle.block_on(tokio::time::timeout(
                             std::time::Duration::from_millis(100),
-                            tx.send(StreamMessage::Error("request timeout_ms elapsed during prefill".into())),
+                            tx.send(StreamMessage::Timeout("the request's timeout_ms passed during prefill; generation was stopped".into())),
                         ));
                     }
                     if !allow_prefix {
@@ -2969,7 +2977,7 @@ pub(crate) async fn chat_completions_stream(
                         state_for_gen.metrics.record_tokens(0, generated.len() as u64);
                         let _ = rt_handle.block_on(tokio::time::timeout(
                             std::time::Duration::from_millis(100),
-                            tx.send(StreamMessage::Error("request timeout_ms elapsed".into())),
+                            tx.send(StreamMessage::Timeout("the request's timeout_ms passed; generation was stopped".into())),
                         ));
                         tracing::info!(generated = generated.len(), "stream timed out");
                         return;
@@ -3124,6 +3132,11 @@ pub(crate) enum StreamMessage {
     /// error event; the last message of the stream, with no `[DONE]` after
     /// it.
     Error(String),
+    /// The request's `timeout_ms` passed mid-stream: a `request_timeout`
+    /// error event (the same type as the non-streaming 504), last on the
+    /// stream, no `[DONE]`. It used to go out as `internal_generation_error`
+    /// (audit 2026-12-25).
+    Timeout(String),
 }
 
 /// Review #24: the wire payloads one [`StreamMessage`] becomes. Pure so the
@@ -3155,6 +3168,13 @@ pub(crate) fn stream_message_payloads(
             "error": {
                 "type": "internal_generation_error",
                 "message": format!("generation failed: {message}"),
+            }
+        })
+        .to_string()],
+        StreamMessage::Timeout(message) => vec![serde_json::json!({
+            "error": {
+                "type": "request_timeout",
+                "message": message,
             }
         })
         .to_string()],
@@ -3455,6 +3475,10 @@ mod tests {
         assert!(e[0].contains("\"internal_generation_error\""));
         assert!(e[0].contains("boom"));
         assert!(!e.iter().any(|p| p == "[DONE]"));
+        let t = done(StreamMessage::Timeout("late".into()));
+        assert_eq!(t.len(), 1, "a timeout is the last event: no [DONE]");
+        assert!(t[0].contains("\"request_timeout\""), "{}", t[0]);
+        assert!(!t[0].contains("internal_generation_error"));
     }
 
     /// The structured-output report rides on the finish chunk, which keeps
