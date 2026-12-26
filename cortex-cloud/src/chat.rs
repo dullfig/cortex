@@ -624,6 +624,44 @@ pub(crate) fn input_byte_cap(max_seq_len: usize) -> usize {
 }
 
 /// Review #10: the 400 for text over [`input_byte_cap`].
+/// Bytes of request text that reach the prompt or the guide: every message's
+/// role, content, tool calls and tool-call id, plus the tool definitions and
+/// `response_format`. Audit 2026-12-25 (#1): only role and content were
+/// counted, so tools could carry the whole body past the cap.
+pub(crate) fn request_text_bytes(req: &ChatRequest) -> usize {
+    let messages: usize = req
+        .messages
+        .iter()
+        .map(|m| {
+            m.role.len()
+                + m.content.as_deref().map_or(0, str::len)
+                + m.tool_call_id.as_deref().map_or(0, str::len)
+                + m.tool_calls.as_ref().map_or(0, |c| json_len(c))
+        })
+        .sum();
+    messages
+        .saturating_add(req.tools.as_ref().map_or(0, |t| json_len(t)))
+        .saturating_add(req.response_format.as_ref().map_or(0, |r| json_len(r)))
+}
+
+/// Serialized JSON length of `v`, counted without building the string.
+fn json_len<T: serde::Serialize + ?Sized>(v: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(b.len());
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    // Writing to a counter cannot fail, and these types always serialize.
+    let _ = serde_json::to_writer(&mut c, v);
+    c.0
+}
+
 pub(crate) fn check_input_bytes(
     bytes: usize,
     max_seq_len: usize,
@@ -1369,12 +1407,7 @@ async fn chat_completions_inner(
     // Review #10: bound the bytes handed to the tokenizer before encoding
     // (the merge loop is linearithmic now, but a 2 MB body is still work
     // the window could never use).
-    let content_bytes: usize = req
-        .messages
-        .iter()
-        .map(|m| m.role.len() + m.content.as_deref().map_or(0, str::len))
-        .sum();
-    check_input_bytes(content_bytes, state.max_seq_len)?;
+    check_input_bytes(request_text_bytes(&req), state.max_seq_len)?;
     // Review #26: a zero max_tokens is a 400; a clamp-to-zero (a shard
     // with room for exactly the prompt) is an empty completion — the loops
     // below return before sampling when `max_tokens == 0`.
@@ -2687,11 +2720,14 @@ pub(crate) async fn chat_completions_stream(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    // Bounded channel: small buffer so a slow client back-pressures the
-    // GPU rather than letting tokens pile up unboundedly. Each item is
-    // an Option<String>: Some(delta) for content, None for "we're done,
-    // emit the final finish_reason chunk".
-    let (tx, rx) = tokio::sync::mpsc::channel::<StreamMessage>(8);
+    // Room for the whole reply: at most one message per generated token,
+    // plus a few for the role, report, finish and error chunks. Generation
+    // then never waits on the reader, so a slow client cannot hold the GPU
+    // permit for max_tokens x send timeout (audit 2026-12-25, gemini HIGH;
+    // it used to be 8). Still bounded: the tokens are capped by the
+    // context, and tokio allocates the channel's blocks lazily.
+    let capacity = max_tokens.min(state.max_seq_len).saturating_add(16);
+    let (tx, rx) = tokio::sync::mpsc::channel::<StreamMessage>(capacity);
     // Review #24: the supervisor's sender — the channel (and so the SSE
     // stream) closes only after the generation task's outcome is known.
     let tx_supervisor = tx.clone();
@@ -3689,5 +3725,33 @@ mod tests {
         assert_eq!(calls[0].function.name, "get_weather");
         assert_eq!(calls[1].function.name, "get_time");
     }
-}
 
+    // Audit 2026-12-25 (#1): tools, tool calls and response_format count
+    // toward the input cap, not just role and content.
+    #[test]
+    fn request_text_bytes_counts_tools_and_response_format() {
+        let base = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+        let req: ChatRequest = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(request_text_bytes(&req), "user".len() + "hi".len());
+
+        let big = "x".repeat(10_000);
+        let mut with_tools = base.clone();
+        with_tools["tools"] = serde_json::json!([{"type": "function",
+            "function": {"name": "f", "description": big, "parameters": {}}}]);
+        let req: ChatRequest = serde_json::from_value(with_tools).unwrap();
+        assert!(request_text_bytes(&req) > 10_000);
+
+        let mut with_calls = base.clone();
+        with_calls["messages"] = serde_json::json!([{"role": "assistant", "content": null,
+            "tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "f", "arguments": big}}]}]);
+        let req: ChatRequest = serde_json::from_value(with_calls).unwrap();
+        assert!(request_text_bytes(&req) > 10_000);
+
+        let mut with_rf = base;
+        with_rf["response_format"] = serde_json::json!({"type": "json_schema",
+            "json_schema": {"name": "s", "schema": {"description": big}}});
+        let req: ChatRequest = serde_json::from_value(with_rf).unwrap();
+        assert!(request_text_bytes(&req) > 10_000);
+    }
+}

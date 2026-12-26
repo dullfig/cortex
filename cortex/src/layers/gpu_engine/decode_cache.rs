@@ -203,6 +203,14 @@ fn make_storage(device: &wgpu::Device, size: u64, label: &str, copy_src: bool, c
 }
 
 impl DecodeCache {
+    /// Drop the bind groups on the last-used KV cache. They hold that cache's
+    /// buffers alive, so without this a deleted cache stays resident while
+    /// its budget is credited back (audit 2026-12-25). The next decode
+    /// rebuilds them.
+    pub(super) fn release_kv_binds(&self) {
+        *self.kv_binds.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// Attempt to construct the persistent 1-token decode cache for `engine`.
     /// Returns `None` if diagnostic flags are active or the model architecture
     /// uses features not handled by the fast path (callers seamlessly fall

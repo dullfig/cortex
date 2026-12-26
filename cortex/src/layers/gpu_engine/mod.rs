@@ -818,6 +818,15 @@ impl GpuEngine {
         }).unwrap();
     }
 
+    /// Let go of the decode fast path's bind groups on the last-used KV
+    /// cache. Call after dropping a cache (cache delete or reload) so its
+    /// GPU buffers are actually freed, not just its budget credited back.
+    pub fn release_decode_binds(&self) {
+        if let Some(Some(dc)) = self.decode_cache.get() {
+            dc.release_kv_binds();
+        }
+    }
+
     /// [`Self::poll_wait`] that logs a poll error instead of panicking —
     /// for [`PollFlush`]'s `Drop`, which may run during an unwind, where a
     /// second panic aborts the process.

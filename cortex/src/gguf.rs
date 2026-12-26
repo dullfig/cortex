@@ -420,11 +420,17 @@ impl ModelConfig {
             }
         };
         let _ = head_dim;
+        // Audit 2026-12-25: activations are packed two f16 per u32, so an odd
+        // width loads and then panics per request in pack_f16. With
+        // key_length set, the multiple-of-head_count check above is skipped.
+        if self.embedding_dim % 2 != 0 {
+            return bad("embedding_length", self.embedding_dim, "must be even (packed-f16 activations)");
+        }
         if self.n_layers == 0 || self.n_layers > MAX_LAYERS {
             return bad("block_count", self.n_layers, "must be in 1..=1024");
         }
-        if self.intermediate_size == 0 {
-            return bad("feed_forward_length", self.intermediate_size, "must be >= 1");
+        if self.intermediate_size == 0 || self.intermediate_size % 2 != 0 {
+            return bad("feed_forward_length", self.intermediate_size, "must be even and >= 1 (packed-f16 activations)");
         }
         if self.vocab_size == 0 {
             return bad("vocab_size", self.vocab_size, "must be >= 1");
@@ -448,6 +454,11 @@ impl ModelConfig {
             if !(f.is_finite() && f > 0.0) {
                 return bad("rope.scaling.factor", f, "must be finite and > 0");
             }
+        }
+        // Audit 2026-12-25 (both auditors): YaRN takes ln(base) and asserts
+        // base > 1, so a base in (0, 1] must be an Err here, not a panic there.
+        if self.rope_scaling.as_deref() == Some("yarn") && self.rope_theta <= 1.0 {
+            return bad("rope.freq_base", self.rope_theta, "must be > 1 with yarn scaling");
         }
         if let Some(orig) = self.rope_orig_context {
             if orig == 0 {
@@ -1646,6 +1657,8 @@ pub(crate) mod tests {
             ("block_count", Box::new(|c| c.n_layers = 0)),
             ("block_count", Box::new(|c| c.n_layers = u32::MAX)),
             ("feed_forward_length", Box::new(|c| c.intermediate_size = 0)),
+            ("feed_forward_length", Box::new(|c| c.intermediate_size = 5463)),
+            ("embedding_length", Box::new(|c| { c.key_length = Some(128); c.embedding_dim = 2047 })),
             ("vocab_size", Box::new(|c| c.vocab_size = 0)),
             ("context_length", Box::new(|c| c.context_length = 0)),
             ("expert_count", Box::new(|c| c.expert_count = Some(0))),
@@ -1653,6 +1666,8 @@ pub(crate) mod tests {
             ("expert_used_count", Box::new(|c| { c.expert_count = Some(8); c.expert_used_count = Some(9) })),
             ("rope.freq_base", Box::new(|c| c.rope_theta = 0.0)),
             ("rope.freq_base", Box::new(|c| c.rope_theta = f32::NAN)),
+            ("rope.freq_base", Box::new(|c| { c.rope_scaling = Some("yarn".into()); c.rope_theta = 0.5 })),
+            ("rope.freq_base", Box::new(|c| { c.rope_scaling = Some("yarn".into()); c.rope_theta = 1.0 })),
             ("attention.layer_norm_rms_epsilon", Box::new(|c| c.rms_norm_eps = -1.0)),
             ("attention.layer_norm_rms_epsilon", Box::new(|c| c.rms_norm_eps = f32::INFINITY)),
         ];

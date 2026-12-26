@@ -988,21 +988,21 @@ impl GpuDevice {
             ::vram_heap::MemoryTier::DeviceLocal,
             heap_a_mb * 1024 * 1024,
             "cortex.transient.a",
-        ).expect("vram-heap A construction failed");
+        ).map_err(|e| tracing::error!(error = ?e, "vram-heap A construction failed (VRAM budget too small for this model?)")).ok()?;
         let transient_heap_b = ::vram_heap::VramHeap::new_in_budget(
             &device,
             &vram_budget,
             ::vram_heap::MemoryTier::DeviceLocal,
             heap_b_mb * 1024 * 1024,
             "cortex.transient.b",
-        ).expect("vram-heap B construction failed");
+        ).map_err(|e| tracing::error!(error = ?e, "vram-heap B construction failed (VRAM budget too small for this model?)")).ok()?;
         let transient_heap_c = ::vram_heap::VramHeap::new_in_budget(
             &device,
             &vram_budget,
             ::vram_heap::MemoryTier::DeviceLocal,
             heap_c_mb * 1024 * 1024,
             "cortex.transient.c",
-        ).expect("vram-heap C construction failed");
+        ).map_err(|e| tracing::error!(error = ?e, "vram-heap C construction failed (VRAM budget too small for this model?)")).ok()?;
         let max_slab_bytes = device.limits().max_buffer_size;
         let total_weights_bytes = heap_weights_mb * 1024 * 1024;
         let mut weights_slabs: Vec<Arc<::vram_heap::VramHeap>> = Vec::new();
@@ -1023,7 +1023,7 @@ impl GpuDevice {
                     cap,
                     &label,
                 )
-                .expect("vram-heap weights construction failed"),
+                .map_err(|e| tracing::error!(error = ?e, "vram-heap weights construction failed (VRAM budget too small for this model?)")).ok()?,
             );
             remaining_weights -= cap;
             slab_idx += 1;
@@ -1036,7 +1036,12 @@ impl GpuDevice {
                 "partitioned weights heap across multiple slabs to respect max_buffer_size",
             );
         }
-        let weights_heap = Arc::clone(&weights_slabs[0]);
+        // CORTEX_VRAM_HEAP_WEIGHTS_MB=0 builds no slab (audit 2026-12-25).
+        let Some(first_slab) = weights_slabs.first() else {
+            tracing::error!("CORTEX_VRAM_HEAP_WEIGHTS_MB is 0: no weights heap; set it >= 1 or unset it");
+            return None;
+        };
+        let weights_heap = Arc::clone(first_slab);
         // HostReadback is host-visible system RAM, not device VRAM —
         // deliberately NOT budgeted.
         let host_readback_heap = ::vram_heap::VramHeap::new(
@@ -1044,7 +1049,7 @@ impl GpuDevice {
             ::vram_heap::MemoryTier::HostReadback,
             heap_readback_mb * 1024 * 1024,
             "cortex.host_readback",
-        ).expect("vram-heap readback construction failed");
+        ).map_err(|e| tracing::error!(error = ?e, "vram-heap readback construction failed (VRAM budget too small for this model?)")).ok()?;
 
         // Review #31 diagnostics: wgpu's default uncaptured-error handler
         // panics with only the failing resource's label — which, for an

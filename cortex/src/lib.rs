@@ -41,6 +41,7 @@
 //! cortex absorbs and generalizes:
 //! - **engram**: compressed KV cache (PolarQuant), tiered memory, retrieval, consolidation
 //! - **neuralkv-core** (GPU path): WGPU shaders for matmul, attention, FFN
+#![forbid(unsafe_code)]
 
 pub mod tensor;
 pub mod ops;

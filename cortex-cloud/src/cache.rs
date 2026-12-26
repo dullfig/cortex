@@ -305,6 +305,8 @@ pub(crate) async fn cache_load(
     // Drop any stale composition that referenced the old (or absent) version
     // of this shard. Cheap: a single buffer-array drop on the GPU.
     *state.composition.lock().await = None;
+    // ...and the decode bind groups that would keep those buffers alive.
+    state.engine.release_decode_binds();
 
     info!(
         cache_id = %req.cache_id,
@@ -579,6 +581,9 @@ pub(crate) async fn cache_delete(
         tokio::task::block_in_place(|| {
             drop(entry);
             drop(old_comp);
+            // The decode fast path's bind groups would keep the dropped
+            // buffers alive (audit 2026-12-25).
+            state.engine.release_decode_binds();
             state.engine.poll_wait_quiet();
         });
         info!(cache_id = %cache_id, pool_size = pool_size, "cache evicted");
