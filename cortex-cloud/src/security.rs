@@ -40,14 +40,17 @@ pub(crate) fn is_loopback(bind: &str) -> bool {
     bind.eq_ignore_ascii_case("localhost") || bind.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// The startup rule: a non-loopback listener needs TLS and a key, unless a
-/// proxy in front provides them. `Err` names what is missing.
+/// The startup rule: a non-loopback listener needs TLS and a key. A proxy
+/// in front (`--behind-proxy`) waives only TLS, which it terminates; the
+/// key is still checked here, so publishing the port by mistake (e.g.
+/// `docker run -p 8100:8100`) never opens an unauthenticated server
+/// (audit 2026-12-25). `Err` names what is missing.
 pub(crate) fn check_exposure(bind: &str, tls: bool, auth: bool, behind_proxy: bool) -> Result<(), String> {
-    if is_loopback(bind) || behind_proxy {
+    if is_loopback(bind) {
         return Ok(());
     }
     let mut missing = Vec::new();
-    if !tls {
+    if !tls && !behind_proxy {
         missing.push("TLS (--tls-cert and --tls-key)");
     }
     if !auth {
@@ -58,7 +61,8 @@ pub(crate) fn check_exposure(bind: &str, tls: bool, auth: bool, behind_proxy: bo
     } else {
         Err(format!(
             "refusing to listen on {bind} without {}: content would cross the network unprotected. \
-             Bind 127.0.0.1, provide them, or pass --behind-proxy if a proxy in front terminates TLS and checks auth",
+             Bind 127.0.0.1 or provide them (--behind-proxy waives TLS when a proxy in front terminates it; \
+             the key is still required)",
             missing.join(" and ")
         ))
     }
@@ -175,7 +179,10 @@ mod tests {
     fn remote_listeners_need_tls_and_a_key() {
         assert!(check_exposure("127.0.0.1", false, false, false).is_ok());
         assert!(check_exposure("0.0.0.0", true, true, false).is_ok());
-        assert!(check_exposure("0.0.0.0", false, false, true).is_ok(), "behind a proxy");
+        assert!(check_exposure("0.0.0.0", false, true, true).is_ok(), "behind a proxy, with a key");
+        // A proxy waives TLS, never the key.
+        let e = check_exposure("0.0.0.0", false, false, true).unwrap_err();
+        assert!(e.contains("bearer") && !e.contains("TLS ("), "{e}");
         let e = check_exposure("0.0.0.0", false, true, false).unwrap_err();
         assert!(e.contains("TLS") && !e.contains("bearer"), "{e}");
         let e = check_exposure("10.0.0.5", true, false, false).unwrap_err();
