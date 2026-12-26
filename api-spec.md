@@ -59,7 +59,11 @@ The only endpoint that matters for AgentOS integration.
   ],
   "usage": {
     "prompt_tokens": 42,
-    "completion_tokens": 10
+    "completion_tokens": 10,
+    "total_tokens": 52,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
   }
 }
 ```
@@ -90,7 +94,11 @@ The only endpoint that matters for AgentOS integration.
   ],
   "usage": {
     "prompt_tokens": 85,
-    "completion_tokens": 20
+    "completion_tokens": 20,
+    "total_tokens": 105,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
   }
 }
 ```

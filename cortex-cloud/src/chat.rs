@@ -887,6 +887,17 @@ pub(crate) fn validate_tools(
                 })),
             ));
         }
+        if !tool.function.parameters.is_object() && !tool.function.parameters.is_null() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "invalid_tools",
+                        "message": format!("tools[{i}].function.parameters must be a JSON Schema object"),
+                    }
+                })),
+            ));
+        }
     }
     Ok(())
 }
@@ -1452,7 +1463,7 @@ pub(crate) fn generate_stateless_gpu(
     let _flush = cortex::layers::gpu_engine::PollFlush(engine);
     let mut cache = engine.try_create_gpu_kv_cache(max_seq_len)?;
     let mut cached_tokens = Vec::new();
-    Ok(generate_stateless_gpu_with_cache(
+    let (tokens, report, _reused) = generate_stateless_gpu_with_cache(
         engine,
         &mut cache,
         &mut cached_tokens,
@@ -1470,7 +1481,8 @@ pub(crate) fn generate_stateless_gpu(
         inject_deltas,
         should_stop,
         guide,
-    ))
+    );
+    Ok((tokens, report))
 }
 
 /// Stateless GPU generation reusing a caller-provided `GpuKvCache` and its
@@ -1495,7 +1507,7 @@ pub(crate) fn generate_stateless_gpu_with_cache(
     inject_deltas: &[Option<wgpu::Buffer>],
     should_stop: &dyn Fn() -> bool,
     mut guide: Option<Guide<Matcher>>,
-) -> (Vec<u32>, Option<serde_json::Value>) {
+) -> (Vec<u32>, Option<serde_json::Value>, u32) {
     let allow_prefix = inject_deltas.is_empty();
     let n = prompt_tokens.len();
     let room = max_seq_len.saturating_sub(n);
@@ -1505,7 +1517,7 @@ pub(crate) fn generate_stateless_gpu_with_cache(
         max_tokens.min(room)
     };
     if n == 0 || effective_max == 0 {
-        return (Vec::new(), None);
+        return (Vec::new(), None, 0);
     }
     let hard_max = max_tokens.saturating_add(critical_section_tokens).min(room);
     let utf8_max = max_tokens.saturating_add(critical_section_tokens.min(3)).min(room);
@@ -1545,7 +1557,7 @@ pub(crate) fn generate_stateless_gpu_with_cache(
                     cache.clear();
                     cached_tokens.clear();
                 }
-                return (Vec::new(), guide.as_ref().map(structured_report));
+                return (Vec::new(), guide.as_ref().map(structured_report), prefix as u32);
             }
             let chunk = engine.safe_prefill_chunk_size(cache.seq_len()).min(rest.len());
             engine.forward_full_gpu_with_cache_inject_advance_only(
@@ -1613,7 +1625,7 @@ pub(crate) fn generate_stateless_gpu_with_cache(
             cache.clear();
             cached_tokens.clear();
         }
-        return (out, guide.as_ref().map(structured_report));
+        return (out, guide.as_ref().map(structured_report), prefix as u32);
     }
     out.push(next_token);
 
@@ -1687,7 +1699,7 @@ pub(crate) fn generate_stateless_gpu_with_cache(
         cache.clear();
         cached_tokens.clear();
     }
-    (out, guide.as_ref().map(structured_report))
+    (out, guide.as_ref().map(structured_report), prefix as u32)
 }
 
 /// Longest `timeout_ms` accepted: 24 hours.
@@ -2068,6 +2080,7 @@ async fn chat_completions_inner(
                 prompt_tokens: prompt_tokens.len() as u32,
                 completion_tokens: 0,
                 total_tokens: prompt_tokens.len() as u32,
+                prompt_tokens_details: PromptTokensDetails { cached_tokens: 0 },
             },
             metadata: Some(metadata),
             cortex: None,
@@ -2668,6 +2681,7 @@ async fn chat_completions_inner(
     // ---------------------------------------------------------------
     // Structured output's report (`cortex.structured`), when constrained.
     let mut structured_out: Option<serde_json::Value> = None;
+    let mut cached_prompt_tokens: u32 = 0;
     let (generated_tokens, completion_len) = if !shards.is_empty() {
         let mut pool = state.cache_pool.lock().await;
 
@@ -3005,7 +3019,7 @@ async fn chat_completions_inner(
             state.clone(), session_id, prompt_tokens.clone(), active_steers, inject_deltas,
             req.tools.clone(), gpu_permit, stop_when(cancel.flag(), deadline),
         );
-        let generated = run_generation(move || {
+        let (generated, _report, reused) = run_generation(move || {
             let _permit = permit;
             let allow_prefix = injects.is_empty();
             let mut kv = st.checkout_stateless_kv_for(sid.as_deref(), &prompt, allow_prefix)?;
@@ -3019,8 +3033,8 @@ async fn chat_completions_inner(
             ))
         })
         .await?
-        .map_err(vram_exhausted_err)?
-        .0;
+        .map_err(vram_exhausted_err)?;
+        cached_prompt_tokens = reused;
         let len = generated.len() as u32;
         (generated, len)
     } else {
@@ -3046,7 +3060,7 @@ async fn chat_completions_inner(
             effective_max_tokens = guide_budget;
         }
         let guide = structured.as_ref().map(|n| structured_guide(&state, n, guide_budget)).transpose()?;
-        let generated = run_generation(move || {
+        let (generated, report, reused) = run_generation(move || {
             let _permit = permit;
             let mut kv = st.checkout_stateless_kv_for(sid.as_deref(), &prompt, true)?;
             let (cache, cached_tokens) = kv.split_mut();
@@ -3060,8 +3074,8 @@ async fn chat_completions_inner(
         })
         .await?
         .map_err(vram_exhausted_err)?;
-        let (generated, report) = generated;
         structured_out = report;
+        cached_prompt_tokens = reused;
         let len = generated.len() as u32;
         (generated, len)
     };
@@ -3143,6 +3157,9 @@ async fn chat_completions_inner(
             prompt_tokens: prompt_len,
             completion_tokens: completion_len,
             total_tokens: prompt_len + completion_len,
+            prompt_tokens_details: PromptTokensDetails {
+                cached_tokens: cached_prompt_tokens,
+            },
         },
         metadata: gate_metadata,
         cortex: Some(cortex_extension(settings, structured_out)),
@@ -4579,5 +4596,42 @@ mod tests {
             "json_schema": {"name": "s", "schema": {"description": big}}});
         let req: ChatRequest = serde_json::from_value(with_rf).unwrap();
         assert!(request_text_bytes(&req) > 10_000);
+    }
+
+    #[test]
+    fn v1_1_tool_defaults_and_usage_cached_tokens_parity() {
+        // Minimal OpenAI tool declaration omitting description and parameters.
+        let minimal_tool: Tool = serde_json::from_value(serde_json::json!({
+            "type": "function",
+            "function": { "name": "ping" }
+        }))
+        .unwrap();
+        assert_eq!(minimal_tool.function.description, "");
+        assert!(minimal_tool.function.parameters.is_object());
+        assert!(validate_tools(Some(&[minimal_tool])).is_ok());
+
+        // Non-object parameters are rejected cleanly with 400 invalid_tools.
+        let bad_tool: Tool = serde_json::from_value(serde_json::json!({
+            "type": "function",
+            "function": { "name": "ping", "parameters": ["not", "an", "object"] }
+        }))
+        .unwrap();
+        let (code, body) = validate_tools(Some(&[bad_tool])).unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert_eq!(body.0["error"]["type"], "invalid_tools");
+
+        // Non-streaming Usage carries prompt_tokens_details.cached_tokens,
+        // matching the terminal SSE stream usage object.
+        let u = serde_json::to_value(Usage {
+            prompt_tokens: 120,
+            completion_tokens: 64,
+            total_tokens: 184,
+            prompt_tokens_details: PromptTokensDetails { cached_tokens: 119 },
+        })
+        .unwrap();
+        assert_eq!(u["prompt_tokens"], 120);
+        assert_eq!(u["completion_tokens"], 64);
+        assert_eq!(u["total_tokens"], 184);
+        assert_eq!(u["prompt_tokens_details"]["cached_tokens"], 119);
     }
 }
