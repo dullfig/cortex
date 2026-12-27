@@ -32,6 +32,7 @@ mod chat;
 mod shims;
 mod state;
 mod security;
+mod probe;
 /// The cortex API (the stable HTTP contract): see http_api.rs.
 mod http_api;
 
@@ -48,9 +49,21 @@ use self::state::*;
 #[derive(Parser)]
 #[command(name = "cortex-server", about = "OpenAI-compatible cortex inference server")]
 struct Cli {
-    /// Path to the GGUF model file.
-    #[arg(long, short)]
-    model: String,
+    /// Path to the GGUF model file (required unless `--probe-json` is used).
+    #[arg(long, short, required_unless_present = "probe_json")]
+    model: Option<String>,
+
+    /// Probe GPU adapter(s) (and optional `--probe-models-dir` / `--model` GGUF
+    /// headers), print a single JSON capability + fit report to stdout, and
+    /// exit immediately without starting the HTTP server or loading weights.
+    #[arg(long)]
+    probe_json: bool,
+
+    /// Optional folder of `.gguf` files to inspect alongside `--probe-json`
+    /// (header-only scan in milliseconds; reports `green` / `amber` / `red`
+    /// VRAM fit per model).
+    #[arg(long)]
+    probe_models_dir: Option<String>,
 
     /// Port to listen on.
     #[arg(long, short, default_value = "8080")]
@@ -402,6 +415,14 @@ async fn health(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    if cli.probe_json {
+        return crate::probe::run_probe_json(
+            cli.model.as_deref(),
+            cli.probe_models_dir.as_deref(),
+        );
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -433,8 +454,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }));
 
-    let cli = Cli::parse();
-
     // Who may call, and over what (security.rs). Checked before the model
     // loads, so a misconfigured server fails in a second, not a minute.
     let api_key = cli.api_key_file.as_deref().map(crate::security::load_api_key).transpose()?;
@@ -459,11 +478,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    info!(model = %cli.model, "loading model");
-    let loaded = cortex::load_model(&cli.model)?;
+    let model_path = cli
+        .model
+        .as_deref()
+        .ok_or("--model <PATH> is required when not running --probe-json")?;
+    info!(model = %model_path, "loading model");
+    let loaded = cortex::load_model(model_path)?;
     let hash_started = Instant::now();
-    let weights_sha256 = crate::api::file_sha256(std::path::Path::new(&cli.model))?;
-    let weights_file = std::path::Path::new(&cli.model)
+    let weights_sha256 = crate::api::file_sha256(std::path::Path::new(model_path))?;
+    let weights_file = std::path::Path::new(model_path)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();

@@ -75,3 +75,7 @@ pub use wgpu;
 /// `Error` returned by fallible cache allocation) without a direct dep.
 #[cfg(feature = "gpu")]
 pub use vram_heap;
+/// Re-exported so `cortex-server --probe-json` can query GPU adapters directly
+/// without bundling a second binary.
+#[cfg(feature = "gpu")]
+pub use device_probe;
