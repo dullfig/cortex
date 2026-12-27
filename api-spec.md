@@ -484,16 +484,21 @@ timed-out one (and gets it echoed in a reply), then finds the marker in no
 log line, no metric and no file.
 
 Outside this guarantee, all off by default and outside the stable API:
-- `--prefix-cache` / `--prefix-cache-slots <N>` (Docker:
-  `CORTEX_PREFIX_CACHE=1`, `CORTEX_PREFIX_CACHE_SLOTS=<N>`, default 4 slots)
-  keeps up to `N` stateless conversations' prompt/reply K/V and token ids
-  warm in GPU memory across turns (keyed by optional `x-graph-session-id`
-  header with longest-prefix LRU fallback, recycling anonymous single-shot
-  slots before evicting named sessions), so interleaved agents skip
-  re-reading unchanged prefixes without evicting each other. Nothing is
-  written to disk or logs, but prompts outlive their requests, and response
-  timing can hint whether another client recently sent the same prefix.
-  Meant for single-tenant servers;
+- `--prefix-cache` / `--prefix-cache-slots <N>` /
+  `--prefix-cache-ram-slots <M>` / `--prefix-cache-ram-mb <MB>` (Docker:
+  `CORTEX_PREFIX_CACHE=1`, `CORTEX_PREFIX_CACHE_SLOTS=<N>` default 4,
+  `CORTEX_PREFIX_CACHE_RAM_SLOTS=<M>` default 16,
+  `CORTEX_PREFIX_CACHE_RAM_MB=<MB>` default 4096) keeps up to `N` stateless
+  conversations' prompt/reply K/V and token ids warm in GPU memory across
+  turns (keyed by optional `x-graph-session-id` header with longest-prefix
+  LRU fallback, recycling anonymous single-shot slots before evicting named
+  sessions) and parks up to `M` evicted named `x-graph-session-id` sessions
+  (up to `MB` MiB) in System RAM using incremental dirty-delta PCIe
+  readbacks, so 8–16 GB GPUs can run 1–2 large-context VRAM slots while
+  keeping an entire multi-agent team warm in RAM. Nothing is written to disk
+  or logs, but prompts outlive their requests in GPU/process memory, and
+  response timing can hint whether another client recently sent the same
+  prefix. Meant for single-tenant servers;
 - `CORTEX_RETRIEVE_HEAD_DUMP=<dir>` (retrieve mode, for research) writes
   attention scores and shard names to files;
 - the cache endpoints log the client-chosen `cache_id`;

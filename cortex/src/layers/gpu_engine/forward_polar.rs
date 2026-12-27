@@ -340,8 +340,8 @@ impl GpuEngine {
         }
         self.gpu.queue.submit(Some(encoder.finish()));
 
-        if std::env::var("CORTEX_SYNC_AFTER_ADVANCE").as_deref() == Ok("1") {
-            self.gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        if self.env.sync_after_advance {
+            wait_for_gpu(&self.gpu, "forward_polar_advance_only");
         }
 
         polar_cache.set_len(start_pos + n_tokens);
