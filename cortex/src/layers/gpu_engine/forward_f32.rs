@@ -634,12 +634,12 @@ impl GpuEngine {
         self.gpu.queue.submit(Some(encoder.finish()));
         let t_submit = t_submit_start.elapsed();
 
-        // Force a sync so the per-call wall time actually reflects GPU work
-        // (otherwise the next call's submit blocks behind ours). Gated:
-        // CORTEX_SYNC_AFTER_ADVANCE=1 to enable. Default off (back-compat).
+        // Sync per prefill chunk by default (`CORTEX_SYNC_AFTER_ADVANCE=0` to
+        // disable) so multi-thousand-token prefills never monopolize the GPU
+        // past Windows' 2.0s WDDM TDR timeout.
         let t_poll_start = std::time::Instant::now();
         if self.env.sync_after_advance {
-            self.gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            wait_for_gpu(&self.gpu, "forward_advance_only");
         }
         let t_poll = t_poll_start.elapsed();
 

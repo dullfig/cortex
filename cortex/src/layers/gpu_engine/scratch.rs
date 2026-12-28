@@ -774,23 +774,37 @@ mod chunk_size_tests {
     }
 }
 
-/// Default upper bound on tokens per prefill submission (see
-/// [`prefill_time_cap`]).
+/// Default upper bound on tokens per prefill submission for compact models
+/// (`embed_dim < 4096`; see [`prefill_time_cap_for`]).
 pub const DEFAULT_PREFILL_MAX_CHUNK: usize = 128;
+/// Tighter default prefill chunk cap for 8B+ models (`embed_dim >= 4096`) so
+/// each submission stays well under ~250 ms even on mid-range/Turing GPUs
+/// (10x below Windows' 2.0s WDDM TDR watchdog).
+pub const WIDE_MODEL_PREFILL_MAX_CHUNK: usize = 64;
 
 /// Upper bound on tokens per prefill GPU submission, by TIME rather than
 /// memory. One submission cannot be interrupted; on Windows, holding the
 /// GPU for seconds starves other clients (the browser drawing the chat
 /// page, the desktop), and the driver watchdog (TDR, ~2 s) resets the
-/// whole GPU: "device lost". Seen 2026-12-19: a 1094-token Llama-3.1-8B
-/// prompt ran as ONE 7.35 s submission with a browser open, then the GPU
-/// was reset. 128 tokens is under a second on that model on an RTX 4080
-/// Laptop. `CORTEX_PREFILL_MAX_CHUNK` overrides (minimum 1).
+/// whole GPU: "device lost". `CORTEX_PREFILL_MAX_CHUNK` overrides (minimum 1).
+#[allow(dead_code)]
 pub fn prefill_time_cap() -> usize {
+    prefill_time_cap_for(0)
+}
+
+/// Width-aware [`prefill_time_cap`]: defaults to `64` tokens when
+/// `embed_dim >= 4096` (8B+ class models) and `128` otherwise, unless
+/// overridden by `CORTEX_PREFILL_MAX_CHUNK`.
+pub fn prefill_time_cap_for(embed_dim: usize) -> usize {
+    let default_cap = if embed_dim >= 4096 {
+        WIDE_MODEL_PREFILL_MAX_CHUNK
+    } else {
+        DEFAULT_PREFILL_MAX_CHUNK
+    };
     std::env::var("CORTEX_PREFILL_MAX_CHUNK")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_PREFILL_MAX_CHUNK)
+        .unwrap_or(default_cap)
         .max(1)
 }
 
@@ -807,7 +821,8 @@ impl GpuEngine {
     /// `scores` binding) are checked too. The chunker auto-adapts to
     /// whatever the heaps are sized to, on any GPU.
     pub fn safe_prefill_chunk_size(&self, start_pos: usize) -> usize {
-        prefill_chunk_size(start_pos, &self.chunk_limits(false)).min(prefill_time_cap())
+        prefill_chunk_size(start_pos, &self.chunk_limits(false))
+            .min(prefill_time_cap_for(self.embed_dim()))
     }
 
     /// The f32 lane geometry for this model. `from_capacity` sizes the

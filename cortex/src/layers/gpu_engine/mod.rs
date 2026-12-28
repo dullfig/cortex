@@ -183,7 +183,15 @@ impl EngineEnvFlags {
             skip_softmax: std::env::var("CORTEX_SKIP_SOFTMAX").as_deref() == Ok("1"),
             skip_value: std::env::var("CORTEX_SKIP_VALUE").as_deref() == Ok("1"),
             skip_block_forward: std::env::var("CORTEX_SKIP_BLOCK_FORWARD").as_deref() == Ok("1"),
-            sync_after_advance: std::env::var("CORTEX_SYNC_AFTER_ADVANCE").as_deref() == Ok("1"),
+            // Default ON so multi-chunk prefills yield a `device.poll(Wait)`
+            // boundary after every chunk (preventing multi-second back-to-back
+            // submissions from tripping Windows' 2.0s WDDM TDR watchdog and
+            // keeping `ParamsBufferPool` from wrapping on long prompts).
+            // Set `CORTEX_SYNC_AFTER_ADVANCE=0` to disable for A/B benchmarks.
+            sync_after_advance: !matches!(
+                std::env::var("CORTEX_SYNC_AFTER_ADVANCE").as_deref(),
+                Ok("0" | "false" | "FALSE"),
+            ),
             retrieve_offset_zero: std::env::var("CORTEX_RETRIEVE_OFFSET_ZERO").is_ok(),
             debug_hidden_finite: std::env::var("CORTEX_DEBUG_HIDDEN_FINITE").is_ok(),
             gpu_timestamps: std::env::var("CORTEX_GPU_TIMESTAMPS").as_deref() == Ok("1"),

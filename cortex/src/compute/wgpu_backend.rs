@@ -776,6 +776,41 @@ impl VramHeapId {
     }
 }
 
+/// Default VRAM reserved for the OS compositor / desktop apps on Windows WDDM
+/// when `CORTEX_VRAM_TOTAL_MB` is not explicitly set (overridable via
+/// `CORTEX_VRAM_OS_RESERVE_MB`). Prevents `vram-heap` from committing up to
+/// 100% of physical VRAM on shared desktop GPUs and forcing WDDM PCIe paging +
+/// 2s TDR `DEVICE_LOST` (`c-068`).
+pub(crate) const DEFAULT_WINDOWS_OS_RESERVE_MB: u64 = 1024;
+
+/// Compute usable `vram-heap` budget bytes from physical adapter VRAM when
+/// `CORTEX_VRAM_TOTAL_MB` is not set. Caps the OS reserve at 25% of physical
+/// VRAM so small cards keep at least 75% of their capacity.
+pub(crate) fn usable_auto_vram_bytes(physical_bytes: u64, os_reserve_mb: u64) -> u64 {
+    const MB: u64 = 1024 * 1024;
+    let phys_mb = physical_bytes / MB;
+    let capped_reserve_mb = os_reserve_mb.min(phys_mb / 4);
+    phys_mb.saturating_sub(capped_reserve_mb).max(256) * MB
+}
+
+/// Derive `(lane_a_mb, lane_b_mb, lane_c_mb)` from post-weights VRAM headroom.
+/// When fewer than `3072 MiB` remain after weights (e.g. an 8B model on an 8 GB
+/// card or a 14B model on a 16 GB card), pins all three scratch lanes to their
+/// `128 MiB` floor (`384 MiB` total) so maximum VRAM remains available for KV
+/// caches; `safe_prefill_chunk_size` already bounds prefill chunks to 64–128
+/// tokens.
+pub(crate) fn derive_transient_lane_mbs(headroom_mb: u64) -> (u64, u64, u64) {
+    if headroom_mb < 3072 {
+        return (128, 128, 128);
+    }
+    let derived = |frac_of: u64, floor: u64, cap: u64| frac_of.clamp(floor, cap);
+    (
+        derived(headroom_mb / 8, 128, 1152),
+        derived(headroom_mb / 4, 128, 2304),
+        derived(headroom_mb / 16, 128, 576),
+    )
+}
+
 /// Weights-heap size in MB. With the model's GPU weight bytes known: those
 /// plus 3% and 128 MB of slack (alignment padding, small buffers the
 /// estimate rounds). Without: the smaller of 7 GB (the old fixed size,
@@ -917,16 +952,27 @@ impl GpuDevice {
         // driver-level OOM mid-inference. (vram-heap keeps its own
         // detect_or as a fallback for non-device-probe callers — this is
         // the coordinated migration's step 2; do not strand it.)
+        let default_os_reserve_mb: u64 = if cfg!(target_os = "windows") {
+            DEFAULT_WINDOWS_OS_RESERVE_MB
+        } else {
+            0
+        };
+        let os_reserve_mb: u64 = std::env::var("CORTEX_VRAM_OS_RESERVE_MB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(default_os_reserve_mb);
         let vram_budget = match std::env::var("CORTEX_VRAM_TOTAL_MB")
             .ok().and_then(|s| s.parse::<u64>().ok())
         {
             Some(mb) => ::vram_heap::DeviceBudget::explicit(mb * 1024 * 1024),
-            None => ::vram_heap::DeviceBudget::explicit(
+            None => ::vram_heap::DeviceBudget::explicit(usable_auto_vram_bytes(
                 profile.vram_budget_or(8192 * 1024 * 1024),
-            ),
+                os_reserve_mb,
+            )),
         };
         tracing::info!(
             total_mb = vram_budget.total() / (1024 * 1024),
+            os_reserve_mb,
             source = ?vram_budget.source(),
             "device VRAM budget",
         );
@@ -967,16 +1013,16 @@ impl GpuDevice {
         let heap_readback_mb: u64 = std::env::var("CORTEX_VRAM_HEAP_READBACK_MB")
             .ok().and_then(|s| s.parse().ok()).unwrap_or(256);
         let headroom_mb = total_mb.saturating_sub(heap_weights_mb);
-        let derived = |frac_of: u64, floor: u64, cap: u64| frac_of.clamp(floor, cap);
+        let (def_a, def_b, def_c) = derive_transient_lane_mbs(headroom_mb);
         let heap_a_mb: u64 = std::env::var("CORTEX_VRAM_HEAP_A_MB")
             .ok().and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| derived(headroom_mb / 8, 128, 1152));
+            .unwrap_or(def_a);
         let heap_b_mb: u64 = std::env::var("CORTEX_VRAM_HEAP_B_MB")
             .ok().and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| derived(headroom_mb / 4, 128, 2304));
+            .unwrap_or(def_b);
         let heap_c_mb: u64 = std::env::var("CORTEX_VRAM_HEAP_C_MB")
             .ok().and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| derived(headroom_mb / 16, 128, 576));
+            .unwrap_or(def_c);
         tracing::info!(
             lane_a_mb = heap_a_mb, lane_b_mb = heap_b_mb, lane_c_mb = heap_c_mb,
             weights_mb = heap_weights_mb, readback_mb = heap_readback_mb,
@@ -1502,5 +1548,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(p.vram_budget_or(PROBE_FALLBACK), PROBE_FALLBACK);
+    }
+
+    #[test]
+    fn auto_vram_os_reserve_and_tight_headroom_scratch_clamp() {
+        const MB: u64 = 1024 * 1024;
+        // 8 GB card with 1 GiB Windows desktop reserve -> 7,168 MiB usable.
+        assert_eq!(usable_auto_vram_bytes(8192 * MB, 1024), 7168 * MB);
+        // 16 GB card with 1 GiB Windows desktop reserve -> 15,360 MiB usable.
+        assert_eq!(usable_auto_vram_bytes(16384 * MB, 1024), 15360 * MB);
+        // Small 2 GB card caps OS reserve at 25% (512 MiB) -> 1,536 MiB usable.
+        assert_eq!(usable_auto_vram_bytes(2048 * MB, 1024), 1536 * MB);
+        // Headless Linux (0 reserve) keeps full capacity.
+        assert_eq!(usable_auto_vram_bytes(8192 * MB, 0), 8192 * MB);
+
+        // Tight post-weight headroom (< 3 GiB, e.g. 8B model on 8 GB card)
+        // pins all three scratch lanes to 128 MiB (384 MiB total) instead of
+        // inflating to > 1 GiB.
+        assert_eq!(derive_transient_lane_mbs(2568), (128, 128, 128));
+        assert_eq!(derive_transient_lane_mbs(3071), (128, 128, 128));
+        // Roomy headroom (>= 3 GiB, e.g. 8B model on 16/24 GB card) scales normally.
+        assert_eq!(derive_transient_lane_mbs(8192), (1024, 2048, 512));
     }
 }

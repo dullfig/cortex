@@ -228,6 +228,339 @@ impl GpuKvCache {
     pub fn gpu(&self) -> &Arc<GpuDevice> {
         &self.gpu
     }
+
+    /// Packed-f16 byte stride of one token position inside a single layer's K
+    /// (or V) buffer (`n_kv_heads * head_dim * 2`, always a multiple of 4).
+    pub fn bytes_per_token(&self) -> usize {
+        self.kv_dim() * 2
+    }
+
+    /// Incrementally export token positions `[common_prefix .. target_len)` from
+    /// this GPU KV cache into `dst` in System RAM.
+    ///
+    /// First rewinds `dst` to `start_tok = min(common_prefix, dst.len(), target_len)`,
+    /// then reads back only `[start_tok .. target_len)` from each layer's K and
+    /// V buffers in bounded `host_readback_heap` batches (`<= 64 MiB` per
+    /// submission). On any error `dst` is rolled back to `start_tok` so all
+    /// layers remain in lockstep.
+    pub fn try_export_into(
+        &self,
+        dst: &mut ParkedKvData,
+        common_prefix: usize,
+        target_len: usize,
+    ) -> Result<(), String> {
+        const ALIGN: u64 = 256;
+        const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+
+        struct UnmapOnDrop<'a>(&'a crate::wgpu::Buffer);
+        impl Drop for UnmapOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.unmap();
+            }
+        }
+
+        let target_len = target_len.min(self.len);
+        let mut common_prefix = common_prefix;
+        if !dst.matches_shape(self) {
+            *dst = ParkedKvData::new_for(self);
+            common_prefix = 0;
+        }
+        let start_tok = common_prefix.min(dst.len()).min(target_len);
+        dst.truncate(start_tok);
+        if start_tok == target_len {
+            return Ok(());
+        }
+
+        let bpt = self.bytes_per_token();
+        let delta_bytes = (target_len - start_tok)
+            .checked_mul(bpt)
+            .ok_or_else(|| "KV export byte size overflow".to_string())?;
+        for i in 0..self.n_layers {
+            dst.k_layers[i]
+                .try_reserve(delta_bytes)
+                .map_err(|e| format!("host RAM reserve failed for parked K[{i}]: {e}"))?;
+            dst.v_layers[i]
+                .try_reserve(delta_bytes)
+                .map_err(|e| format!("host RAM reserve failed for parked V[{i}]: {e}"))?;
+        }
+
+        let avail = self.gpu.host_readback_heap.available();
+        let readback_cap = (avail * 85 / 100).min(MAX_BATCH_BYTES);
+        let min_needed = ((bpt as u64 + ALIGN - 1) / ALIGN) * ALIGN;
+        if readback_cap < min_needed.max(ALIGN) {
+            return Err(format!(
+                "host_readback_heap free bytes ({avail}) too small to stage one KV token ({min_needed} B)"
+            ));
+        }
+
+        let max_toks_per_plane = ((readback_cap as usize) / bpt).max(1);
+        let total_planes = self.n_layers * 2;
+        let mut cur_tok = start_tok;
+
+        let res: Result<(), String> = (|| {
+            while cur_tok < target_len {
+                let step_toks = (target_len - cur_tok).min(max_toks_per_plane);
+                let plane_bytes = (step_toks * bpt) as u64;
+                let region_stride = ((plane_bytes + ALIGN - 1) / ALIGN) * ALIGN;
+                let planes_per_batch = ((readback_cap / region_stride) as usize)
+                    .max(1)
+                    .min(total_planes);
+
+                let mut plane_idx = 0usize;
+                while plane_idx < total_planes {
+                    let batch_planes = (total_planes - plane_idx).min(planes_per_batch);
+                    let total_span = (batch_planes as u64) * region_stride;
+                    let staging = self
+                        .gpu
+                        .host_readback_heap
+                        .allocate(total_span, ALIGN, "gpu_kv_cache.park_readback")
+                        .map_err(|e| format!("host_readback_heap alloc failed: {e}"))?;
+
+                    let mut encoder = self.gpu.device.create_command_encoder(
+                        &crate::wgpu::CommandEncoderDescriptor {
+                            label: Some("gpu_kv_cache.park_export"),
+                        },
+                    );
+                    for b in 0..batch_planes {
+                        let p = plane_idx + b;
+                        let layer = p / 2;
+                        let is_v = (p % 2) == 1;
+                        let src = if is_v {
+                            &self.v_buffers[layer]
+                        } else {
+                            &self.k_buffers[layer]
+                        };
+                        let src_off = src.offset() + (cur_tok * bpt) as u64;
+                        let dst_off = staging.offset() + (b as u64) * region_stride;
+                        encoder.copy_buffer_to_buffer(
+                            src.buffer(),
+                            src_off,
+                            staging.buffer(),
+                            dst_off,
+                            plane_bytes,
+                        );
+                    }
+                    self.gpu.queue.submit(Some(encoder.finish()));
+
+                    let buf = staging.buffer();
+                    let start = staging.offset();
+                    let slice = buf.slice(start..start + staging.size());
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    slice.map_async(crate::wgpu::MapMode::Read, move |r| {
+                        let _ = tx.send(r);
+                    });
+                    let _unmap = UnmapOnDrop(buf);
+                    self.gpu
+                        .device
+                        .poll(crate::wgpu::PollType::Wait {
+                            submission_index: None,
+                            timeout: None,
+                        })
+                        .map_err(|e| format!("GPU poll failed during KV export: {e:?}"))?;
+                    rx.recv()
+                        .map_err(|e| format!("KV export map channel closed: {e}"))?
+                        .map_err(|e| format!("KV export buffer map failed: {e}"))?;
+
+                    let view = slice.get_mapped_range();
+                    for b in 0..batch_planes {
+                        let p = plane_idx + b;
+                        let layer = p / 2;
+                        let is_v = (p % 2) == 1;
+                        let reg_off = b * (region_stride as usize);
+                        let bytes = &view[reg_off..reg_off + (plane_bytes as usize)];
+                        if is_v {
+                            dst.v_layers[layer].extend_from_slice(bytes);
+                        } else {
+                            dst.k_layers[layer].extend_from_slice(bytes);
+                        }
+                    }
+                    drop(view);
+
+                    plane_idx += batch_planes;
+                }
+
+                cur_tok += step_toks;
+            }
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                dst.len = target_len;
+                debug_assert!(dst.k_layers.iter().all(|k| k.len() == target_len * bpt));
+                debug_assert!(dst.v_layers.iter().all(|v| v.len() == target_len * bpt));
+                Ok(())
+            }
+            Err(e) => {
+                dst.truncate(start_tok);
+                Err(e)
+            }
+        }
+    }
+
+    /// Restore `[0 .. restore_len)` from a System-RAM [`ParkedKvData`] snapshot
+    /// into this GPU KV cache, flushing staged DMA writes every 64 MiB so peak
+    /// wgpu staging memory stays bounded and no single submission trips TDR.
+    pub fn try_import_prefix(
+        &mut self,
+        src: &ParkedKvData,
+        restore_len: usize,
+    ) -> Result<(), String> {
+        const FLUSH_BYTES: usize = 64 * 1024 * 1024;
+
+        if !src.matches_shape(self) {
+            return Err("parked KV snapshot shape does not match GpuKvCache".to_string());
+        }
+        if restore_len > src.len() {
+            return Err(format!(
+                "restore_len ({restore_len}) exceeds parked snapshot len ({})",
+                src.len()
+            ));
+        }
+        if restore_len > self.max_seq_len {
+            return Err(format!(
+                "restore_len ({restore_len}) exceeds GpuKvCache max_seq_len ({})",
+                self.max_seq_len
+            ));
+        }
+        if restore_len == 0 {
+            self.len = 0;
+            return Ok(());
+        }
+
+        let copy_bytes = restore_len * self.bytes_per_token();
+        let mut staged_bytes = 0usize;
+        for i in 0..self.n_layers {
+            self.k_buffers[i].write(&self.gpu.queue, &src.k_layers[i][..copy_bytes]);
+            self.v_buffers[i].write(&self.gpu.queue, &src.v_layers[i][..copy_bytes]);
+            staged_bytes += copy_bytes * 2;
+            if staged_bytes >= FLUSH_BYTES {
+                self.gpu.queue.submit(std::iter::empty());
+                self.gpu
+                    .device
+                    .poll(crate::wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    })
+                    .map_err(|e| format!("GPU poll failed during KV import: {e:?}"))?;
+                staged_bytes = 0;
+            }
+        }
+        if staged_bytes > 0 {
+            self.gpu.queue.submit(std::iter::empty());
+            self.gpu
+                .device
+                .poll(crate::wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .map_err(|e| format!("GPU poll failed during KV import: {e:?}"))?;
+        }
+        self.len = restore_len;
+        Ok(())
+    }
+}
+
+/// System-RAM snapshot of a [`GpuKvCache`]'s occupied prefix `[0..len)` (packed
+/// f16 K and V bytes per layer).
+#[derive(Clone, Debug)]
+pub struct ParkedKvData {
+    n_layers: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    len: usize,
+    k_layers: Vec<Vec<u8>>,
+    v_layers: Vec<Vec<u8>>,
+}
+
+impl ParkedKvData {
+    /// Create an empty System-RAM KV buffer matching `cache`'s dimensions.
+    pub fn new_for(cache: &GpuKvCache) -> Self {
+        let n_layers = cache.n_layers();
+        Self {
+            n_layers,
+            n_kv_heads: cache.n_kv_heads(),
+            head_dim: cache.head_dim(),
+            len: 0,
+            k_layers: vec![Vec::new(); n_layers],
+            v_layers: vec![Vec::new(); n_layers],
+        }
+    }
+
+    /// Create an empty System-RAM KV buffer with explicit dimensions (usable in
+    /// pure CPU pool-eviction unit tests without a GPU).
+    pub fn with_shape(n_layers: usize, n_kv_heads: usize, head_dim: usize) -> Self {
+        Self {
+            n_layers,
+            n_kv_heads,
+            head_dim,
+            len: 0,
+            k_layers: vec![Vec::new(); n_layers],
+            v_layers: vec![Vec::new(); n_layers],
+        }
+    }
+
+    /// Synthetic zero-filled snapshot of `len` tokens (for CPU unit tests of
+    /// RAM byte budgeting and LRU eviction).
+    pub fn synthetic(n_layers: usize, n_kv_heads: usize, head_dim: usize, len: usize) -> Self {
+        let bpt = n_kv_heads * head_dim * 2;
+        Self {
+            n_layers,
+            n_kv_heads,
+            head_dim,
+            len,
+            k_layers: vec![vec![0u8; len * bpt]; n_layers],
+            v_layers: vec![vec![0u8; len * bpt]; n_layers],
+        }
+    }
+
+    /// Whether this snapshot matches `cache`'s layer and KV-head geometry.
+    pub fn matches_shape(&self, cache: &GpuKvCache) -> bool {
+        self.n_layers == cache.n_layers()
+            && self.n_kv_heads == cache.n_kv_heads()
+            && self.head_dim == cache.head_dim()
+    }
+
+    /// Number of token positions currently stored in System RAM.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// True when zero token positions are stored.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Byte stride of one token position in a single K or V layer buffer.
+    pub fn bytes_per_token(&self) -> usize {
+        self.n_kv_heads * self.head_dim * 2
+    }
+
+    /// Total K+V payload bytes currently stored across all layers.
+    pub fn kv_bytes(&self) -> usize {
+        2 * self.n_layers * self.len * self.bytes_per_token()
+    }
+
+    /// Rewind this snapshot in O(1) to `new_len` (`<= self.len`), shrinking
+    /// underlying layer allocations when over-provisioned by >2x.
+    pub fn truncate(&mut self, new_len: usize) {
+        let new_len = new_len.min(self.len);
+        let keep_bytes = new_len * self.bytes_per_token();
+        let shrink_threshold = keep_bytes.saturating_mul(2).max(64 * 1024);
+        for k in &mut self.k_layers {
+            k.truncate(keep_bytes);
+            if k.capacity() > shrink_threshold {
+                k.shrink_to(keep_bytes);
+            }
+        }
+        for v in &mut self.v_layers {
+            v.truncate(keep_bytes);
+            if v.capacity() > shrink_threshold {
+                v.shrink_to(keep_bytes);
+            }
+        }
+        self.len = new_len;
+    }
 }
 
 impl std::fmt::Debug for GpuKvCache {
@@ -319,5 +652,89 @@ mod tests {
             cache.k_layer(0) as *const _,
             cache.k_layer(1) as *const _,
         ));
+    }
+
+    #[test]
+    fn park_export_incremental_append_truncate_and_import_roundtrip() {
+        let Some(gpu) = GpuDevice::try_new() else { return };
+        let gpu = Arc::new(gpu);
+
+        let n_layers = 3usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 8usize;
+        let max_seq = 32usize;
+        let mut src = GpuKvCache::new(gpu.clone(), n_layers, n_kv_heads, head_dim, max_seq);
+        let bpt = src.bytes_per_token();
+
+        let pattern_byte = |layer: usize, is_v: bool, tok: usize, byte_idx: usize, gen_tag: u8| -> u8 {
+            ((layer as u32 * 37)
+                ^ (if is_v { 0xA5 } else { 0x5A })
+                ^ (tok as u32 * 13)
+                ^ (byte_idx as u32 * 7)
+                ^ (gen_tag as u32)) as u8
+        };
+
+        let upload_range = |cache: &mut GpuKvCache, from: usize, to: usize, tag: u8| {
+            for layer in 0..n_layers {
+                let mut k_data = Vec::with_capacity((to - from) * bpt);
+                let mut v_data = Vec::with_capacity((to - from) * bpt);
+                for tok in from..to {
+                    for bi in 0..bpt {
+                        k_data.push(pattern_byte(layer, false, tok, bi, tag));
+                        v_data.push(pattern_byte(layer, true, tok, bi, tag));
+                    }
+                }
+                cache.k_layer(layer).write_at(&cache.gpu().queue, (from * bpt) as u64, &k_data);
+                cache.v_layer(layer).write_at(&cache.gpu().queue, (from * bpt) as u64, &v_data);
+            }
+            cache.truncate(from);
+            cache.advance(to - from);
+        };
+
+        // 1. Export initial [0..10) tokens into System RAM.
+        upload_range(&mut src, 0, 10, 1);
+        let mut parked = ParkedKvData::new_for(&src);
+        src.try_export_into(&mut parked, 0, 10).unwrap();
+        assert_eq!(parked.len(), 10);
+        assert_eq!(parked.kv_bytes(), 2 * n_layers * 10 * bpt);
+
+        // 2. Append [10..16) on GPU (simulating a 6-token MultiSlice quantum)
+        // and delta-export ONLY [10..16) (`common_prefix = 10`).
+        upload_range(&mut src, 10, 16, 1);
+        src.try_export_into(&mut parked, 10, 16).unwrap();
+        assert_eq!(parked.len(), 16);
+
+        // 3. Import all 16 tokens into a brand-new GpuKvCache and verify
+        // byte-for-byte identity across every layer's K and V buffers.
+        let mut restored = GpuKvCache::new(gpu, n_layers, n_kv_heads, head_dim, max_seq);
+        restored.try_import_prefix(&parked, 16).unwrap();
+        assert_eq!(restored.seq_len(), 16);
+
+        let mut verify = ParkedKvData::new_for(&restored);
+        restored.try_export_into(&mut verify, 0, 16).unwrap();
+        assert_eq!(parked.k_layers, verify.k_layers);
+        assert_eq!(parked.v_layers, verify.v_layers);
+
+        // 4. Simulate a branched history: rewind to common_prefix = 6, write
+        // new tokens [6..12) with tag=2, delta-export, and verify [0..6) has
+        // tag=1 while [6..12) has tag=2.
+        upload_range(&mut src, 6, 12, 2);
+        src.try_export_into(&mut parked, 6, 12).unwrap();
+        assert_eq!(parked.len(), 12);
+        for layer in 0..n_layers {
+            for tok in 0..12 {
+                let expected_tag = if tok < 6 { 1 } else { 2 };
+                for bi in 0..bpt {
+                    assert_eq!(
+                        parked.k_layers[layer][tok * bpt + bi],
+                        pattern_byte(layer, false, tok, bi, expected_tag),
+                    );
+                    assert_eq!(
+                        parked.v_layers[layer][tok * bpt + bi],
+                        pattern_byte(layer, true, tok, bi, expected_tag),
+                    );
+                }
+            }
+        }
     }
 }

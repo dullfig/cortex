@@ -88,11 +88,24 @@ struct Cli {
     #[arg(long)]
     prefix_cache: bool,
 
-    /// Number of warm stateless KV prefix-cache slots (1..=64; default 4 when
-    /// `--prefix-cache` is set). Keyed by `x-graph-session-id` with
-    /// longest-prefix LRU fallback. Passing this flag implies `--prefix-cache`.
+    /// Number of warm stateless KV prefix-cache slots in GPU VRAM (1..=64;
+    /// default 4 when `--prefix-cache` is set). Keyed by `x-graph-session-id`
+    /// with longest-prefix LRU fallback. Passing this flag implies
+    /// `--prefix-cache`.
     #[arg(long)]
     prefix_cache_slots: Option<usize>,
+
+    /// Maximum idle named (`x-graph-session-id`) sessions parked in System RAM
+    /// when evicted from VRAM (0..=256; default 16 when `--prefix-cache` is
+    /// set; 0 disables System RAM parking). Passing > 0 implies `--prefix-cache`.
+    #[arg(long)]
+    prefix_cache_ram_slots: Option<usize>,
+
+    /// Maximum System RAM in MiB used to park evicted `x-graph-session-id` KV
+    /// caches (0..=262144; default 4096 MiB when `--prefix-cache` is set; 0
+    /// disables System RAM parking). Passing > 0 implies `--prefix-cache`.
+    #[arg(long)]
+    prefix_cache_ram_mb: Option<usize>,
 
     /// Maximum sequence length for KV cache.
     #[arg(long, default_value = "4096")]
@@ -426,8 +439,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // loads, so a misconfigured server fails in a second, not a minute.
     let api_key = cli.api_key_file.as_deref().map(crate::security::load_api_key).transpose()?;
     crate::security::check_exposure(&cli.bind, cli.tls_cert.is_some(), api_key.is_some(), cli.behind_proxy)?;
-    let (prefix_cache, prefix_cache_slots) =
-        crate::state::resolve_prefix_cache_config(cli.prefix_cache, cli.prefix_cache_slots)?;
+    let prefix_cfg = crate::state::resolve_prefix_cache_settings(
+        cli.prefix_cache,
+        cli.prefix_cache_slots,
+        cli.prefix_cache_ram_slots,
+        cli.prefix_cache_ram_mb,
+    )?;
 
     if cli.enable_test_hooks {
         if let Some(n) = std::env::var("CORTEX_TEST_PANIC_AFTER_TOKENS")
@@ -501,8 +518,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         gpu_gate: GpuGate::new(),
         composition: Mutex::new(None),
         stateless_kv: std::sync::Mutex::new(StatelessKvPool::new()),
-        prefix_cache,
-        prefix_cache_slots,
+        prefix_cache: prefix_cfg.enabled,
+        prefix_cache_slots: prefix_cfg.vram_slots,
+        prefix_cache_ram_slots: prefix_cfg.ram_slots,
+        prefix_cache_ram_bytes: prefix_cfg.ram_bytes,
         model_name: model_name.clone(),
         weights_sha256,
         weights_file,
@@ -644,8 +663,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tls = cli.tls_cert.is_some(),
         auth = api_key.is_some(),
         behind_proxy = cli.behind_proxy,
-        prefix_cache,
-        prefix_cache_slots = if prefix_cache { prefix_cache_slots } else { 0 },
+        prefix_cache = prefix_cfg.enabled,
+        prefix_cache_slots = if prefix_cfg.enabled { prefix_cfg.vram_slots } else { 0 },
+        prefix_cache_ram_slots = prefix_cfg.ram_slots,
+        prefix_cache_ram_mb = prefix_cfg.ram_bytes / (1024 * 1024),
         "cortex-server ready",
     );
 

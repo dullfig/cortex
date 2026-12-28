@@ -3255,14 +3255,28 @@ pub(crate) async fn chat_completions_stream(
     let inject_for_gen = inject_deltas;
     // Check out this session's (or longest-prefix) persistent stateless KV
     // cache slot to skip re-prefilling unchanged prefixes across turns and
-    // avoid per-request 272–544 MB Vulkan heap churn.
-    let mut cache = state
-        .checkout_stateless_kv_for(
+    // avoid per-request 272–544 MB Vulkan heap churn. Wrapped in
+    // `block_in_place` on multi-thread runtimes because swapping an evicted
+    // session between VRAM and System RAM performs synchronous PCIe DMA.
+    let allow_stream_prefix = inject_for_gen.is_empty();
+    let mut cache = if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(|| {
+            state.checkout_stateless_kv_for(
+                session_id.as_deref(),
+                &prompt_tokens,
+                allow_stream_prefix,
+            )
+        })
+    } else {
+        state.checkout_stateless_kv_for(
             session_id.as_deref(),
             &prompt_tokens,
-            inject_for_gen.is_empty(),
+            allow_stream_prefix,
         )
-        .map_err(vram_exhausted_err)?;
+    }
+    .map_err(vram_exhausted_err)?;
     // Structured output: the guide plans its close against the tokens this
     // stream can really produce (`max_tokens + critical_section_tokens` when a
     // critical-section grace budget is set, bounded by the context left).
