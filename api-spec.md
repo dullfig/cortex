@@ -526,6 +526,36 @@ unauthenticated.
 With a key set, the built-in `/chat` page cannot authenticate (it sends no
 token); use it on a loopback server without a key.
 
+### `GET /v1/capabilities`
+
+Announces the engine identity, supported GGUF architectures and quantizations,
+and active protocol/memory-tier feature flags (shared across local engines such
+as `cortex` and `ternary-rs` so multi-engine routers like `MultiSlice` and
+`uni-graph` can route GGUFs and features uniformly):
+
+```json
+{
+  "engine": "cortex",
+  "version": "1.2.0",
+  "formats": ["gguf"],
+  "architectures": ["llama", "mistral", "mistral3", "devstral", "qwen", "qwen2", "qwen3", "phi3", "..."],
+  "quantizations": ["F32", "F16", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"],
+  "features": {
+    "streaming": true,
+    "tools": true,
+    "response_format": true,
+    "tokenize": true,
+    "prefix_cache": true,
+    "ram_parking": true,
+    "time_slice": true
+  }
+}
+```
+
+`features.prefix_cache` and `features.ram_parking` reflect whether warm KV
+prefix caching and System-RAM parking are active on this running server
+instance (`--prefix-cache` / `--prefix-cache-slots`).
+
 ### `GET /health`
 
 For cloud-expert to poll during provisioning.

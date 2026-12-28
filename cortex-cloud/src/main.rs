@@ -357,6 +357,29 @@ async fn list_models(
     })
 }
 
+async fn capabilities(
+    State(state): State<Arc<ServerState>>,
+) -> Json<CapabilitiesResponse> {
+    Json(CapabilitiesResponse {
+        engine: "cortex",
+        version: CORTEX_API_VERSION,
+        formats: vec!["gguf"],
+        architectures: SUPPORTED_ARCHITECTURES.to_vec(),
+        quantizations: SUPPORTED_QUANTIZATIONS.to_vec(),
+        features: EngineFeatures {
+            streaming: true,
+            tools: true,
+            response_format: true,
+            tokenize: true,
+            prefix_cache: state.prefix_cache,
+            ram_parking: state.prefix_cache
+                && state.prefix_cache_ram_slots > 0
+                && state.prefix_cache_ram_bytes > 0,
+            time_slice: true,
+        },
+    })
+}
+
 /// Prometheus text-format metrics. Served at `GET /metrics`.
 /// Pulls counters/histograms from `state.metrics`. New metrics belong
 /// in `metrics.rs` — see the module doc for the no-phantom rule.
@@ -632,13 +655,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Build router: always include completions, models, health, metrics.
+    // Build router: always include completions, models, capabilities, health, metrics.
     // Cache and retrieve endpoints are conditional on startup flags.
     let mut app = Router::new()
         .route(crate::http_api::CHAT_COMPLETIONS, post(chat_completions))
         .route(crate::http_api::TOKENIZE, post(tokenize))
         .route("/v1/detokenize", post(detokenize))
         .route(crate::http_api::MODELS, get(list_models))
+        .route(crate::http_api::CAPABILITIES, get(capabilities))
         .route(crate::http_api::HEALTH, get(health))
         .route("/chat", get(chat_ui))
         .route("/metrics", get(metrics_endpoint));

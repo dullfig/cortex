@@ -14,7 +14,9 @@ use cortex::compute::wgpu_backend::{
     DEFAULT_WINDOWS_OS_RESERVE_MB,
 };
 use cortex::device_probe::{self, Backend, DeviceProfile, DeviceType};
-use cortex::GgufFile;
+use cortex::{GgufError, GgufFile};
+
+use crate::api::{CORTEX_API_VERSION, SUPPORTED_ARCHITECTURES};
 
 const MB: u64 = 1024 * 1024;
 const KV_ALIGN: u64 = 256;
@@ -22,6 +24,8 @@ const KV_ALIGN: u64 = 256;
 #[derive(Debug, Serialize)]
 pub(crate) struct ProbeReport {
     pub(crate) schema_version: u32,
+    pub(crate) engine: &'static str,
+    pub(crate) version: &'static str,
     pub(crate) os: &'static str,
     pub(crate) os_vram_reserve_mb: u64,
     pub(crate) selected_gpu_index: Option<usize>,
@@ -60,6 +64,8 @@ pub(crate) struct ModelProbeEntry {
     pub(crate) unsupported_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) architecture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) quantization: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) model_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,6 +243,23 @@ pub(crate) fn classify_model_fit(
     }
 }
 
+fn dominant_weight_quantization(gguf: &GgufFile) -> Option<String> {
+    use std::collections::HashMap;
+    let mut counts: HashMap<u32, (cortex::GgmlType, u64)> = HashMap::new();
+    for (name, info) in gguf.tensors() {
+        if name.starts_with("blk.") && info.shape.len() == 2 {
+            let entry = counts
+                .entry(info.ggml_type as u32)
+                .or_insert((info.ggml_type, 0));
+            entry.1 += info.n_elements;
+        }
+    }
+    counts
+        .into_values()
+        .max_by_key(|&(_, elems)| elems)
+        .map(|(ty, _)| format!("{ty:?}"))
+}
+
 fn probe_one_gguf(path: &Path, has_gpu: bool, usable_bytes: u64) -> ModelProbeEntry {
     let file_name = path
         .file_name()
@@ -256,6 +279,7 @@ fn probe_one_gguf(path: &Path, has_gpu: bool, usable_bytes: u64) -> ModelProbeEn
             supported: false,
             unsupported_reason: Some(reason.clone()),
             architecture: None,
+            quantization: None,
             model_name: None,
             n_layers: None,
             n_heads: None,
@@ -278,7 +302,12 @@ fn probe_one_gguf(path: &Path, has_gpu: bool, usable_bytes: u64) -> ModelProbeEn
 
     let gguf = match GgufFile::open(path) {
         Ok(g) => g,
-        Err(e) => return fail_entry(format!("Invalid GGUF header: {e}")),
+        Err(GgufError::UnsupportedTensorType(code @ (34..=36))) => {
+            return fail_entry(format!(
+                "1.58-bit ternary quantization (ggml type {code}) is served by ternary-rs, not float cortex"
+            ));
+        }
+        Err(e) => return fail_entry(format!("Invalid or unsupported GGUF header: {e}")),
     };
     let config = match gguf.model_config() {
         Ok(c) => c,
@@ -290,9 +319,26 @@ fn probe_one_gguf(path: &Path, has_gpu: bool, usable_bytes: u64) -> ModelProbeEn
         .and_then(|v| v.as_str())
         .unwrap_or("llama")
         .to_string();
+    let quantization = dominant_weight_quantization(&gguf);
 
     let mut unsupported_reason: Option<String> = None;
-    if let Err(e) = config.validate() {
+    if arch == "bitnet"
+        || gguf.tensor_info("blk.0.attn_sub_norm.weight").is_some()
+        || gguf.tensor_info("blk.0.ffn_sub_norm.weight").is_some()
+    {
+        unsupported_reason = Some(
+            "1.58-bit BitNet/SubLN architecture is served by ternary-rs, not float cortex"
+                .to_string(),
+        );
+    } else if config.expert_count.is_some_and(|n| n > 0) {
+        unsupported_reason = Some(
+            "MoE models (expert_count > 0) are not yet supported on GpuEngine".to_string(),
+        );
+    } else if !SUPPORTED_ARCHITECTURES.contains(&arch.as_str()) {
+        unsupported_reason = Some(format!(
+            "Unsupported GGUF architecture '{arch}'"
+        ));
+    } else if let Err(e) = config.validate() {
         unsupported_reason = Some(e.to_string());
     } else if let Err(e) = cortex::loader::rope_layout_for(&arch) {
         unsupported_reason = Some(e.to_string());
@@ -365,6 +411,7 @@ fn probe_one_gguf(path: &Path, has_gpu: bool, usable_bytes: u64) -> ModelProbeEn
         supported,
         unsupported_reason,
         architecture: Some(arch),
+        quantization,
         model_name: config.model_name,
         n_layers: Some(config.n_layers),
         n_heads: Some(config.n_heads),
@@ -464,6 +511,8 @@ pub(crate) fn run_probe_json(
 
     let report = ProbeReport {
         schema_version: 1,
+        engine: "cortex",
+        version: CORTEX_API_VERSION,
         os: std::env::consts::OS,
         os_vram_reserve_mb: os_reserve_mb,
         selected_gpu_index,
@@ -531,5 +580,71 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(choose_primary_gpu(&[igpu, sw, dgpu]), Some(2));
+
+        // Capabilities response serializes flat boolean features and excludes
+        // 1.58-bit ternary architectures/quantizations served by ternary-rs.
+        let caps = serde_json::to_value( crate::api::CapabilitiesResponse {
+            engine: "cortex",
+            version: CORTEX_API_VERSION,
+            formats: vec!["gguf"],
+            architectures: SUPPORTED_ARCHITECTURES.to_vec(),
+            quantizations: crate::api::SUPPORTED_QUANTIZATIONS.to_vec(),
+            features: crate::api::EngineFeatures {
+                streaming: true,
+                tools: true,
+                response_format: true,
+                tokenize: true,
+                prefix_cache: true,
+                ram_parking: true,
+                time_slice: true,
+            },
+        })
+        .unwrap();
+        assert_eq!(caps["engine"], "cortex");
+        assert_eq!(caps["version"], "1.2.0");
+        assert_eq!(caps["formats"], serde_json::json!(["gguf"]));
+        assert!(!SUPPORTED_ARCHITECTURES.contains(&"bitnet"));
+        assert!(!crate::api::SUPPORTED_QUANTIZATIONS.contains(&"I2_S"));
+        assert!(!crate::api::SUPPORTED_QUANTIZATIONS.contains(&"TQ1_0"));
+        assert_eq!(caps["features"]["tools"], true);
+        assert_eq!(caps["features"]["time_slice"], true);
+        assert_eq!(caps["features"]["ram_parking"], true);
+    }
+
+    #[test]
+    fn probe_rejects_ternary_ggml_types_cleanly() {
+        // Minimal GGUF v3 header with 1 tensor whose ggml_type is 36 (`I2_S`).
+        let name = b"blk.0.attn_q.weight";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // tensor_count = 1
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // kv_count = 0
+        bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(&2u32.to_le_bytes()); // n_dims = 2
+        bytes.extend_from_slice(&64u64.to_le_bytes());
+        bytes.extend_from_slice(&64u64.to_le_bytes());
+        bytes.extend_from_slice(&36u32.to_le_bytes()); // I2_S = 36
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // offset = 0
+        bytes.resize(512, 0u8);
+
+        let path = std::env::temp_dir()
+            .join(format!("cortex-probe-ternary-{}.gguf", uuid::Uuid::new_v4()));
+        std::fs::write(&path, &bytes).unwrap();
+        let entry = probe_one_gguf(&path, true, 8192 * MB);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(!entry.supported);
+        assert_eq!(entry.fit, "red");
+        assert!(
+            entry
+                .unsupported_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("1.58-bit ternary quantization (ggml type 36)"),
+            "unexpected unsupported_reason: {:?}",
+            entry.unsupported_reason
+        );
     }
 }
