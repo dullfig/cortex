@@ -27,26 +27,46 @@ use crate::shims::*;
 use crate::chat::*;
 use crate::cache::*;
 
-/// Body of `POST /v1/chat/completions`.
+/// Stop sequences for `POST /v1/chat/completions`: one string or up to 16.
 ///
 /// # Arguments
-/// Contract fields: `messages` ([`ChatMessage`]s), `max_tokens`,
-/// `temperature`, `seed` (same weights, prompt, settings and seed give the
-/// same reply), `timeout_ms` (1 to 86400000: a deadline for the whole
-/// request, GPU queueing included), `response_format`. Other fields exist
-/// for internal clients and are not part of the contract.
+/// In JSON (untagged): either a single non-empty stop string (`"stop": "\n"`)
+/// or an array of 1 to 16 non-empty strings (`"stop": ["\nUser:", "<END>"]`),
+/// each at most 256 bytes.
 ///
 /// # Returns
-/// Not applicable (request body).
+/// Not applicable (request field).
 ///
 /// # Errors
-/// Malformed JSON is a `400`, a field of the wrong type a `422`, both
-/// before any generation. Unknown fields are ignored.
-/// OpenAI-compatible `stop` field: either a single stop string or an array.
+/// `400 invalid_stop` when a stop string is empty, longer than 256 bytes, or
+/// more than 16 strings are supplied.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(untagged)]
 pub enum StopParam {
+    /// A single stop sequence (`"stop": "\n"`).
+    ///
+    /// # Arguments
+    /// One non-empty UTF-8 stop string of at most 256 bytes.
+    ///
+    /// # Returns
+    /// A [`StopParam`] matching that single stop sequence.
+    ///
+    /// # Errors
+    /// Rejected by request validation with `400 invalid_stop` when empty or
+    /// longer than 256 bytes.
     Single(String),
+    /// Up to 16 stop sequences (`"stop": ["\nUser:", "<END>"]`).
+    ///
+    /// # Arguments
+    /// A list of 1 to 16 non-empty UTF-8 stop strings, each at most 256 bytes.
+    ///
+    /// # Returns
+    /// A [`StopParam`] matching the earliest occurring sequence in the list.
+    ///
+    /// # Errors
+    /// Rejected by request validation with `400 invalid_stop` when more than
+    /// 16 strings are given, or when any string is empty or longer than 256
+    /// bytes.
     Multiple(Vec<String>),
 }
 
@@ -59,6 +79,38 @@ impl StopParam {
     }
 }
 
+/// Body of `POST /v1/chat/completions`.
+///
+/// # Arguments
+/// Contract JSON fields: `messages` (non-empty list of [`ChatMessage`]s),
+/// `max_tokens` (`>= 1`, default `2048`), `temperature` (`0.0..=2.0`, default
+/// `0.7`; `0` = greedy), `top_p` (`(0.0, 1.0]`, optional; default `0.95` when
+/// sampling), `top_k` (`>= 1`, optional; default `40` when sampling),
+/// `repetition_penalty` (`>= 1.0`, optional; default `1.0` = disabled, applied
+/// over a 64-token window), `stop` (optional [`StopParam`]), `seed` (optional
+/// `u64`; same weights, prompt, settings and seed give the same reply),
+/// `timeout_ms` (`1..=86400000`, optional; deadline for the whole request, GPU
+/// queueing included), `stream` (`bool`, default `false`; SSE
+/// `chat.completion.chunk` stream ending in `data: [DONE]`), `tools` (optional
+/// list of [`Tool`] definitions; mutually exclusive with `response_format`),
+/// `response_format` (`{"type": "json_schema", ...}` or
+/// `{"type": "json_object"}`; mutually exclusive with `tools`),
+/// `continue_final_message` (`bool`, default `false`; requires final message
+/// `role: "assistant"` and leaves that turn open without an end-of-turn token
+/// so a preempted slice resumes bit-for-bit from its warm KV prefix), and
+/// `critical_section_tokens` (`0..=2048`, optional, default `0`; grace tokens
+/// allowed past `max_tokens` only when a slice expires inside an active
+/// tool-call JSON block, `response_format` schema, or split multi-byte UTF-8
+/// sequence). Other fields exist for internal clients and are not part of the
+/// contract.
+///
+/// # Returns
+/// Not applicable (request body).
+///
+/// # Errors
+/// Malformed JSON is a `400`, a field of the wrong type a `422`, and
+/// out-of-range or incompatible contract fields return `400`, all before any
+/// generation. Unknown fields are ignored.
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
     #[allow(dead_code)]
@@ -201,18 +253,27 @@ pub(crate) fn default_max_tokens() -> u32 { 2048 }
 
 pub(crate) fn default_temperature() -> f32 { 0.7 }
 
+pub(crate) fn default_tool_parameters() -> serde_json::Value {
+    serde_json::json!({ "type": "object", "properties": {} })
+}
+
 /// One turn of the conversation, in requests and in the reply.
 ///
 /// # Arguments
-/// `role` (`"system"`, `"user"` or `"assistant"`) and `content` (text).
-/// Client text is always encoded literally: it cannot forge the model's
-/// control tokens.
+/// JSON fields: `role` (`"system"`, `"user"`, `"assistant"`, or `"tool"`),
+/// `content` (text; optional on `"assistant"` turns carrying `tool_calls`;
+/// always encoded literally so client text cannot forge the model's control
+/// tokens), `tool_calls` (optional list of [`ToolCall`]s on `"assistant"`
+/// turns), and `tool_call_id` (optional call identifier matching an earlier
+/// [`ToolCall`] on `"tool"` result turns).
 ///
 /// # Returns
-/// In a reply: `role: "assistant"` and the generated `content`.
+/// In a reply: `role: "assistant"` with generated `content`, `tool_calls`, or
+/// both (leading prose plus `tool_calls`).
 ///
 /// # Errors
-/// None of its own.
+/// None of its own (`messages` as a whole must be non-empty, or
+/// `400 invalid_request`).
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ChatMessage {
     pub(crate) role: String,
@@ -224,6 +285,18 @@ pub struct ChatMessage {
     pub(crate) tool_call_id: Option<String>,
 }
 
+/// One callable tool offered to the model on `POST /v1/chat/completions`.
+///
+/// # Arguments
+/// JSON fields: `type` (must be `"function"`) and `function` (a
+/// [`ToolFunction`] describing the tool's name, optional description, and JSON
+/// Schema parameters).
+///
+/// # Returns
+/// Not applicable (request field).
+///
+/// # Errors
+/// `400 invalid_tools` when `type` is not `"function"`.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Tool {
     #[serde(rename = "type")]
@@ -231,13 +304,45 @@ pub struct Tool {
     pub(crate) function: ToolFunction,
 }
 
+/// Function signature inside a [`Tool`] definition.
+///
+/// # Arguments
+/// JSON fields: `name` (non-empty tool name), `description` (optional
+/// plain-text description, defaulting to `""`), and `parameters` (optional
+/// JSON Schema object describing the function's arguments, defaulting to
+/// `{"type": "object", "properties": {}}`).
+///
+/// # Returns
+/// Not applicable (request field).
+///
+/// # Errors
+/// `400 invalid_tools` when `name` is empty or blank, or when `parameters` is
+/// neither a JSON object nor `null`.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ToolFunction {
     pub(crate) name: String,
+    #[serde(default)]
     pub(crate) description: String,
+    #[serde(default = "default_tool_parameters")]
     pub(crate) parameters: serde_json::Value,
 }
 
+/// A tool invocation emitted by the assistant (or replayed in `messages`).
+///
+/// # Arguments
+/// When replaying an assistant tool-call turn in `messages`: `id`, `type`
+/// (`"function"`), and `function` ([`ToolCallFunction`]).
+///
+/// # Returns
+/// In a reply (`message.tool_calls` or SSE `choices[0].delta.tool_calls`, where
+/// each element also carries `index`):
+/// - `id`: call identifier (e.g. `"call_0"`) to echo in `tool_call_id`
+/// - `type`: `"function"`
+/// - `function`: [`ToolCallFunction`] with the called `name` and normalized
+///   JSON-object `arguments` string
+///
+/// # Errors
+/// None of its own.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ToolCall {
     pub(crate) id: String,
@@ -246,6 +351,19 @@ pub struct ToolCall {
     pub(crate) function: ToolCallFunction,
 }
 
+/// Function name and JSON arguments inside a [`ToolCall`].
+///
+/// # Arguments
+/// When replaying history in `messages`: `name` and `arguments` (a JSON-encoded
+/// object string).
+///
+/// # Returns
+/// `name` and `arguments`. `arguments` is always normalized to a valid JSON
+/// object string (`"{}"` when the call took no arguments, never `""` or
+/// double-stringified).
+///
+/// # Errors
+/// None of its own.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ToolCallFunction {
     pub(crate) name: String,
@@ -300,9 +418,12 @@ pub struct ChatResponse {
 /// Not applicable.
 ///
 /// # Returns
-/// `index`, `message` (a [`ChatMessage`]) and `finish_reason`: `"stop"` (the
-/// model finished) or `"length"` (`max_tokens` was reached; under
-/// `response_format` the JSON is still complete).
+/// `index` (`0`), `message` (a [`ChatMessage`]) and `finish_reason`:
+/// - `"stop"`: the model finished or matched a `stop` sequence
+/// - `"length"`: `max_tokens` (or the context window) was reached; under
+///   `response_format` the JSON is still complete
+/// - `"tool_calls"`: the model emitted one or more [`ToolCall`]s in
+///   `message.tool_calls`
 ///
 /// # Errors
 /// None of its own.
@@ -313,13 +434,14 @@ pub struct Choice {
     pub(crate) finish_reason: String,
 }
 
-/// Token counts of one chat completion.
+/// Token counts of one chat completion (non-streaming body and final SSE chunk).
 ///
 /// # Arguments
 /// Not applicable.
 ///
 /// # Returns
-/// `prompt_tokens`, `completion_tokens`, and `total_tokens`.
+/// `prompt_tokens`, `completion_tokens`, `total_tokens`, and
+/// `prompt_tokens_details` ([`PromptTokensDetails`]).
 ///
 /// # Errors
 /// None of its own.
@@ -328,6 +450,24 @@ pub struct Usage {
     pub(crate) prompt_tokens: u32,
     pub(crate) completion_tokens: u32,
     pub(crate) total_tokens: u32,
+    pub(crate) prompt_tokens_details: PromptTokensDetails,
+}
+
+/// Prompt-token reuse breakdown inside [`Usage`].
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `cached_tokens`: how many `prompt_tokens` were served directly from a warm
+/// KV prefix-cache slot without re-prefilling (`0` on a cold slot or when the
+/// server runs without `--prefix-cache`).
+///
+/// # Errors
+/// None of its own.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptTokensDetails {
+    pub(crate) cached_tokens: u32,
 }
 
 /// Reply of `GET /v1/models`.
@@ -416,6 +556,17 @@ pub struct HealthResponse {
     pub(crate) memory: HealthMemory,
 }
 
+/// Cache-pool and context-window summary inside a [`HealthResponse`].
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// `cache_pool_size`, `cache_pool_total_tokens`, and `max_seq_len` (the served
+/// context window in tokens).
+///
+/// # Errors
+/// None of its own.
 #[derive(Serialize)]
 pub struct HealthMemory {
     pub(crate) cache_pool_size: usize,

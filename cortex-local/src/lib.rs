@@ -52,6 +52,9 @@ pub const LOW_CONFIDENCE_THRESHOLD: f32 = 0.5;
 
 fn default_max_tokens() -> u32 { 2048 }
 fn default_temperature() -> f32 { 0.7 }
+fn default_tool_parameters() -> serde_json::Value {
+    serde_json::json!({ "type": "object", "properties": {} })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -74,7 +77,9 @@ pub struct Tool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolFunction {
     pub name: String,
+    #[serde(default)]
     pub description: String,
+    #[serde(default = "default_tool_parameters")]
     pub parameters: serde_json::Value,
 }
 

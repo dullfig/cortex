@@ -1,13 +1,14 @@
-# Cortex API (v1.0.0)
+# Cortex API (v1.1.0)
 
 ## Overview
-cortex is the HTTP contract other projects use to call the model server. Other projects never use it in-process, so a crash or out-of-memory in the model runtime cannot take the caller down, and the model can run on another machine. The API is the four endpoints and the JSON shapes they exchange, in the OpenAI wire format.
+cortex is the HTTP contract other projects use to call the model server. Other projects never use it in-process, so a crash or out-of-memory in the model runtime cannot take the caller down, and the model can run on another machine. The API is four endpoints, one optional session-affinity header, and the JSON and SSE shapes they exchange, in the OpenAI wire format. It was defined with MyERP (capsule c-020) and extended for local multi-agent loops and preemptive time-slicing with uni-graph and MultiSlice (Stage 1, capsules c-049, c-053, c-054). See `api-spec.md` for the full text.
 
 ## Getting started
 cortex has no import line. Callers send HTTP requests to the server.
 
-- **Transport and auth:** The server binds `127.0.0.1` by default. With `--api-key-file`, every request needs `Authorization: Bearer <key>`. With `--tls-cert` and `--tls-key`, the server speaks HTTPS only. A non-loopback bind without both refuses to start.
-- **Errors:** Every failure is a non-2xx status with a JSON body of the form `{"error": {"type": "<kind>", "message": "<text>", ...}}`. The kinds a caller can meet are `unauthorized` (401), `invalid_response_format`, `invalid_temperature`, `invalid_timeout`, `context_length_exceeded`, `input_too_long` (400), `request_timeout` (504), `vram_exhausted` (503), `internal_generation_error` (500), and a 503 from `/health` when the GPU device was lost.
+- **Transport and auth:** The server binds `127.0.0.1` by default. With `--api-key-file`, every request needs `Authorization: Bearer <key>`, and otherwise gets `401 unauthorized`. With `--tls-cert` and `--tls-key`, the server speaks HTTPS only. A non-loopback bind without both refuses to start.
+- **Session affinity (opt-in on the server):** By default, every prompt's KV state is wiped when the request finishes. When the server runs with `--prefix-cache` (or `--prefix-cache-slots <N>`), callers may send the `x-graph-session-id` header on chat completions to keep a warm KV prefix slot per session.
+- **Errors:** Every failure before streaming starts is a non-2xx status with a JSON body of the form `{"error": {"type": "<kind>", "message": "<text>", ...}}`. On an active SSE stream (`stream: true`), a mid-stream failure ends with a final `data: {"error": {...}}` chunk and no `data: [DONE]`. The kinds a caller can meet are `unauthorized` (401); `invalid_request`, `invalid_tools`, `invalid_session_id`, `invalid_response_format`, `invalid_temperature`, `invalid_sampling_param`, `invalid_stop`, `invalid_timeout`, `context_length_exceeded` and `input_too_long` (400); `request_timeout` (504, or a mid-stream error chunk); `vram_exhausted` (503); `internal_generation_error` (500, or a mid-stream error chunk); and a 503 from `/health` when the GPU device was lost.
 
 The smallest working call is a chat completion:
 
@@ -24,35 +25,69 @@ Add `-H "Authorization: Bearer <key>"` when the server runs with `--api-key-file
 ### `CHAT_COMPLETIONS`
 **Signature:** `pub const CHAT_COMPLETIONS: &str = "/v1/chat/completions";`
 
-**Purpose:** Chat completion: the model reads `messages` and writes one reply.
+**Purpose:** Chat completion: the model reads `messages` and writes one reply (JSON, or an SSE `chat.completion.chunk` stream), including tool calls and preemptive time-slice continuation.
 
-**Parameters:** The body is a `ChatRequest`. Contract fields:
+**Parameters:** The body is a `ChatRequest`. Optional request header: `SESSION_ID_HEADER` (`x-graph-session-id`), to bind the request to a warm KV prefix slot when `--prefix-cache` is enabled on the server. Contract fields on `ChatRequest`:
 - `messages`
 - `max_tokens` (default 2048)
 - `temperature` (default 0.7; 0 = greedy)
+- `top_p`
+- `top_k`
+- `repetition_penalty`
+- `stop`
 - `seed`
 - `timeout_ms`
+- `stream` (default `false`)
+- `tools`
 - `response_format`: `{"type": "json_schema", "json_schema": {"name": ..., "strict": true, "schema": {...}}}`, or `{"type": "json_object"}`
+- `continue_final_message`
+- `critical_section_tokens`
 
-Use it non-streaming (`stream` absent).
-
-**Returns:** `200` with a `ChatResponse`. Under `response_format`, the reply text always parses as JSON matching the schema.
+**Returns:**
+- When `stream` is `false` or omitted: `200 application/json` with a `ChatResponse`. Under `response_format`, the reply text always parses as JSON matching the schema. When the model invokes tools, `finish_reason` is `"tool_calls"` and `choices[0].message.tool_calls` holds the parsed `ToolCall`s, with normalized JSON-object `arguments`.
+- When `stream` is `true`: `200 text/event-stream` with `data: <json>` events, ending in `data: [DONE]`. Events are an opening role chunk, text deltas, keepalive chunks with `choices: []` while a candidate tool-call block is buffered, an optional tool-call chunk, and a final chunk with `finish_reason` and `usage`.
 
 **Errors:**
-- `400 invalid_response_format`: a schema keyword cortex does not support is named, never silently loosened.
+- `400 invalid_request`: empty `messages`, a 0-token prompt, `max_tokens: 0`, `continue_final_message: true` when the final message is not `"assistant"`, `critical_section_tokens` above 2048, or `tools` combined with `response_format`.
+- `400 invalid_tools`
+- `400 invalid_session_id`
+- `400 invalid_response_format`: an unsupported schema keyword is named, never silently loosened.
 - `400 invalid_temperature`
+- `400 invalid_sampling_param`
+- `400 invalid_stop`
 - `400 invalid_timeout`
 - `400 context_length_exceeded`
-- `504 request_timeout`: the deadline passed and generation was stopped.
-- `503 vram_exhausted`
-- `500 internal_generation_error`
+- `400 input_too_long`
 - `401 unauthorized`
+- `503 vram_exhausted`
+- `504 request_timeout`: the deadline passed and generation was stopped. On a stream, this is a `request_timeout` error event without `[DONE]`.
+- `500 internal_generation_error`: on a stream, an `error` event without `[DONE]`.
 
 **Example:**
 ```bash
 curl -X POST http://127.0.0.1:<port>/v1/chat/completions \
   -H "Content-Type: application/json" \
+  -H "x-graph-session-id: ug-3f2c9a1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f" \
   -d '{"messages":[{"role":"user","content":"Name a colour."}],"temperature":0}'
+```
+
+### `SESSION_ID_HEADER`
+**Signature:** `pub const SESSION_ID_HEADER: &str = "x-graph-session-id";`
+
+**Purpose:** Optional HTTP header on `CHAT_COMPLETIONS` that binds a conversation to a warm KV prefix-cache slot.
+
+**Parameters:** Header value matching `^[A-Za-z0-9._-]{1,128}$` (for example `ug-<uuidv4>`). Omit it on single-shot utility calls, so they share and recycle anonymous slots without evicting named agent sessions.
+
+**Returns:** Nothing. It is a request header. When the server runs with `--prefix-cache` (or `--prefix-cache-slots <N>`), prefix tokens reused from the session's slot are reported in `usage.prompt_tokens_details.cached_tokens`. When `--prefix-cache` is off (the default), the header is still validated and accepted, and `cached_tokens` is `0`.
+
+**Errors:** `400 invalid_session_id` when the header is empty, longer than 128 bytes, non-ASCII, or contains characters outside `[A-Za-z0-9._-]`.
+
+**Example:**
+```bash
+curl -X POST http://127.0.0.1:<port>/v1/chat/completions \
+  -H "x-graph-session-id: ug-3f2c9a1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f" \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Hello"}]}'
 ```
 
 ### `MODELS`
@@ -115,18 +150,26 @@ curl -X POST http://127.0.0.1:<port>/v1/tokenize \
 **Purpose:** Body of `POST /v1/chat/completions`.
 
 **Parameters:**
-- `messages`: a list of `ChatMessage`s
-- `max_tokens`
-- `temperature`
-- `seed`: the same weights, prompt, settings and seed give the same reply
-- `timeout_ms`: 1 to 86400000. A deadline for the whole request, GPU queueing included.
-- `response_format`
+- `messages`: a non-empty list of `ChatMessage`s
+- `max_tokens`: `>= 1`, default `2048`
+- `temperature`: `0.0` to `2.0`, default `0.7`; `0` = greedy
+- `top_p`: `(0.0, 1.0]`, optional; default `0.95` when sampling
+- `top_k`: `>= 1`, optional; default `40` when sampling
+- `repetition_penalty`: `>= 1.0`, optional; default `1.0` (disabled), applied over a 64-token window
+- `stop`: optional `StopParam`
+- `seed`: optional `u64`. The same weights, prompt, settings and seed give the same reply.
+- `timeout_ms`: `1` to `86400000`, optional. A deadline for the whole request, GPU queueing included.
+- `stream`: `bool`, default `false`. When `true`, the reply is an SSE `chat.completion.chunk` stream ending in `data: [DONE]`.
+- `tools`: optional list of `Tool` definitions. Mutually exclusive with `response_format`.
+- `response_format`: `{"type": "json_schema", ...}` or `{"type": "json_object"}`. Mutually exclusive with `tools`.
+- `continue_final_message`: `bool`, default `false`. Requires the final message to have `role: "assistant"`, and leaves that turn open without an end-of-turn token, so a preempted slice resumes bit-for-bit from its warm KV prefix.
+- `critical_section_tokens`: `0` to `2048`, optional, default `0`. Grace tokens allowed past `max_tokens` only when a slice expires inside an active tool-call JSON block, a `response_format` schema, or a split multi-byte UTF-8 sequence.
 
 Other fields exist for internal clients and are not part of the contract.
 
-**Returns:** nothing (request body).
+**Returns:** Nothing. It is a request body.
 
-**Errors:** Malformed JSON is a `400`, and a field of the wrong type is a `422`. Both happen before any generation. Unknown fields are ignored.
+**Errors:** Malformed JSON is a `400`, and a field of the wrong type is a `422`. Out-of-range or incompatible contract fields return `400`. All of these happen before any generation. Unknown fields are ignored.
 
 **Example:**
 ```json
@@ -142,22 +185,144 @@ Other fields exist for internal clients and are not part of the contract.
 }
 ```
 
+### `StopParam`
+**Signature:** `pub enum StopParam`
+
+**Purpose:** Stop sequences for `POST /v1/chat/completions`: one string or up to 16.
+
+**Parameters:** In JSON (untagged), either a single non-empty stop string (`"stop": "\n"`), or an array of 1 to 16 non-empty strings (`"stop": ["\nUser:", "<END>"]`), each at most 256 bytes.
+
+**Returns:** Nothing. It is a request field.
+
+**Errors:** `400 invalid_stop` when a stop string is empty, longer than 256 bytes, or when more than 16 strings are supplied.
+
+**Example:**
+```json
+{"stop": ["\nUser:", "<END>"]}
+```
+
+### `StopParam.Single`
+**Signature:** `Single(String)`
+
+**Purpose:** A single stop sequence (`"stop": "\n"`).
+
+**Parameters:** One non-empty UTF-8 stop string of at most 256 bytes.
+
+**Returns:** A `StopParam` matching that single stop sequence.
+
+**Errors:** Rejected by request validation with `400 invalid_stop` when empty or longer than 256 bytes.
+
+**Example:**
+```json
+{"stop": "\n"}
+```
+
+### `StopParam.Multiple`
+**Signature:** `Multiple(Vec<String>)`
+
+**Purpose:** Up to 16 stop sequences (`"stop": ["\nUser:", "<END>"]`).
+
+**Parameters:** A list of 1 to 16 non-empty UTF-8 stop strings, each at most 256 bytes.
+
+**Returns:** A `StopParam` matching the earliest occurring sequence in the list.
+
+**Errors:** Rejected by request validation with `400 invalid_stop` when more than 16 strings are given, or when any string is empty or longer than 256 bytes.
+
+**Example:**
+```json
+{"stop": ["\nUser:", "<END>"]}
+```
+
 ### `ChatMessage`
 **Signature:** `pub struct ChatMessage`
 
 **Purpose:** One turn of the conversation, in requests and in the reply.
 
 **Parameters:**
-- `role`: `"system"`, `"user"` or `"assistant"`
-- `content`: the text. Client text is always encoded literally, so it cannot forge the model's control tokens.
+- `role`: `"system"`, `"user"`, `"assistant"`, or `"tool"`
+- `content`: the text. Optional on `"assistant"` turns that carry `tool_calls`. Always encoded literally, so client text cannot forge the model's control tokens.
+- `tool_calls`: optional list of `ToolCall`s, on `"assistant"` turns
+- `tool_call_id`: optional call identifier matching an earlier `ToolCall`, on `"tool"` result turns
 
-**Returns:** In a reply, `role: "assistant"` and the generated `content`.
+**Returns:** In a reply, `role: "assistant"` with generated `content`, `tool_calls`, or both (leading prose plus `tool_calls`).
 
-**Errors:** none.
+**Errors:** none of its own. `messages` as a whole must be non-empty, or the request fails with `400 invalid_request`.
 
 **Example:**
 ```json
 {"role": "user", "content": "Hello"}
+```
+
+### `Tool`
+**Signature:** `pub struct Tool`
+
+**Purpose:** One callable tool offered to the model on `POST /v1/chat/completions`.
+
+**Parameters:**
+- `type`: must be `"function"`
+- `function`: a `ToolFunction` describing the tool's name, optional description, and JSON Schema parameters
+
+**Returns:** Nothing. It is a request field.
+
+**Errors:** `400 invalid_tools` when `type` is not `"function"`.
+
+**Example:**
+```json
+{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}
+```
+
+### `ToolFunction`
+**Signature:** `pub struct ToolFunction`
+
+**Purpose:** Function signature inside a `Tool` definition.
+
+**Parameters:**
+- `name`: non-empty tool name
+- `description`: optional plain-text description, defaulting to `""`
+- `parameters`: optional JSON Schema object describing the function's arguments, defaulting to `{"type": "object", "properties": {}}`
+
+**Returns:** Nothing. It is a request field.
+
+**Errors:** `400 invalid_tools` when `name` is empty or blank, or when `parameters` is neither a JSON object nor `null`.
+
+**Example:**
+```json
+{"name": "get_weather", "description": "Current weather for a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}
+```
+
+### `ToolCall`
+**Signature:** `pub struct ToolCall`
+
+**Purpose:** A tool invocation emitted by the assistant, or replayed in `messages`.
+
+**Parameters:** When replaying an assistant tool-call turn in `messages`: `id`, `type` (`"function"`), and `function` (a `ToolCallFunction`).
+
+**Returns:** In a reply (`message.tool_calls`, or SSE `choices[0].delta.tool_calls`, where each element also carries `index`):
+- `id`: the call identifier (e.g. `"call_0"`), to echo in `tool_call_id`
+- `type`: `"function"`
+- `function`: a `ToolCallFunction` with the called `name` and a normalized JSON-object `arguments` string
+
+**Errors:** none of its own.
+
+**Example:**
+```json
+{"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Oslo\"}"}}
+```
+
+### `ToolCallFunction`
+**Signature:** `pub struct ToolCallFunction`
+
+**Purpose:** Function name and JSON arguments inside a `ToolCall`.
+
+**Parameters:** When replaying history in `messages`: `name`, and `arguments` (a JSON-encoded object string).
+
+**Returns:** `name` and `arguments`. `arguments` is always normalized to a valid JSON object string: `"{}"` when the call took no arguments, never `""` or double-stringified.
+
+**Errors:** none of its own.
+
+**Example:**
+```json
+{"name": "get_weather", "arguments": "{\"city\":\"Oslo\"}"}
 ```
 
 ### `ChatResponse`
@@ -191,9 +356,15 @@ Other fields exist for internal clients and are not part of the contract.
 
 **Parameters:** none.
 
-**Returns:** `message` (a `ChatMessage`) and `finish_reason`: `"stop"` (the model finished) or `"length"` (`max_tokens` was reached; under `response_format`, the JSON is still complete).
+**Returns:**
+- `index`: `0`
+- `message`: a `ChatMessage`
+- `finish_reason`:
+  - `"stop"`: the model finished, or matched a `stop` sequence
+  - `"length"`: `max_tokens` (or the context window) was reached. Under `response_format`, the JSON is still complete.
+  - `"tool_calls"`: the model emitted one or more `ToolCall`s in `message.tool_calls`
 
-**Errors:** none.
+**Errors:** none of its own.
 
 **Example:**
 ```json
@@ -203,17 +374,33 @@ Other fields exist for internal clients and are not part of the contract.
 ### `Usage`
 **Signature:** `pub struct Usage`
 
-**Purpose:** Token counts of one chat completion.
+**Purpose:** Token counts of one chat completion, in the non-streaming body and in the final SSE chunk.
 
 **Parameters:** none.
 
-**Returns:** `prompt_tokens` and `completion_tokens`.
+**Returns:** `prompt_tokens`, `completion_tokens`, `total_tokens`, and `prompt_tokens_details` (a `PromptTokensDetails`).
 
-**Errors:** none.
+**Errors:** none of its own.
 
 **Example:**
 ```json
-{"prompt_tokens": 12, "completion_tokens": 1}
+{"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13, "prompt_tokens_details": {"cached_tokens": 0}}
+```
+
+### `PromptTokensDetails`
+**Signature:** `pub struct PromptTokensDetails`
+
+**Purpose:** Prompt-token reuse breakdown inside `Usage`.
+
+**Parameters:** none.
+
+**Returns:** `cached_tokens`: how many `prompt_tokens` were served directly from a warm KV prefix-cache slot without re-prefilling. It is `0` on a cold slot, or when the server runs without `--prefix-cache`.
+
+**Errors:** none of its own.
+
+**Example:**
+```json
+{"cached_tokens": 0}
 ```
 
 ### `ModelsResponse`
@@ -262,13 +449,29 @@ Other fields exist for internal clients and are not part of the contract.
 
 **Parameters:** none.
 
-**Returns:** `status` (`"ready"`, or `"device_lost"` with `error` naming the driver reason), `model`, `uptime_secs`, and `memory` (cache-pool counts and `max_seq_len`).
+**Returns:** `status` (`"ready"`, or `"device_lost"` with `error` naming the driver reason), `model`, `uptime_secs`, and `memory` (a `HealthMemory`).
 
 **Errors:** See `HEALTH`.
 
 **Example:** Abridged:
 ```json
 {"status": "ready", "model": "...", "uptime_secs": 120, "memory": {"max_seq_len": 4096}}
+```
+
+### `HealthMemory`
+**Signature:** `pub struct HealthMemory`
+
+**Purpose:** Cache-pool and context-window summary inside a `HealthResponse`.
+
+**Parameters:** none.
+
+**Returns:** `cache_pool_size`, `cache_pool_total_tokens`, and `max_seq_len` (the served context window, in tokens).
+
+**Errors:** none of its own.
+
+**Example:**
+```json
+{"cache_pool_size": 4, "cache_pool_total_tokens": 16384, "max_seq_len": 4096}
 ```
 
 ### `TokenizeRequest`
@@ -306,11 +509,15 @@ Other fields exist for internal clients and are not part of the contract.
 ```
 
 ## Changes since the last version
-v1.0.0 (first version)
+v1.1.0 (adds): existing callers keep working. No signature changed and no item was removed.
 
-- Added: the four endpoints, `CHAT_COMPLETIONS`, `MODELS`, `HEALTH` and `TOKENIZE`, and the JSON types they exchange: `ChatRequest`, `ChatMessage`, `ChatResponse`, `Choice`, `Usage`, `ModelsResponse`, `ModelEntry`, `HealthResponse`, `TokenizeRequest` and `TokenizeResponse`.
-- Changed: none.
-- Removed: none.
+- **Added:**
+  - the session-affinity header `SESSION_ID_HEADER`
+  - the stop-sequence type `StopParam`, with its variants `Single` and `Multiple`
+  - the tool-calling types `Tool`, `ToolFunction`, `ToolCall` and `ToolCallFunction`
+  - the usage detail types `PromptTokensDetails` and `HealthMemory`
+- **Changed:** the documented contract of `CHAT_COMPLETIONS`, `ChatRequest`, `ChatMessage`, `Choice` and `Usage`. The request gains sampling, streaming, tool and continuation fields. Streaming, tool calls and the `"tool_calls"` finish reason are now part of the contract. The error kinds are listed in full.
+- **Removed:** none.
 
 ## Not part of the API
-Everything the server mounts outside this contract is internal and may change without notice. This includes streaming, tools, detokenize, cache, retrieve and shim endpoints, `/metrics`, and `/chat`. cortex never writes request or reply content to disk, logs or metric labels.
+Everything the server mounts outside this contract is internal and may change without notice. This includes the detokenize, cache, retrieve and shim endpoints, `/metrics`, and `/chat`. cortex never writes request or reply content to disk, logs or metric labels (checked by `pinky/e2e/e2e_no_content_kept.py`).

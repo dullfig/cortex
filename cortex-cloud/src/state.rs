@@ -311,9 +311,7 @@ pub(crate) struct ServerState {
 pub(crate) const DEFAULT_PREFIX_CACHE_SLOTS: usize = 4;
 /// Upper bound on `--prefix-cache-slots`.
 pub(crate) const MAX_PREFIX_CACHE_SLOTS: usize = 64;
-/// Optional request header binding a stateless request to a warm KV prefix-cache
-/// slot (`^[A-Za-z0-9._-]{1,128}$`, e.g. `ug-<uuidv4>`).
-pub(crate) const SESSION_ID_HEADER: &str = "x-graph-session-id";
+pub(crate) use crate::http_api::SESSION_ID_HEADER;
 
 /// Resolve `--prefix-cache` and `--prefix-cache-slots` CLI flags into
 /// `(enabled, slot_count)`. Passing `--prefix-cache-slots N` implies
