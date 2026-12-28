@@ -7,6 +7,9 @@
 //! dependencies (`serde_json` with `preserve_order` + `thiserror` only;
 //! `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`).
 //!
+//! Import as `cortex-grammar` (workspace member at `modules/grammar`, or via
+//! `git = "https://github.com/dullfig/cortex", branch = "main"`).
+//!
 //! ## Three-step engine integration seam (`response_format`)
 //!
 //! 1. **Vocabulary index (once at model load):**
