@@ -5,7 +5,7 @@
 //! Shared across **Cortex** (`cortex-server`, `cortex-local`) and **Ternary-rs**
 //! (`bitnet-serve`) with zero GPU, GGUF, tokenizer, or HTTP framework
 //! dependencies (`serde_json` with `preserve_order` + `thiserror` only;
-//! `#![forbid(unsafe_code)]`).
+//! `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`).
 //!
 //! ## Three-step engine integration seam (`response_format`)
 //!
@@ -40,6 +40,7 @@
 //! [`tools::to_openai_tool_calls_json`] / [`tools::to_openai_stream_delta_json`]
 //! for extraction, SSE holdback, preemption safety, and wire serialization.
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod guide;
 mod matcher;
