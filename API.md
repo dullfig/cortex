@@ -1,13 +1,13 @@
-# Cortex API (v1.1.0)
+# Cortex API (v1.2.0)
 
 ## Overview
-cortex is the HTTP contract other projects use to call the model server. Other projects never use it in-process, so a crash or out-of-memory in the model runtime cannot take the caller down, and the model can run on another machine. The API is four endpoints, one optional session-affinity header, and the JSON and SSE shapes they exchange, in the OpenAI wire format. It was defined with MyERP (capsule c-020) and extended for local multi-agent loops and preemptive time-slicing with uni-graph and MultiSlice (Stage 1, capsules c-049, c-053, c-054). See `api-spec.md` for the full text.
+cortex is the HTTP contract other projects use to call the model server. Other projects never use it in-process, so a crash or out-of-memory in the model runtime cannot take the caller down, and the model can run on another machine. The API is five endpoints, one optional session-affinity header, and the JSON and SSE shapes they exchange, in the OpenAI wire format. It was defined with MyERP (capsule c-020) and extended for local multi-agent loops and preemptive time-slicing with uni-graph and MultiSlice (Stage 1, capsules c-049, c-053, c-054). See `api-spec.md` for the full text.
 
 ## Getting started
 cortex has no import line. Callers send HTTP requests to the server.
 
 - **Transport and auth:** The server binds `127.0.0.1` by default. With `--api-key-file`, every request needs `Authorization: Bearer <key>`, and otherwise gets `401 unauthorized`. With `--tls-cert` and `--tls-key`, the server speaks HTTPS only. A non-loopback bind without both refuses to start.
-- **Session affinity (opt-in on the server):** By default, every prompt's KV state is wiped when the request finishes. When the server runs with `--prefix-cache` (or `--prefix-cache-slots <N>`), callers may send the `x-graph-session-id` header on chat completions to keep a warm KV prefix slot per session.
+- **Session affinity (opt-in on the server):** By default, every prompt's KV state is wiped when the request finishes. When the server runs with `--prefix-cache` (or `--prefix-cache-slots <N>`, default 4 warm VRAM slots), callers may send the `x-graph-session-id` header on chat completions to keep a warm KV prefix slot per session.
 - **Errors:** Every failure before streaming starts is a non-2xx status with a JSON body of the form `{"error": {"type": "<kind>", "message": "<text>", ...}}`. On an active SSE stream (`stream: true`), a mid-stream failure ends with a final `data: {"error": {...}}` chunk and no `data: [DONE]`. The kinds a caller can meet are `unauthorized` (401); `invalid_request`, `invalid_tools`, `invalid_session_id`, `invalid_response_format`, `invalid_temperature`, `invalid_sampling_param`, `invalid_stop`, `invalid_timeout`, `context_length_exceeded` and `input_too_long` (400); `request_timeout` (504, or a mid-stream error chunk); `vram_exhausted` (503); `internal_generation_error` (500, or a mid-stream error chunk); and a 503 from `/health` when the GPU device was lost.
 
 The smallest working call is a chat completion:
@@ -142,6 +142,22 @@ curl http://127.0.0.1:<port>/health
 curl -X POST http://127.0.0.1:<port>/v1/tokenize \
   -H "Content-Type: application/json" \
   -d '{"text":"Summarise the attached report."}'
+```
+
+### `CAPABILITIES`
+**Signature:** `pub const CAPABILITIES: &str = "/v1/capabilities";`
+
+**Purpose:** Engine identity, supported GGUF architectures and quantizations, and active protocol/cache capabilities. It is shared across local engines such as `cortex` and `ternary-rs`, so multi-engine routers can route models and features uniformly.
+
+**Parameters:** none (`GET`).
+
+**Returns:** `200` with a `CapabilitiesResponse` announcing `engine` (`"cortex"`), `version`, `formats` (`["gguf"]`), `architectures`, `quantizations`, and `features` (an `EngineFeatures`).
+
+**Errors:** `401 unauthorized` only.
+
+**Example:**
+```bash
+curl http://127.0.0.1:<port>/v1/capabilities
 ```
 
 ### `ChatRequest`
@@ -508,15 +524,53 @@ Other fields exist for internal clients and are not part of the contract.
 {"tokens": [1, 9259, 3], "count": 3}
 ```
 
+### `CapabilitiesResponse`
+**Signature:** `pub struct CapabilitiesResponse`
+
+**Purpose:** Reply of `GET /v1/capabilities`.
+
+**Parameters:** none (response body).
+
+**Returns:** `engine` (`"cortex"`), `version` (`"1.2.0"`), `formats` (`["gguf"]`), `architectures` (the dense GGUF architectures this engine serves), `quantizations` (the GGUF tensor quantization formats this engine loads), and `features` (an `EngineFeatures`).
+
+**Errors:** See `CAPABILITIES`.
+
+**Example:** Abridged:
+```json
+{"engine": "cortex", "version": "1.2.0", "formats": ["gguf"], "architectures": ["..."], "quantizations": ["..."], "features": {"streaming": true}}
+```
+
+### `EngineFeatures`
+**Signature:** `pub struct EngineFeatures`
+
+**Purpose:** Protocol and memory-tier feature flags inside `CapabilitiesResponse`.
+
+**Parameters:** none.
+
+**Returns:** Boolean capability flags:
+- `streaming`: SSE `stream: true`
+- `tools`: OpenAI function `tools` and `tool_calls`
+- `response_format`: schema-guided JSON output
+- `tokenize`: `POST /v1/tokenize`
+- `prefix_cache`: whether warm `x-graph-session-id` KV prefix caching is active on this server
+- `ram_parking`: whether evicted `x-graph-session-id` KV caches spill to System RAM on this server
+- `time_slice`: the `continue_final_message` and `critical_section_tokens` preemptive scheduling hooks
+
+**Errors:** none of its own.
+
+**Example:** Illustrative values:
+```json
+{"streaming": true, "tools": true, "response_format": true, "tokenize": true, "prefix_cache": false, "ram_parking": false, "time_slice": false}
+```
+
 ## Changes since the last version
-v1.1.0 (adds): existing callers keep working. No signature changed and no item was removed.
+v1.2.0 (adds): existing callers keep working. No signature changed and no item was removed.
 
 - **Added:**
-  - the session-affinity header `SESSION_ID_HEADER`
-  - the stop-sequence type `StopParam`, with its variants `Single` and `Multiple`
-  - the tool-calling types `Tool`, `ToolFunction`, `ToolCall` and `ToolCallFunction`
-  - the usage detail types `PromptTokensDetails` and `HealthMemory`
-- **Changed:** the documented contract of `CHAT_COMPLETIONS`, `ChatRequest`, `ChatMessage`, `Choice` and `Usage`. The request gains sampling, streaming, tool and continuation fields. Streaming, tool calls and the `"tool_calls"` finish reason are now part of the contract. The error kinds are listed in full.
+  - the capabilities endpoint `CAPABILITIES` (`GET /v1/capabilities`)
+  - the reply type `CapabilitiesResponse`
+  - the feature-flag type `EngineFeatures`
+- **Changed:** none.
 - **Removed:** none.
 
 ## Not part of the API

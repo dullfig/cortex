@@ -3,7 +3,7 @@
 //! cortex is used over HTTP (OpenAI wire format), never in-process by other
 //! projects: a crash or out-of-memory in the model runtime must not take
 //! the caller down, and the model may run on another machine. This file is
-//! the whole contract: four endpoints, one optional session-affinity header,
+//! the whole contract: five endpoints, one optional session-affinity header,
 //! and the JSON / SSE shapes they exchange. Everything else the server mounts
 //! (detokenize, cache, retrieve and shim endpoints, `/metrics`, `/chat`) is
 //! internal and may change without notice.
@@ -156,6 +156,23 @@ pub const HEALTH: &str = "/health";
 /// `400 input_too_long` when the text is larger than the context could
 /// ever hold; `401 unauthorized`.
 pub const TOKENIZE: &str = "/v1/tokenize";
+
+/// Engine identity, supported GGUF architectures and quantizations, and
+/// active protocol/cache capabilities (shared across local engines such as
+/// `cortex` and `ternary-rs` so multi-engine routers can route models and
+/// features uniformly).
+///
+/// # Arguments
+/// None (`GET`).
+///
+/// # Returns
+/// `200` with a [`CapabilitiesResponse`] announcing `engine` (`"cortex"`),
+/// `version`, `formats` (`["gguf"]`), `architectures`, `quantizations`, and
+/// `features` ([`EngineFeatures`]).
+///
+/// # Errors
+/// `401 unauthorized` only.
+pub const CAPABILITIES: &str = "/v1/capabilities";
 
 /// Body of `POST /v1/chat/completions`.
 ///
@@ -429,3 +446,36 @@ pub use crate::api::TokenizeRequest;
 /// # Errors
 /// None of its own.
 pub use crate::api::TokenizeResponse;
+
+/// Reply of `GET /v1/capabilities`.
+///
+/// # Arguments
+/// Not applicable (response body).
+///
+/// # Returns
+/// `engine` (`"cortex"`), `version` (`"1.2.0"`), `formats` (`["gguf"]`),
+/// `architectures` (dense GGUF architectures this engine serves),
+/// `quantizations` (GGUF tensor quantization formats this engine loads), and
+/// `features` ([`EngineFeatures`]).
+///
+/// # Errors
+/// See [`CAPABILITIES`].
+pub use crate::api::CapabilitiesResponse;
+
+/// Protocol and memory-tier feature flags inside [`CapabilitiesResponse`].
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// Boolean capability flags: `streaming` (SSE `stream: true`), `tools`
+/// (OpenAI function `tools` / `tool_calls`), `response_format` (schema-guided
+/// JSON output), `tokenize` (`POST /v1/tokenize`), `prefix_cache` (whether warm
+/// `x-graph-session-id` KV prefix caching is active on this server),
+/// `ram_parking` (whether evicted `x-graph-session-id` KV caches spill to
+/// System RAM on this server), and `time_slice` (`continue_final_message` and
+/// `critical_section_tokens` preemptive scheduling hooks).
+///
+/// # Errors
+/// None of its own.
+pub use crate::api::EngineFeatures;

@@ -726,3 +726,97 @@ pub(crate) struct DetokenizeResponse {
     pub(crate) text: String,
 }
 
+/// Contract version announced by `GET /v1/capabilities` and `--probe-json`.
+pub(crate) const CORTEX_API_VERSION: &str = "1.2.0";
+
+/// Dense SiLU/SwiGLU GGUF architectures supported by Cortex's `GpuEngine`.
+/// Shared between `GET /v1/capabilities` and `cortex-server --probe-json` so
+/// multi-engine routers (`MultiSlice`, `uni-graph`) see one authoritative list.
+pub(crate) const SUPPORTED_ARCHITECTURES: &[&str] = &[
+    "llama",
+    "mistral",
+    "mistral3",
+    "devstral",
+    "qwen",
+    "qwen2",
+    "qwen3",
+    "phi3",
+    "internlm2",
+    "starcoder2",
+    "olmo",
+    "olmo2",
+    "exaone",
+    "nemotron",
+    "granite",
+    "minicpm",
+    "minicpm3",
+    "deci",
+    "baichuan",
+    "orion",
+    "openelm",
+    "arctic",
+    "xverse",
+    "stablelm",
+    "codeshell",
+    "plamo",
+];
+
+/// GGUF tensor quantization formats loaded by Cortex (`Q4_K`, `Q6_K`, `Q8_0`,
+/// and `F16` stay packed on GPU; remaining float/K-quant formats expand to
+/// `F16` on GPU at load time). 1.58-bit ternary types (`TQ1_0`, `TQ2_0`, `I2_S`)
+/// are intentionally absent and served by `ternary-rs`.
+pub(crate) const SUPPORTED_QUANTIZATIONS: &[&str] = &[
+    "F32", "F16", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K",
+    "Q5_K", "Q6_K",
+];
+
+/// Reply of `GET /v1/capabilities`.
+///
+/// # Arguments
+/// Not applicable (response body).
+///
+/// # Returns
+/// `engine` (`"cortex"`), `version` (`"1.2.0"`), `formats` (`["gguf"]`),
+/// `architectures` (dense GGUF architectures this engine serves),
+/// `quantizations` (GGUF tensor quantization formats this engine loads), and
+/// `features` ([`EngineFeatures`]).
+///
+/// # Errors
+/// See [`CAPABILITIES`].
+#[derive(Debug, Clone, Serialize)]
+pub struct CapabilitiesResponse {
+    pub(crate) engine: &'static str,
+    pub(crate) version: &'static str,
+    pub(crate) formats: Vec<&'static str>,
+    pub(crate) architectures: Vec<&'static str>,
+    pub(crate) quantizations: Vec<&'static str>,
+    pub(crate) features: EngineFeatures,
+}
+
+/// Protocol and memory-tier feature flags inside [`CapabilitiesResponse`].
+///
+/// # Arguments
+/// Not applicable.
+///
+/// # Returns
+/// Boolean capability flags: `streaming` (SSE `stream: true`), `tools`
+/// (OpenAI function `tools` / `tool_calls`), `response_format` (schema-guided
+/// JSON output), `tokenize` (`POST /v1/tokenize`), `prefix_cache` (whether warm
+/// `x-graph-session-id` KV prefix caching is active on this server),
+/// `ram_parking` (whether evicted `x-graph-session-id` KV caches spill to
+/// System RAM on this server), and `time_slice` (`continue_final_message` and
+/// `critical_section_tokens` preemptive scheduling hooks).
+///
+/// # Errors
+/// None of its own.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct EngineFeatures {
+    pub(crate) streaming: bool,
+    pub(crate) tools: bool,
+    pub(crate) response_format: bool,
+    pub(crate) tokenize: bool,
+    pub(crate) prefix_cache: bool,
+    pub(crate) ram_parking: bool,
+    pub(crate) time_slice: bool,
+}
+
