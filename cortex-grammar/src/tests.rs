@@ -562,3 +562,49 @@ fn shortest_len_matches_shortest_value() {
         assert_eq!(matcher::shortest_len(&node), matcher::shortest_value(&node).len(), "schema {s}");
     }
 }
+
+#[test]
+fn str_entry_points_and_from_vocab_bytes_work_without_caller_serde_json() {
+    // Mirrors ternary-rs's `decode_token_bytes(id, false) -> Vec<u8>` (empty Vec for EOS/control).
+    let index = Arc::new(
+        TokenIndex::from_vocab_bytes(258, &[0, 1], |id| {
+            if id < 2 {
+                Vec::new()
+            } else {
+                vec![(id - 2) as u8]
+            }
+        })
+        .unwrap(),
+    );
+
+    let rf_raw = r#"{"type":"json_schema","json_schema":{"name":"ans","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}}"#;
+    let hint = response_format::instruction_str(rf_raw).unwrap().unwrap();
+    assert!(hint.contains(r#""ok""#));
+    assert!(response_format::instruction_str(r#"{"type":"text"}"#).unwrap().is_none());
+    assert!(Guide::from_response_format_str(Arc::clone(&index), Some("null"), 32)
+        .unwrap()
+        .is_none());
+
+    let mut guide = Guide::from_response_format_str(Arc::clone(&index), Some(rf_raw), 32)
+        .unwrap()
+        .unwrap();
+    for &b in br#"{"ok":true}"# {
+        let t = index.exact_token(&[b]).unwrap();
+        let mut logits = vec![0.0f32; index.vocab_size()];
+        logits[t as usize] = 10.0;
+        let step = guide.mask_logits(&mut logits);
+        assert!(!guide.accept(t, step).unwrap());
+    }
+    let mut end_logits = vec![0.0f32; index.vocab_size()];
+    let end_step = guide.mask_logits(&mut end_logits);
+    assert_eq!(end_step, Step::End);
+    assert!(guide.accept(1, end_step).unwrap());
+
+    let inner = guide.structured_fields_json_str(LOW_CONFIDENCE_THRESHOLD);
+    assert!(inner.contains(r#""forced_tokens":0"#));
+    assert!(inner.contains(r#""/ok""#));
+
+    // Also verify direct raw schema `&str` entry point (`from_json_schema_str`).
+    let g2 = Guide::from_json_schema_str(index, r#"{"type":"integer"}"#, 8).unwrap();
+    assert!(!g2.is_complete());
+}
