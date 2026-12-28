@@ -22,16 +22,29 @@ pub const MAX_SHORTEST_VALUE: usize = 64 * 1024;
 /// server can return it in a 400.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SchemaError {
+    /// The schema contains a JSON Schema keyword that cannot be enforced and is rejected rather than silently ignored.
     #[error("unsupported JSON-schema keyword `{0}`")]
     UnsupportedKeyword(String),
+    /// The schema specifies an unknown or unsupported JSON Schema `type` name.
     #[error("unsupported JSON-schema type `{0}`")]
     UnsupportedType(String),
+    /// The schema is structurally invalid or contains conflicting sibling constraints at JSON Pointer `at`.
     #[error("invalid schema at `{at}`: {reason}")]
-    Invalid { at: String, reason: &'static str },
+    Invalid {
+        /// JSON Pointer location within the schema where validation failed.
+        at: String,
+        /// Human-readable explanation of why the schema is invalid.
+        reason: &'static str,
+    },
+    /// The schema exceeds the maximum allowed nesting depth (`MAX_SCHEMA_DEPTH`).
     #[error("schema nests deeper than {MAX_SCHEMA_DEPTH} levels")]
     TooDeep,
+    /// The shortest valid JSON value at JSON Pointer `at` exceeds `MAX_SHORTEST_VALUE` bytes.
     #[error("the shortest value valid at `{at}` is longer than {MAX_SHORTEST_VALUE} bytes")]
-    TooLarge { at: String },
+    TooLarge {
+        /// JSON Pointer location of the oversized schema node.
+        at: String,
+    },
 }
 
 /// One node of a compiled schema.
@@ -41,13 +54,37 @@ pub enum Node {
     Any,
     /// An object with known properties, emitted in schema order. Optional
     /// properties may be skipped; extra properties are not allowed.
-    Object { props: Vec<Prop> },
+    Object {
+        /// Ordered list of allowed object properties.
+        props: Vec<Prop>,
+    },
     /// An object with free-form keys whose values match `values`.
-    FreeObject { values: Arc<Node> },
-    Array { items: Arc<Node>, min: usize, max: Option<usize> },
-    String { max_len: Option<usize> },
-    Number { integer: bool },
+    FreeObject {
+        /// Schema node enforced on every property value.
+        values: Arc<Node>,
+    },
+    /// A JSON array whose elements match `items`, with optional lower (`min`) and upper (`max`) length bounds.
+    Array {
+        /// Schema node enforced on each array element.
+        items: Arc<Node>,
+        /// Minimum required number of elements (`minItems`).
+        min: usize,
+        /// Optional maximum number of elements (`maxItems`).
+        max: Option<usize>,
+    },
+    /// A strict UTF-8 JSON string, optionally capped to `max_len` Unicode scalar values (`maxLength`).
+    String {
+        /// Optional maximum character count (`maxLength`).
+        max_len: Option<usize>,
+    },
+    /// A bounded JSON number; when `integer` is `true`, fractional parts and exponents are disallowed and digits fit in `i64`.
+    Number {
+        /// Whether only integer values (`type: "integer"`) are permitted.
+        integer: bool,
+    },
+    /// A JSON boolean literal (`true` or `false`).
     Boolean,
+    /// The JSON `null` literal.
     Null,
     /// One of these exact JSON values, compared as their compact
     /// serialization (from `enum` / `const`).
@@ -62,7 +99,9 @@ pub struct Prop {
     /// The key as it appears in JSON, quotes excluded but escaped, followed
     /// by the closing quote: what must follow the opening `"`.
     pub key_tail: Arc<[u8]>,
+    /// Compiled schema node that the property's JSON value must match.
     pub node: Arc<Node>,
+    /// Whether the property must appear in the object (`required` in JSON Schema).
     pub required: bool,
 }
 

@@ -71,8 +71,11 @@ pub const TOOL_CALL_CLOSE_TAG: &str = "</tool_call>";
 /// Engine-agnostic definition of one callable function tool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDef {
+    /// Non-empty callable function name exposed to the model and matched during tool-call constraining.
     pub name: String,
+    /// Plain-text description explaining to the model when and how to call the tool.
     pub description: String,
+    /// JSON Schema object describing the tool's `arguments` payload.
     pub parameters: Value,
 }
 
@@ -847,7 +850,9 @@ impl ToolGrammarSession {
 /// One parsed, normalized tool call ready for OpenAI JSON / SSE serialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedToolCall {
+    /// Sequential call identifier (such as `"call_0"`) returned to clients and replayed as `tool_call_id`.
     pub id: String,
+    /// Name of the invoked tool function.
     pub name: String,
     /// Guaranteed compact JSON object string (`"{...}"`).
     pub arguments: String,

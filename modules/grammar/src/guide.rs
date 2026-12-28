@@ -123,12 +123,23 @@ const NON_STRUCTURAL_GROWTH: usize = 4;
 /// Why a model cannot be guided.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GuideError {
+    /// A legal RFC 8259 JSON / RFC 3629 UTF-8 byte has no single-byte token in the vocabulary, so constrained decoding could stall.
     #[error("the vocabulary has no single-byte token for byte 0x{0:02X}; constrained output could stall")]
     MissingByteToken(u8),
+    /// No in-range end-of-sequence token ID (`< vocab_size`) was supplied when building [`TokenIndex`].
     #[error("at least one in-range EOS token id is required (vocab_size = {n_vocab})")]
-    MissingEosToken { n_vocab: usize },
+    MissingEosToken {
+        /// Total vocabulary size reported by the caller.
+        n_vocab: usize,
+    },
+    /// `max_tokens` is smaller than the byte length of the shortest valid JSON output for the schema.
     #[error("max_tokens ({max_tokens}) is too small for this schema: the shortest valid output needs {needed} bytes")]
-    BudgetTooSmall { max_tokens: usize, needed: usize },
+    BudgetTooSmall {
+        /// Token budget requested for the generation.
+        max_tokens: usize,
+        /// Minimum number of bytes required to emit the shortest valid output.
+        needed: usize,
+    },
 }
 
 #[derive(Default)]
