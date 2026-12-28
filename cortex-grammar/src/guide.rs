@@ -9,7 +9,8 @@
 //!
 //! Guarantees:
 //! - no dead ends: the constraint never enters a state it cannot finish,
-//!   and every byte `0x00..=0xFF` has a single-byte token (checked at index
+//!   and every legal RFC 8259 JSON + RFC 3629 UTF-8 byte (`\t`, `\n`, `\r`,
+//!   `0x20..=0xBF`, `0xC2..=0xF4`) has a single-byte token (checked at index
 //!   build), so some token always continues;
 //! - budget-aware close: when the tokens left reach the length of the
 //!   shortest completion, only tokens on that completion are allowed, so
@@ -228,8 +229,9 @@ impl TokenIndex {
     ///
     /// # Errors
     /// [`GuideError::MissingEosToken`] if no in-range EOS token is supplied;
-    /// [`GuideError::MissingByteToken`] when some byte `0x00..=0xFF` has no
-    /// single-byte token.
+    /// [`GuideError::MissingByteToken`] when some legal RFC 8259 JSON /
+    /// RFC 3629 UTF-8 byte (`\t`, `\n`, `\r`, `0x20..=0xBF`, `0xC2..=0xF4`)
+    /// has no single-byte token.
     pub fn new<V: Vocab + ?Sized>(vocab: &V) -> Result<Self, GuideError> {
         let eos_ids = vocab.eos_token_ids();
         Self::from_vocab(vocab.vocab_size(), &eos_ids, |id| vocab.token_bytes(id))
@@ -303,7 +305,18 @@ impl TokenIndex {
             }
             bytes.push(raw);
         }
-        if let Some(missing) = (0..=255u8).find(|&b| !single[b as usize]) {
+        // Every byte that can legally appear unescaped in RFC 8259 JSON +
+        // RFC 3629 UTF-8 must have a single-byte token so constrained decoding
+        // can never stall. Pure-UTF-8 BPE vocabularies (such as Falcon-3 7B)
+        // omit illegal UTF-8 bytes (`0xC0`, `0xC1`, `0xF5..=0xFF`) and raw
+        // non-whitespace ASCII control bytes `< 0x20` (`0x12`, `0x17`, `0x1E`),
+        // which JSON / `Matcher` already reject unescaped (`c-098`).
+        let is_json_utf8_byte =
+            |b: u8| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0xBF | 0xC2..=0xF4);
+        if let Some(missing) = (0..=255u8)
+            .filter(|&b| is_json_utf8_byte(b))
+            .find(|&b| !single[b as usize])
+        {
             return Err(GuideError::MissingByteToken(missing));
         }
         Ok(Self {

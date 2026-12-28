@@ -816,3 +816,106 @@ fn mid_stream_tool_grammar_constrains_arguments_and_parallel_calls() {
     assert!(ctrl_sess.observe_step(2, Some("[TOOL_CALLS]"), "Checking now.", 30));
     assert!(ctrl_sess.is_constraining());
 }
+
+#[test]
+fn falcon3_pure_utf8_vocab_and_array_tool_call_payload() {
+    use crate::tools::{
+        is_in_critical_section, parse_tool_calls, stream_safe_prose_prefix, ToolGrammarSession,
+    };
+
+    // 1. Simulate Falcon3-7B-Instruct's pure-UTF-8 BPE vocabulary (`c-098`):
+    // omits illegal UTF-8 bytes (`0xC0`, `0xC1`, `0xF5..=0xFF`) and raw ASCII
+    // control bytes (`0x12`, `0x17`, `0x1E`), while keeping all legal RFC 8259
+    // JSON + RFC 3629 UTF-8 bytes (`\t`, `\n`, `\r`, `0x20..=0xBF`, `0xC2..=0xF4`).
+    let omitted = |b: u8| matches!(b, 0x12 | 0x17 | 0x1E | 0xC0 | 0xC1 | 0xF5..=0xFF);
+    let mut table: Vec<Vec<u8>> = vec![Vec::new()]; // 0 = EOS
+    for b in 0..=255u8 {
+        if !omitted(b) {
+            table.push(vec![b]);
+        }
+    }
+    let index = Arc::new(
+        TokenIndex::from_vocab_bytes(table.len(), &[0], |id| table[id as usize].clone())
+            .expect("Falcon-3 pure-UTF-8 BPE byte set must pass TokenIndex"),
+    );
+
+    // Omitting a required legal UTF-8 lead byte (`0xC3`) still fails with MissingByteToken!
+    let missing_legal = TokenIndex::from_vocab_bytes(table.len(), &[0], |id| {
+        let v = &table[id as usize];
+        if v.as_slice() == [0xC3] {
+            Vec::new()
+        } else {
+            v.clone()
+        }
+    });
+    assert!(matches!(
+        missing_legal,
+        Err(GuideError::MissingByteToken(0xC3))
+    ));
+
+    // 2. Simulate Falcon-3's native `<tool_call>[{...}, {...}]</tool_call>` array
+    // payload (`c-099`), verifying `ToolGrammarSession` constrains both elements
+    // inside `[...]`, closes cleanly on `]`, and parses with clean leading prose!
+    let tools_json = r#"[
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "line": { "type": "integer" }
+                    },
+                    "required": ["path", "line"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": { "name": "get_time" }
+        }
+    ]"#;
+
+    let mut session = ToolGrammarSession::from_json_strs(
+        Arc::clone(&index),
+        Some(tools_json),
+        None,
+        128,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut decoded = String::from("See [1] first.\n<tool_call>");
+    assert_eq!(stream_safe_prose_prefix("See [1] first.\n[{"), "See [1] first.");
+    assert!(session.observe_decoded_text(&decoded, 100));
+    assert!(session.is_constraining());
+
+    let array_payload = br#"[{"name":"read_file","arguments":{"path":"src/lib.rs","line":7}},{"name":"get_time","arguments":{}}]"#;
+    for (i, &b) in array_payload.iter().enumerate() {
+        assert!(session.is_constraining(), "must stay constraining at byte {i}");
+        let tok = index.exact_token(&[b]).unwrap();
+        let mut logits = vec![0.0f32; index.vocab_size()];
+        logits[tok as usize] = 10.0;
+        let step = session.mask_logits(&mut logits).unwrap();
+        assert!(logits[tok as usize].is_finite(), "array byte {:?} was masked", b as char);
+        session.accept_token(tok, step).unwrap();
+        decoded.push(b as char);
+        if decoded.ends_with("},") {
+            assert!(is_in_critical_section(&decoded, Some(session.tools())));
+        }
+    }
+    // Immediately after closing `]`, session returns to watching mode!
+    assert!(!session.is_constraining());
+    assert_eq!(session.completed_calls(), 1);
+    decoded.push_str("</tool_call>");
+    assert!(!is_in_critical_section(&decoded, Some(session.tools())));
+
+    let (prose, calls) = parse_tool_calls(&decoded, Some(session.tools())).unwrap();
+    assert_eq!(prose, "See [1] first.");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].name, "read_file");
+    assert_eq!(calls[0].arguments, r#"{"path":"src/lib.rs","line":7}"#);
+    assert_eq!(calls[1].name, "get_time");
+    assert_eq!(calls[1].arguments, "{}");
+}

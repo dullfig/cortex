@@ -393,11 +393,21 @@ pub fn compile_tool_call_union(tools: &[ToolDef], choice: &ToolChoice) -> Option
             ],
         }));
     }
-    match branches.len() {
-        0 => None,
-        1 => Some(Arc::clone(&branches[0])),
-        _ => Some(Arc::new(Node::AnyOf(branches))),
-    }
+    let call_object = match branches.len() {
+        0 => return None,
+        1 => Arc::clone(&branches[0]),
+        _ => Arc::new(Node::AnyOf(branches)),
+    };
+    // Accept BOTH single-object `{"name": ..., "arguments": ...}` (Qwen/ChatML)
+    // AND array `[{"name": ..., "arguments": ...}, ...]` (Falcon-3 7B's native
+    // `<tool_call>[{...}]</tool_call>` template and Mistral `[TOOL_CALLS][{...}]`,
+    // `c-099`). `{` vs `[` is 100% disjoint on the first non-whitespace byte.
+    let call_array = Arc::new(Node::Array {
+        items: Arc::clone(&call_object),
+        min: 1,
+        max: Some(16),
+    });
+    Some(Arc::new(Node::AnyOf(vec![call_object, call_array])))
 }
 
 /// Wrap an unwrapped `{"name": ..., "arguments": ...}` union node inside
@@ -740,11 +750,53 @@ pub struct ParsedToolCall {
     pub arguments: String,
 }
 
+fn find_unclosed_bracket_start(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut open_idx = None;
+    for (i, ch) in s.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_string => escape = true,
+            '"' => in_string = !in_string,
+            '[' if !in_string => {
+                if depth == 0 {
+                    open_idx = Some(i);
+                }
+                depth += 1;
+            }
+            ']' if !in_string => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        open_idx = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth > 0 { open_idx } else { None }
+}
+
 /// Prefix of `s` guaranteed not to contain the start of a tool-call JSON
-/// object (`{`), markdown code fence (`` ` ``), or `<tool_call>` tag (`<`),
-/// used while live-streaming prose on `stream: true` requests carrying `tools`.
+/// object (`{`), unclosed array wrapper (`[`), markdown code fence (`` ` ``),
+/// or `<tool_call>` tag (`<`), used while live-streaming prose on `stream: true`
+/// requests carrying `tools`.
 pub fn stream_safe_prose_prefix(s: &str) -> &str {
-    match s.find(['{', '`', '<']) {
+    let cut_marker = s.find(['{', '`', '<']);
+    let cut_bracket = find_unclosed_bracket_start(s);
+    let cut = match (cut_marker, cut_bracket) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    match cut {
         Some(idx) => s[..idx].trim_end(),
         None => s,
     }
@@ -807,6 +859,11 @@ pub fn extract_json_object(s: &str) -> Option<String> {
 
 fn clean_leading_tool_prose(raw: &str) -> String {
     let mut s = raw.trim_end();
+    // Strip an opening `[` array wrapper before the first `{` (Falcon-3
+    // `<tool_call>[{...}]</tool_call>` or Mistral `[TOOL_CALLS][{...}]`).
+    if let Some(stripped) = s.strip_suffix('[') {
+        s = stripped.trim_end();
+    }
     for tag in SPECIAL_CONTROL_TRIGGERS {
         if let Some(stripped) = s.strip_suffix(tag) {
             s = stripped.trim_end();
@@ -824,14 +881,65 @@ fn clean_leading_tool_prose(raw: &str) -> String {
     s.to_string()
 }
 
+fn extract_calls_from_value<'a>(
+    parsed: &'a Value,
+    allowed_tools: Option<&[ToolDef]>,
+) -> Vec<(String, Option<&'a Value>)> {
+    if let Some(tc) = parsed.get("tool_call") {
+        if let Some(arr) = tc.as_array() {
+            return arr
+                .iter()
+                .filter_map(|item| {
+                    let name = item.get("name")?.as_str().filter(|n| !n.trim().is_empty())?;
+                    Some((
+                        name.to_string(),
+                        item.get("arguments").or_else(|| item.get("parameters")),
+                    ))
+                })
+                .collect();
+        }
+        return tc
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.trim().is_empty())
+            .map(|name| {
+                vec![(
+                    name.to_string(),
+                    tc.get("arguments").or_else(|| tc.get("parameters")),
+                )]
+            })
+            .unwrap_or_default();
+    }
+    if let (Some(map), Some(tools)) = (parsed.as_object(), allowed_tools) {
+        let only_tool_keys = map
+            .keys()
+            .all(|k| matches!(k.as_str(), "name" | "arguments" | "parameters" | "type"));
+        if only_tool_keys {
+            if let Some(name) = map
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| tools.iter().any(|t| t.name == *name))
+            {
+                return vec![(
+                    name.to_string(),
+                    map.get("arguments").or_else(|| map.get("parameters")),
+                )];
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Parse one or more tool calls from generated `text`, returning
 /// `(leading_prose, calls)`.
 ///
 /// Recognizes:
-/// 1. `<tool_call>{"name": "...", "arguments": ...}</tool_call>` and unwrapped
-///    `{"name": "...", "arguments"|"parameters": ...}` when `allowed_tools` is
-///    provided and `name` matches a declared tool;
-/// 2. Explicit `{"tool_call": {"name": "...", "arguments"|"parameters": ...}}`.
+/// 1. Single-object `<tool_call>{"name": "...", "arguments": ...}</tool_call>`,
+///    array `<tool_call>[{"name": "...", "arguments": ...}, ...]</tool_call>`
+///    (Falcon-3 / Mistral), and unwrapped `{"name": "...", "arguments": ...}`
+///    when `allowed_tools` is provided and `name` matches a declared tool;
+/// 2. Explicit `{"tool_call": {"name": "...", "arguments"|"parameters": ...}}`
+///    (or `{"tool_call": [...]}`).
 pub fn parse_tool_calls(
     text: &str,
     allowed_tools: Option<&[ToolDef]>,
@@ -845,47 +953,18 @@ pub fn parse_tool_calls(
         if let Some(obj) = extract_json_object(&text[start..]) {
             let obj_len = obj.len();
             if let Ok(parsed) = serde_json::from_str::<Value>(&obj) {
-                let extracted: Option<(String, Option<&Value>)> =
-                    if let Some(tc) = parsed.get("tool_call") {
-                        tc.get("name")
-                            .and_then(Value::as_str)
-                            .filter(|n| !n.trim().is_empty())
-                            .map(|name| {
-                                (
-                                    name.to_string(),
-                                    tc.get("arguments").or_else(|| tc.get("parameters")),
-                                )
-                            })
-                    } else if let (Some(map), Some(tools)) = (parsed.as_object(), allowed_tools) {
-                        let only_tool_keys = map.keys().all(|k| {
-                            matches!(k.as_str(), "name" | "arguments" | "parameters" | "type")
-                        });
-                        if only_tool_keys {
-                            map.get("name")
-                                .and_then(Value::as_str)
-                                .filter(|name| tools.iter().any(|t| t.name == *name))
-                                .map(|name| {
-                                    (
-                                        name.to_string(),
-                                    map.get("arguments").or_else(|| map.get("parameters")),
-                                )
-                            })
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                if let Some((name, raw_args)) = extracted {
+                let extracted = extract_calls_from_value(&parsed, allowed_tools);
+                if !extracted.is_empty() {
                     first_call_start.get_or_insert(start);
-                    let arguments = normalize_arguments(raw_args);
-                    let idx = calls.len();
-                    calls.push(ParsedToolCall {
-                        id: format!("call_{idx}"),
-                        name,
-                        arguments,
-                    });
+                    for (name, raw_args) in extracted {
+                        let arguments = normalize_arguments(raw_args);
+                        let idx = calls.len();
+                        calls.push(ParsedToolCall {
+                            id: format!("call_{idx}"),
+                            name,
+                            arguments,
+                        });
+                    }
                     offset = start + obj_len;
                     continue;
                 }
@@ -1018,6 +1097,14 @@ pub fn is_in_critical_section(text: &str, allowed_tools: Option<&[ToolDef]>) -> 
         return false;
     }
 
+    if let Some(b_idx) = find_unclosed_bracket_start(text) {
+        let inner = text[b_idx + 1..].trim_start();
+        if inner.is_empty()
+            || (inner.starts_with('{') && parse_tool_calls(inner, allowed_tools).is_some())
+        {
+            return true;
+        }
+    }
     if let Some(tag) = text.rfind(TOOL_CALL_OPEN_TAG) {
         let after = &text[tag + TOOL_CALL_OPEN_TAG.len()..];
         if !after.contains(TOOL_CALL_CLOSE_TAG) {
