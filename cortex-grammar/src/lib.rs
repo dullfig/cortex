@@ -37,7 +37,7 @@ pub use guide::{
     VALUE_CONFIDENCE_METHOD,
 };
 pub use matcher::Matcher;
-pub use schema::{compile, json_object, Node, Prop, SchemaError};
+pub use schema::{compile, compile_str, json_object, Node, Prop, SchemaError};
 
 #[cfg(test)]
 mod tests;

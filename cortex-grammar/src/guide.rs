@@ -235,6 +235,17 @@ impl TokenIndex {
         Self::from_vocab(vocab.vocab_size(), &eos_ids, |id| vocab.token_bytes(id))
     }
 
+    /// Convenience constructor for tokenizers whose lookup already returns raw
+    /// bytes (with an empty `Vec` / `&[u8]` for BOS/EOS/control tokens, such as
+    /// `ternary-rs`'s `decode_token_bytes(id, false) -> Vec<u8>`).
+    pub fn from_vocab_bytes<B: AsRef<[u8]>>(
+        n_vocab: usize,
+        eos_token_ids: &[u32],
+        mut token_bytes_fn: impl FnMut(u32) -> B,
+    ) -> Result<Self, GuideError> {
+        Self::from_vocab(n_vocab, eos_token_ids, |id| Some(token_bytes_fn(id)))
+    }
+
     /// Engine-agnostic constructor from `n_vocab`, `eos_token_ids`, and a
     /// `token_id -> Option<bytes>` lookup closure (no trait required).
     ///
@@ -483,6 +494,36 @@ impl Guide<Matcher> {
         };
         Self::json(index, root, max_tokens).map(Some).map_err(|e| format!("response_format: {e}"))
     }
+
+    /// Zero-`serde_json` `&str` variant of [`Self::from_response_format`]:
+    /// accepts the raw JSON text of the `response_format` field (or `None` /
+    /// `"null"`).
+    pub fn from_response_format_str(
+        index: Arc<TokenIndex>,
+        rf_json: Option<&str>,
+        max_tokens: usize,
+    ) -> Result<Option<Self>, String> {
+        let Some(raw) = rf_json else { return Ok(None) };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "null" {
+            return Ok(None);
+        }
+        let Some(root) = super::response_format::parse_str(Some(trimmed))? else {
+            return Ok(None);
+        };
+        Self::json(index, root, max_tokens).map(Some).map_err(|e| format!("response_format: {e}"))
+    }
+
+    /// Zero-`serde_json` `&str` entry point compiling a raw JSON Schema string
+    /// directly into a `Guide<Matcher>`.
+    pub fn from_json_schema_str(
+        index: Arc<TokenIndex>,
+        schema_json: &str,
+        max_tokens: usize,
+    ) -> Result<Self, String> {
+        let node = super::schema::compile_str(schema_json)?;
+        Self::json(index, Arc::new(node), max_tokens).map_err(|e| format!("response_format: {e}"))
+    }
 }
 
 impl<C: Constraint> Guide<C> {
@@ -610,6 +651,20 @@ impl<C: Constraint> Guide<C> {
             "confidence_method": VALUE_CONFIDENCE_METHOD,
             "overall_confidence": overall,
         } })
+    }
+
+    /// Compact JSON string of [`Self::report`] (`{"structured":{...}}`) for
+    /// callers that build HTTP responses without depending on `serde_json`.
+    pub fn report_json_str(&self, threshold: f32) -> String {
+        self.report(threshold).to_string()
+    }
+
+    /// Compact JSON string of the inner `"structured"` object
+    /// (`{"low_confidence":[...],"forced_tokens":...,"confidence":{...},"confidence_method":"min_token_prob","overall_confidence":...}`)
+    /// so zero-dep JSON response writers can splice `"structured": <inner>`
+    /// directly.
+    pub fn structured_fields_json_str(&self, threshold: f32) -> String {
+        self.report(threshold)["structured"].to_string()
     }
 
     /// Per leaf value, keyed by JSON Pointer: the lowest probability the

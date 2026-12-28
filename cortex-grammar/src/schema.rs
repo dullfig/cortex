@@ -86,6 +86,14 @@ pub fn compile(schema: &Value) -> Result<Node, SchemaError> {
     Ok(node)
 }
 
+/// Compiles a raw JSON Schema string into a [`Node`] without requiring the
+/// caller to depend on `serde_json`.
+pub fn compile_str(schema_json: &str) -> Result<Node, String> {
+    let val: Value = serde_json::from_str(schema_json)
+        .map_err(|e| format!("invalid JSON schema syntax: {e}"))?;
+    compile(&val).map_err(|e| e.to_string())
+}
+
 /// Every node, not just the root: the guide may build the shortest value
 /// of any node it reaches (an optional property, a non-shortest `anyOf`
 /// branch), and a small root can hide a huge alternative.

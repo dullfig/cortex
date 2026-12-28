@@ -55,3 +55,28 @@ pub fn instruction(rf: &Value) -> String {
         None => "Respond with a single JSON object and nothing else.".to_string(),
     }
 }
+
+/// `&str` entry point for [`parse`] so engines with their own zero-dep JSON
+/// request parser (e.g. `ternary-rs`) do not need `serde_json` in their own
+/// `Cargo.toml`.
+pub fn parse_str(rf_json: Option<&str>) -> Result<Option<Arc<Node>>, String> {
+    let Some(raw) = rf_json else { return Ok(None) };
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|e| format!("response_format: invalid JSON: {e}"))?;
+    parse(Some(&val))
+}
+
+/// `&str` entry point for [`instruction`] (returns `Ok(None)` when `rf_json`
+/// is `None`, `"null"`, or `{"type": "text"}`, and `Ok(Some(prompt_hint))`
+/// when `json_object` or `json_schema` is active).
+pub fn instruction_str(rf_json: &str) -> Result<Option<String>, String> {
+    let val: Value = serde_json::from_str(rf_json)
+        .map_err(|e| format!("response_format: invalid JSON: {e}"))?;
+    if val.is_null() {
+        return Ok(None);
+    }
+    match parse(Some(&val))? {
+        Some(_) => Ok(Some(instruction(&val))),
+        None => Ok(None),
+    }
+}
