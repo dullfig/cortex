@@ -608,3 +608,211 @@ fn str_entry_points_and_from_vocab_bytes_work_without_caller_serde_json() {
     let g2 = Guide::from_json_schema_str(index, r#"{"type":"integer"}"#, 8).unwrap();
     assert!(!g2.is_complete());
 }
+
+#[test]
+fn mid_stream_tool_grammar_constrains_arguments_and_parallel_calls() {
+    use crate::tools::{
+        format_assistant_tool_calls, format_tool_result, is_in_critical_section,
+        parse_tool_calls, stream_safe_prose_prefix, system_instruction_from_str,
+        to_openai_stream_delta_json, to_openai_tool_calls_json, ToolChoice,
+        ToolGrammarSession, ToolStepOutcome,
+    };
+
+    // Build a realistic vocabulary with all 256 byte tokens plus multi-byte
+    // tokens including a straddling `b"<tool_call>\n{"` token and distractor
+    // hallucination tokens (`"rm_rf"`, `"filepath"`, `"\"not_an_int\""`).
+    let mut table: Vec<Vec<u8>> = vec![Vec::new(), Vec::new(), Vec::new()]; // 0, 1 = EOS/EOT; 2 = Control `[TOOL_CALLS]`
+    for b in 0..=255u8 {
+        table.push(vec![b]);
+    }
+    for extra in [
+        b"<tool_call>".as_slice(),
+        b"</tool_call>".as_slice(),
+        b"<tool_call>\n{".as_slice(),
+        b"\"rm_rf\"".as_slice(),
+        b"\"filepath\"".as_slice(),
+        b"\"not_an_int\"".as_slice(),
+        b"\"read_file\"".as_slice(),
+        b"\"get_time\"".as_slice(),
+    ] {
+        table.push(extra.to_vec());
+    }
+    let index = Arc::new(
+        TokenIndex::from_vocab_bytes(table.len(), &[0, 1], |id| table[id as usize].clone())
+            .unwrap(),
+    );
+
+    // Real-world MCP-style tool schemas containing `minimum`, `maximum`,
+    // `minLength`, `format`, `$schema` (must compile cleanly without 400s!).
+    let tools_json = r#"[
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file from disk",
+                "parameters": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "minLength": 1, "format": "path" },
+                        "line": { "type": "integer", "minimum": 1, "maximum": 100000 }
+                    },
+                    "required": ["path", "line"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_time",
+                "description": "Get current UTC time"
+            }
+        }
+    ]"#;
+
+    let sys_prompt = system_instruction_from_str(tools_json, None).unwrap();
+    assert!(sys_prompt.contains("<tool_call>"));
+    assert!(sys_prompt.contains("read_file"));
+
+    let mut session = ToolGrammarSession::from_json_strs(
+        Arc::clone(&index),
+        Some(tools_json),
+        Some("\"auto\""),
+        128,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!session.is_constraining(), "auto starts in watching mode");
+
+    // 1. Free prose tokens run unconstrained; `stream_safe_prose_prefix` holds
+    // back `<tool_call>` from leaking to SSE prose deltas.
+    let mut decoded = String::from("Let me check both for you.\n");
+    assert!(!session.observe_decoded_text(&decoded, 100));
+    assert!(!session.is_constraining());
+    assert_eq!(stream_safe_prose_prefix(&decoded), "Let me check both for you.\n");
+    assert_eq!(
+        stream_safe_prose_prefix("Let me check both for you.\n<tool"),
+        "Let me check both for you."
+    );
+
+    // 2. Straddling multi-byte token `<tool_call>\n{` triggers constraining AND
+    // replays `\n{` into the union schema Matcher!
+    decoded.push_str("<tool_call>\n{");
+    assert!(is_in_critical_section(&decoded, Some(session.tools())));
+    assert!(session.observe_decoded_text(&decoded, 90));
+    assert!(session.is_constraining());
+
+    // Helper: feed desired valid bytes while giving hostile distractor tokens
+    // (`"rm_rf"`, `"filepath"`, `"not_an_int"`) massive logit 100.0 to prove
+    // the grammar masks all hallucinated tool names, fake keys, and bad types!
+    let t_rm_rf = index.exact_token(b"\"rm_rf\"").unwrap() as usize;
+    let t_read_file = index.exact_token(b"\"read_file\"").unwrap() as usize;
+    let t_filepath = index.exact_token(b"\"filepath\"").unwrap() as usize;
+    let t_bad_int = index.exact_token(b"\"not_an_int\"").unwrap() as usize;
+
+    // Include literal `<tool_call>` INSIDE the `path` JSON string argument to
+    // verify `scanned_up_to` never re-triggers on string contents after close!
+    let target_call_1 = br#""name":"read_file","arguments":{"path":"a<tool_call>.rs","line":42}}"#;
+    for &b in target_call_1 {
+        assert!(session.is_constraining());
+        let tok = index.exact_token(&[b]).unwrap();
+        let mut logits = vec![0.0f32; index.vocab_size()];
+        logits[t_rm_rf] = 100.0;
+        logits[t_filepath] = 100.0;
+        logits[t_bad_int] = 100.0;
+        logits[tok as usize] = 10.0;
+        let step = session.mask_logits(&mut logits).unwrap();
+        if decoded.ends_with("\"name\":") {
+            assert!(!logits[t_rm_rf].is_finite(), "undeclared tool name must be masked");
+            assert!(logits[t_read_file].is_finite(), "declared tool name must be allowed");
+        }
+        if decoded.ends_with("\"arguments\":{") {
+            assert!(!logits[t_filepath].is_finite(), "undeclared arg key must be masked");
+        }
+        if decoded.ends_with("\"line\":") {
+            assert!(!logits[t_bad_int].is_finite(), "string token must be masked for integer arg");
+        }
+        assert!(logits[tok as usize].is_finite(), "valid byte {:?} was masked", b as char);
+        let outcome = session.accept_token(tok, step).unwrap();
+        assert_eq!(outcome, ToolStepOutcome::Continue);
+        decoded.push(b as char);
+    }
+
+    // Immediately after closing `}`, session returns to watching mode!
+    assert!(!session.is_constraining());
+    assert_eq!(session.completed_calls(), 1);
+    decoded.push_str("\n</tool_call>");
+    assert!(!session.observe_decoded_text(&decoded, 40), "must not re-trigger on inner string");
+    assert!(!is_in_critical_section(&decoded, Some(session.tools())));
+
+    // 3. Second parallel `<tool_call>` in the same turn ALSO triggers constraining!
+    decoded.push_str("\n<tool_call>");
+    assert!(session.observe_decoded_text(&decoded, 32));
+    assert!(session.is_constraining());
+    for &b in br#"{"name":"get_time","arguments":{}}"# {
+        let tok = index.exact_token(&[b]).unwrap();
+        let mut logits = vec![0.0f32; index.vocab_size()];
+        logits[tok as usize] = 10.0;
+        let step = session.mask_logits(&mut logits).unwrap();
+        session.accept_token(tok, step).unwrap();
+        decoded.push(b as char);
+    }
+    assert!(!session.is_constraining());
+    assert_eq!(session.completed_calls(), 2);
+    decoded.push_str("</tool_call>");
+
+    // 4. Parse & serialize both calls + clean leading prose!
+    let (prose, calls) = parse_tool_calls(&decoded, Some(session.tools())).unwrap();
+    assert_eq!(prose, "Let me check both for you.");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].name, "read_file");
+    assert_eq!(calls[0].arguments, r#"{"path":"a<tool_call>.rs","line":42}"#);
+    assert_eq!(calls[1].name, "get_time");
+    assert_eq!(calls[1].arguments, "{}");
+
+    let openai_arr = to_openai_tool_calls_json(&calls);
+    assert!(openai_arr.contains(r#""type":"function""#));
+    let delta_arr = to_openai_stream_delta_json(&calls);
+    assert!(delta_arr.contains(r#""index":1"#));
+
+    // Message history helpers round-trip cleanly.
+    let hist = format_assistant_tool_calls(Some(&prose), &[(&calls[0].name, &calls[0].arguments)]);
+    assert!(hist.contains("<tool_call>") && hist.contains("</tool_call>"));
+    assert_eq!(format_tool_result(Some("ok"), Some("call_0")), "ok\n[tool_call_id: call_0]");
+
+    // 5. `ToolChoice::Function("get_time")` constrains from token 0 and returns StopTurn on EOS!
+    let mut forced_sess = ToolGrammarSession::new(
+        Arc::clone(&index),
+        session.tools(),
+        ToolChoice::Function("get_time".into()),
+        32,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(forced_sess.is_constraining());
+    for &b in br#"{"name":"get_time","arguments":{}}"# {
+        let tok = index.exact_token(&[b]).unwrap();
+        let mut logits = vec![0.0f32; index.vocab_size()];
+        logits[tok as usize] = 10.0;
+        let step = forced_sess.mask_logits(&mut logits).unwrap();
+        assert_eq!(forced_sess.accept_token(tok, step).unwrap(), ToolStepOutcome::Continue);
+    }
+    let mut end_logits = vec![0.0f32; index.vocab_size()];
+    let end_step = forced_sess.mask_logits(&mut end_logits).unwrap();
+    assert_eq!(end_step, Step::End);
+    assert_eq!(forced_sess.accept_token(0, end_step).unwrap(), ToolStepOutcome::StopTurn);
+
+    // 6. Control-token trigger (`[TOOL_CALLS]` / `<|tool_call|>` omitted from
+    // `decoded_text`) activates constraining immediately via `observe_step`!
+    let mut ctrl_sess = ToolGrammarSession::new(
+        Arc::clone(&index),
+        session.tools(),
+        ToolChoice::Auto,
+        32,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!ctrl_sess.is_constraining());
+    assert!(ctrl_sess.observe_step(2, Some("[TOOL_CALLS]"), "Checking now.", 30));
+    assert!(ctrl_sess.is_constraining());
+}

@@ -27,6 +27,7 @@ pub mod guide;
 pub mod matcher;
 pub mod response_format;
 pub mod schema;
+pub mod tools;
 
 /// Default `allowed_mass` threshold below which a constrained leaf value is
 /// flagged in `low_confidence` as having been forced by the schema.
@@ -37,7 +38,12 @@ pub use guide::{
     VALUE_CONFIDENCE_METHOD,
 };
 pub use matcher::Matcher;
-pub use schema::{compile, compile_str, json_object, Node, Prop, SchemaError};
+pub use schema::{
+    compile, compile_permissive_for_tools, compile_str, json_object, Node, Prop, SchemaError,
+};
+pub use tools::{
+    ParsedToolCall, ToolChoice, ToolDef, ToolGrammarSession, ToolStepOutcome,
+};
 
 #[cfg(test)]
 mod tests;

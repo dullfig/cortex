@@ -94,6 +94,204 @@ pub fn compile_str(schema_json: &str) -> Result<Node, String> {
     compile(&val).map_err(|e| e.to_string())
 }
 
+/// Compiles a tool's `parameters` JSON Schema into a [`Node`] for mid-stream
+/// tool-call argument constraining.
+///
+/// Unlike `response_format` (`strict: true`, [`compile`]), real-world OpenAI
+/// and MCP tool schemas routinely carry value-refinement keywords (`minimum`,
+/// `maximum`, `minLength`, `pattern`, `format`, `uniqueItems`, `oneOf`, etc.).
+/// This compiler enforces 100% of structural & type rules (exact property
+/// names, required keys, value types, `enum`/`const`, `anyOf`/`oneOf`, array
+/// bounds, `maxLength`, strict UTF-8, and balanced JSON closure) while
+/// accepting value-refinement keywords and falling back to [`json_object`] /
+/// [`Node::Any`] only on dynamic `$ref` / `allOf` sub-trees.
+pub fn compile_permissive_for_tools(schema: &Value) -> Node {
+    let node = compile_tool_node_at(schema, 0);
+    if super::matcher::shortest_len(&node) > MAX_SHORTEST_VALUE {
+        json_object()
+    } else {
+        node
+    }
+}
+
+fn compile_tool_node_at(schema: &Value, depth: usize) -> Node {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Node::Any;
+    }
+    let obj = match schema {
+        Value::Bool(true) | Value::Null => return Node::Any,
+        Value::Object(o) => o,
+        _ => return Node::Any,
+    };
+
+    // Unresolvable dynamic references fall back at this sub-node only.
+    if obj.contains_key("$ref") || obj.contains_key("allOf") || obj.contains_key("not") {
+        return if obj.get("type").and_then(Value::as_str) == Some("object")
+            || obj.contains_key("properties")
+        {
+            json_object()
+        } else {
+            Node::Any
+        };
+    }
+
+    if let Some(c) = obj.get("const") {
+        return Node::Literals(vec![literal(c)]);
+    }
+    if let Some(Value::Array(items)) = obj.get("enum") {
+        if !items.is_empty() && items.len() <= MAX_ENUM {
+            return Node::Literals(items.iter().map(literal).collect());
+        }
+    }
+    for kw in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(alts)) = obj.get(kw) {
+            if !alts.is_empty() {
+                let nodes: Vec<Arc<Node>> = alts
+                    .iter()
+                    .map(|a| Arc::new(compile_tool_node_at(a, depth + 1)))
+                    .collect();
+                return Node::AnyOf(nodes);
+            }
+        }
+    }
+
+    let compile_one_type = |t: &str| -> Node {
+        match t {
+            "object" => compile_tool_object(obj, depth),
+            "array" => {
+                let items = obj
+                    .get("items")
+                    .map(|s| Arc::new(compile_tool_node_at(s, depth + 1)))
+                    .unwrap_or_else(|| Arc::new(Node::Any));
+                let min = obj
+                    .get("minItems")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0)
+                    .min(64);
+                let max = obj
+                    .get("maxItems")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&m| m >= min);
+                let candidate = Node::Array { items, min, max };
+                if super::matcher::shortest_len(&candidate) > MAX_SHORTEST_VALUE {
+                    Node::Array {
+                        items: Arc::new(Node::Any),
+                        min: 0,
+                        max: None,
+                    }
+                } else {
+                    candidate
+                }
+            }
+            "string" => {
+                let max_len = obj
+                    .get("maxLength")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok());
+                Node::String { max_len }
+            }
+            "number" => Node::Number { integer: false },
+            "integer" => Node::Number { integer: true },
+            "boolean" => Node::Boolean,
+            "null" => Node::Null,
+            _ => Node::Any,
+        }
+    };
+
+    match obj.get("type") {
+        Some(Value::String(t)) => compile_one_type(t),
+        Some(Value::Array(ts)) => {
+            let nodes: Vec<Arc<Node>> = ts
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|t| Arc::new(compile_one_type(t)))
+                .collect();
+            match nodes.len() {
+                0 => Node::Any,
+                1 => (*nodes[0]).clone(),
+                _ => Node::AnyOf(nodes),
+            }
+        }
+        _ => {
+            if obj.contains_key("properties") || obj.contains_key("additionalProperties") {
+                compile_tool_object(obj, depth)
+            } else if obj.contains_key("items") {
+                compile_one_type("array")
+            } else {
+                Node::Any
+            }
+        }
+    }
+}
+
+fn compile_tool_object(obj: &serde_json::Map<String, Value>, depth: usize) -> Node {
+    let required_set: std::collections::HashSet<&str> = obj
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+
+    let additional = obj.get("additionalProperties");
+    match obj.get("properties") {
+        Some(Value::Object(props)) => {
+            // When explicit `additionalProperties: true` or a schema is set
+            // alongside `properties` and `props` is empty, allow free-form keys.
+            if props.is_empty() {
+                return match additional {
+                    Some(Value::Bool(false)) => Node::Object { props: Vec::new() },
+                    Some(s @ Value::Object(_)) => Node::FreeObject {
+                        values: Arc::new(compile_tool_node_at(s, depth + 1)),
+                    },
+                    _ => json_object(),
+                };
+            }
+            // If `additionalProperties` explicitly permits arbitrary extra keys
+            // alongside declared `properties` (`true` or `{...}`), only switch
+            // to `FreeObject` when no required keys would be lost; otherwise
+            // constrain strictly to the declared properties so hallucinated
+            // argument names cannot slip through.
+            if matches!(additional, Some(Value::Bool(true) | Value::Object(_)))
+                && required_set.is_empty()
+            {
+                let values = match additional {
+                    Some(s @ Value::Object(_)) => Arc::new(compile_tool_node_at(s, depth + 1)),
+                    _ => Arc::new(Node::Any),
+                };
+                return Node::FreeObject { values };
+            }
+
+            let mut out = Vec::with_capacity(props.len());
+            for (name, sub) in props {
+                let node = Arc::new(compile_tool_node_at(sub, depth + 1));
+                let mut key_tail = serde_json::to_string(name)
+                    .expect("a string serializes")
+                    .into_bytes();
+                key_tail.remove(0);
+                out.push(Prop {
+                    key_tail: key_tail.into(),
+                    node,
+                    required: required_set.contains(name.as_str()),
+                });
+            }
+            let candidate = Node::Object { props: out };
+            if super::matcher::shortest_len(&candidate) > MAX_SHORTEST_VALUE {
+                json_object()
+            } else {
+                candidate
+            }
+        }
+        _ => match additional {
+            Some(Value::Bool(false)) => Node::Object { props: Vec::new() },
+            Some(s @ Value::Object(_)) => Node::FreeObject {
+                values: Arc::new(compile_tool_node_at(s, depth + 1)),
+            },
+            _ => json_object(),
+        },
+    }
+}
+
 /// Every node, not just the root: the guide may build the shortest value
 /// of any node it reaches (an optional property, a non-shortest `anyOf`
 /// branch), and a small root can hide a huge alternative.

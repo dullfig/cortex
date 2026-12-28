@@ -35,6 +35,10 @@ pub struct ChatRequest {
     pub temperature: f32,
     #[serde(default)]
     pub tools: Option<Vec<Tool>>,
+    /// Optional OpenAI `tool_choice` (`"auto"`, `"none"`, `"required"`, or
+    /// `{"type": "function", "function": {"name": "..."}}`).
+    #[serde(default)]
+    pub tool_choice: Option<serde_json::Value>,
     /// OpenAI-compatible structured output (`json_object` / `json_schema`):
     /// the reply is constrained to valid JSON matching the schema. Same
     /// semantics as cortex-server's `response_format`.
@@ -231,7 +235,9 @@ impl CortexLocal {
     ///
     /// This is the equivalent of `POST /v1/chat/completions` but in-process.
     pub fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, LocalError> {
-        use cortex::structured::{response_format, Guide, TokenIndex};
+        use cortex::structured::{
+            response_format, Guide, TokenIndex, ToolChoice, ToolGrammarSession, ToolStepOutcome,
+        };
         if req.messages.is_empty() {
             return Err(LocalError::InvalidRequest("messages must not be empty".into()));
         }
@@ -243,7 +249,10 @@ impl CortexLocal {
             ));
         }
         let structured = response_format::parse(req.response_format.as_ref()).map_err(LocalError::InvalidRequest)?;
-        let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+        let tool_defs = validate_local_tools(req.tools.as_deref())?;
+        let tool_choice = ToolChoice::from_value(req.tool_choice.as_ref(), &tool_defs)
+            .map_err(LocalError::InvalidRequest)?;
+        let has_tools = !tool_defs.is_empty() && !matches!(tool_choice, ToolChoice::None);
         if structured.is_some() && has_tools {
             return Err(LocalError::InvalidRequest("response_format with tools is not supported (v1)".into()));
         }
@@ -264,9 +273,11 @@ impl CortexLocal {
                 ),
             }
         }
+        let active_tools = if has_tools { req.tools.as_deref() } else { None };
         let prompt_tokens = self.apply_chat_template_with_options(
             &messages,
-            req.tools.as_deref(),
+            active_tools,
+            &tool_choice,
             req.continue_final_message,
         );
         let prompt_len = prompt_tokens.len() as u32;
@@ -313,6 +324,30 @@ impl CortexLocal {
             }
             None => None,
         };
+        let mut tool_session = if has_tools {
+            let index_res = self
+                .token_index
+                .get_or_init(|| TokenIndex::new(&self.tokenizer).map(Arc::new).map_err(|e| e.to_string()));
+            match index_res {
+                Ok(index) => ToolGrammarSession::new(
+                    Arc::clone(index),
+                    &tool_defs,
+                    tool_choice.clone(),
+                    effective_max_tokens,
+                )
+                .map_err(LocalError::InvalidRequest)?,
+                Err(e) => {
+                    if matches!(tool_choice, ToolChoice::Required | ToolChoice::Function(_)) {
+                        return Err(LocalError::InvalidRequest(format!(
+                            "tool_choice grammar constraining is not available for this model: {e}"
+                        )));
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         let generated_vec: Vec<u32> = if effective_max_tokens == 0 {
             Vec::new()
@@ -329,23 +364,52 @@ impl CortexLocal {
                         sampler_config,
                         seed,
                         &mut guide,
+                        &mut tool_session,
                     )?
                 }
                 LocalBackend::Cpu(model) => {
+                    let mut cpu_generated: Vec<u32> = Vec::new();
                     let output_tokens = model.generate_with(
                         &prompt_tokens,
                         effective_max_tokens,
                         sampler_config,
                         seed,
                         Some(eos),
-                        |sampler, logits| match guide.as_mut() {
-                            None => sampler.sample(logits),
-                            Some(g) => {
+                        |sampler, logits| {
+                            if let Some(g) = guide.as_mut() {
                                 let step = g.mask_logits(logits);
                                 let t = sampler.sample(logits);
-                                // A token the guide rejects (a bug) ends the output.
-                                if g.accept(t, step).is_ok() { t } else { eos }
+                                return if g.accept(t, step).is_ok() { t } else { eos };
                             }
+                            if let Some(ts) = tool_session.as_mut() {
+                                if let Some(step) = ts.mask_logits(logits) {
+                                    let t = sampler.sample(logits);
+                                    return match ts.accept_token(t, step) {
+                                        Ok(ToolStepOutcome::Continue) => {
+                                            if t != eos {
+                                                cpu_generated.push(t);
+                                            }
+                                            t
+                                        }
+                                        Ok(ToolStepOutcome::StopTurn) | Err(_) => eos,
+                                    };
+                                }
+                            }
+                            let t = sampler.sample(logits);
+                            if self.tokenizer.is_stop_token(t) {
+                                return eos;
+                            }
+                            cpu_generated.push(t);
+                            if let Some(ts) = tool_session.as_mut() {
+                                let decoded = self.tokenizer.decode(&cpu_generated);
+                                ts.observe_step(
+                                    t,
+                                    Some(self.tokenizer.token(t)),
+                                    &decoded,
+                                    effective_max_tokens.saturating_sub(cpu_generated.len()),
+                                );
+                            }
+                            t
                         },
                     );
                     output_tokens[prompt_tokens.len()..].to_vec()
@@ -363,7 +427,7 @@ impl CortexLocal {
             &text,
             completion_len,
             effective_max_tokens as u32,
-            req.tools.as_deref(),
+            active_tools,
         );
         if forced_trunc && finish_reason == "stop" {
             finish_reason = "length".to_string();
@@ -398,6 +462,7 @@ impl CortexLocal {
             max_tokens,
             temperature,
             tools: Some(tools),
+            tool_choice: None,
             response_format: None,
             continue_final_message: false,
         })
@@ -414,7 +479,9 @@ impl CortexLocal {
         sampler_config: SamplerConfig,
         seed: u64,
         guide: &mut Option<cortex::structured::Guide<cortex::structured::Matcher>>,
+        tool_session: &mut Option<cortex::structured::ToolGrammarSession>,
     ) -> Result<Vec<u32>, LocalError> {
+        use cortex::structured::ToolStepOutcome;
         let eos = tokenizer.eos_token_id();
         let is_stop = |tok: u32, guide_active: bool| -> bool {
             if guide_active { tok == eos } else { tokenizer.is_stop_token(tok) }
@@ -431,21 +498,28 @@ impl CortexLocal {
         .map_err(|e| LocalError::Inference(format!("VRAM exhausted allocating KV cache: {e}")))?;
 
         let mut sampler = Sampler::new(sampler_config.clone(), seed);
-        let greedy_gpu = guide.is_none()
-            && (sampler_config.temperature <= 0.0 || sampler_config.top_k == 1)
+        let greedy_eligible = (sampler_config.temperature <= 0.0 || sampler_config.top_k == 1)
             && (sampler_config.repetition_penalty - 1.0).abs() < f32::EPSILON;
 
         let sample_step = |sampler: &mut Sampler,
                            guide: &mut Option<cortex::structured::Guide<cortex::structured::Matcher>>,
-                           logits: &mut [f32]| -> u32 {
-            match guide.as_mut() {
-                None => sampler.sample(logits),
-                Some(g) => {
-                    let step = g.mask_logits(logits);
+                           tool_session: &mut Option<cortex::structured::ToolGrammarSession>,
+                           logits: &mut [f32]| -> (u32, bool) {
+            if let Some(g) = guide.as_mut() {
+                let step = g.mask_logits(logits);
+                let t = sampler.sample(logits);
+                return if g.accept(t, step).is_ok() { (t, false) } else { (eos, true) };
+            }
+            if let Some(ts) = tool_session.as_mut() {
+                if let Some(step) = ts.mask_logits(logits) {
                     let t = sampler.sample(logits);
-                    if g.accept(t, step).is_ok() { t } else { eos }
+                    return match ts.accept_token(t, step) {
+                        Ok(ToolStepOutcome::Continue) => (t, false),
+                        Ok(ToolStepOutcome::StopTurn) | Err(_) => (eos, true),
+                    };
                 }
             }
+            (sampler.sample(logits), false)
         };
 
         // Chunked prefill of all but the final prompt token (no readback / sync).
@@ -460,42 +534,69 @@ impl CortexLocal {
         }
         let last = &prompt_tokens[n - 1..];
 
-        let mut next_token = if greedy_gpu {
+        let prefill_constraining =
+            guide.is_some() || tool_session.as_ref().is_some_and(|s| s.is_constraining());
+        let (mut next_token, force_stop_0) = if !prefill_constraining && greedy_eligible {
             if let Some(tok) = engine.forward_full_gpu_with_cache_inject_argmax_greedy(last, &mut cache, &[]) {
-                tok
+                (tok, false)
             } else {
                 let mut logits = engine.forward_full_gpu_with_cache(last, &mut cache);
-                sample_step(&mut sampler, guide, &mut logits)
+                sample_step(&mut sampler, guide, tool_session, &mut logits)
             }
         } else {
             let mut logits = engine.forward_full_gpu_with_cache(last, &mut cache);
-            sample_step(&mut sampler, guide, &mut logits)
+            sample_step(&mut sampler, guide, tool_session, &mut logits)
         };
 
         let mut out = Vec::new();
-        if !is_stop(next_token, guide.is_some()) {
+        if !force_stop_0 && !is_stop(next_token, prefill_constraining) {
             out.push(next_token);
+            if !prefill_constraining {
+                if let Some(ts) = tool_session.as_mut() {
+                    let decoded = tokenizer.decode(&out);
+                    ts.observe_step(
+                        next_token,
+                        Some(tokenizer.token(next_token)),
+                        &decoded,
+                        max_tokens.saturating_sub(out.len()),
+                    );
+                }
+            }
             for _ in 1..max_tokens {
                 if cache.seq_len() >= cache.max_seq_len() {
                     break;
                 }
-                next_token = if greedy_gpu {
+                let constraining_now =
+                    guide.is_some() || tool_session.as_ref().is_some_and(|s| s.is_constraining());
+                let force_stop;
+                (next_token, force_stop) = if !constraining_now && greedy_eligible {
                     if let Some(tok) = engine.forward_full_gpu_with_cache_inject_argmax_greedy(
                         &[next_token], &mut cache, &[],
                     ) {
-                        tok
+                        (tok, false)
                     } else {
                         let mut logits = engine.forward_full_gpu_with_cache(&[next_token], &mut cache);
-                        sample_step(&mut sampler, guide, &mut logits)
+                        sample_step(&mut sampler, guide, tool_session, &mut logits)
                     }
                 } else {
                     let mut logits = engine.forward_full_gpu_with_cache(&[next_token], &mut cache);
-                    sample_step(&mut sampler, guide, &mut logits)
+                    sample_step(&mut sampler, guide, tool_session, &mut logits)
                 };
-                if is_stop(next_token, guide.is_some()) {
+                if force_stop || is_stop(next_token, constraining_now) {
                     break;
                 }
                 out.push(next_token);
+                if !constraining_now {
+                    if let Some(ts) = tool_session.as_mut() {
+                        let decoded = tokenizer.decode(&out);
+                        ts.observe_step(
+                            next_token,
+                            Some(tokenizer.token(next_token)),
+                            &decoded,
+                            max_tokens.saturating_sub(out.len()),
+                        );
+                    }
+                }
             }
         }
 
@@ -514,35 +615,44 @@ impl CortexLocal {
         &self,
         messages: &[ChatMessage],
         tools: Option<&[Tool]>,
+        choice: &cortex::structured::ToolChoice,
         continue_final_message: bool,
     ) -> Vec<u32> {
-        // Mirrors cortex-cloud: the format (ChatML, Llama 3, ...) is detected
-        // from the tokenizer, and `cortex::ChatFormat::encode` keeps review
-        // #2 (client strings encoded literally, never as control tokens).
+        // Mirrors cortex-cloud via shared `cortex-grammar` tool helpers: the
+        // format (ChatML, Llama 3, Phi-4, Mistral) is detected from the
+        // tokenizer, and `cortex::ChatFormat::encode` keeps review #2 (client
+        // strings encoded literally, never as control tokens).
         let tk = &self.tokenizer;
         let mut owned: Vec<(String, String)> = Vec::with_capacity(messages.len() + 1);
         for msg in messages {
-            let mut content = msg.content.clone().unwrap_or_default();
-            if msg.role == "tool" {
-                if let Some(ref id) = msg.tool_call_id {
-                    content.push_str(&format!("\n[tool_call_id: {id}]"));
+            let content = if msg.role == "assistant" {
+                if let Some(ref calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
+                    let pairs: Vec<(&str, &str)> = calls
+                        .iter()
+                        .map(|c| (c.function.name.as_str(), c.function.arguments.as_str()))
+                        .collect();
+                    cortex::structured::tools::format_assistant_tool_calls(
+                        msg.content.as_deref(),
+                        &pairs,
+                    )
+                } else {
+                    msg.content.clone().unwrap_or_default()
                 }
-            }
+            } else if msg.role == "tool" {
+                cortex::structured::tools::format_tool_result(
+                    msg.content.as_deref(),
+                    msg.tool_call_id.as_deref(),
+                )
+            } else {
+                msg.content.clone().unwrap_or_default()
+            };
             owned.push((msg.role.clone(), content));
         }
 
-        if let Some(tools) = tools {
-            if !tools.is_empty() {
-                let mut body = String::new();
-                body.push_str("You have access to the following tools. To call a tool, respond with a JSON object in this exact format:\n");
-                body.push_str("{\"tool_call\": {\"name\": \"<function_name>\", \"arguments\": {<args>}}}\n\n");
-                body.push_str("Available tools:\n");
-                for tool in tools {
-                    if let Ok(json) = serde_json::to_string_pretty(&tool.function) {
-                        body.push_str(&json);
-                        body.push('\n');
-                    }
-                }
+        if let Some(tools) = tools.filter(|t| !t.is_empty()) {
+            let defs = local_tools_to_defs_unchecked(tools);
+            let body = cortex::structured::tools::system_instruction_with_choice(&defs, choice);
+            if !body.is_empty() {
                 match owned.first_mut().filter(|(role, _)| role == "system") {
                     Some((_, sys)) => {
                         if !sys.is_empty() {
@@ -593,105 +703,64 @@ impl CortexLocal {
 }
 
 // ---------------------------------------------------------------------------
-// Tool call parsing (shared logic)
+// Tool call validation & parsing (delegated to shared `cortex-grammar`)
 // ---------------------------------------------------------------------------
 
-fn normalize_tool_arguments(val: Option<&serde_json::Value>) -> String {
-    match val {
-        None | Some(serde_json::Value::Null) => "{}".to_string(),
-        Some(serde_json::Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                "{}".to_string()
-            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                if v.is_object() {
-                    serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string())
-                } else {
-                    serde_json::json!({ "value": v }).to_string()
-                }
+fn local_tools_to_defs_unchecked(tools: &[Tool]) -> Vec<cortex::structured::ToolDef> {
+    tools
+        .iter()
+        .map(|t| cortex::structured::ToolDef {
+            name: t.function.name.clone(),
+            description: t.function.description.clone(),
+            parameters: if t.function.parameters.is_object() {
+                t.function.parameters.clone()
             } else {
-                serde_json::json!({ "value": s }).to_string()
-            }
+                serde_json::json!({ "type": "object", "properties": {} })
+            },
+        })
+        .collect()
+}
+
+fn validate_local_tools(
+    tools: Option<&[Tool]>,
+) -> Result<Vec<cortex::structured::ToolDef>, LocalError> {
+    let Some(list) = tools else { return Ok(Vec::new()) };
+    for (i, tool) in list.iter().enumerate() {
+        if tool.tool_type != "function" {
+            return Err(LocalError::InvalidRequest(format!(
+                "tools[{i}].type must be 'function', got '{}'",
+                tool.tool_type
+            )));
         }
-        Some(v @ serde_json::Value::Object(_)) => {
-            serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
+        if tool.function.name.trim().is_empty() {
+            return Err(LocalError::InvalidRequest(format!(
+                "tools[{i}].function.name must not be empty"
+            )));
         }
-        Some(other) => serde_json::json!({ "value": other }).to_string(),
+        if !tool.function.parameters.is_object() && !tool.function.parameters.is_null() {
+            return Err(LocalError::InvalidRequest(format!(
+                "tools[{i}].function.parameters must be a JSON Schema object"
+            )));
+        }
     }
+    Ok(local_tools_to_defs_unchecked(list))
 }
 
 fn parse_tool_calls_for(text: &str, allowed_tools: Option<&[Tool]>) -> Option<(String, Vec<ToolCall>)> {
-    let mut calls = Vec::new();
-    let mut first_call_start: Option<usize> = None;
-    let mut offset = 0usize;
-    while offset < text.len() {
-        let Some(rel) = text[offset..].find('{') else { break };
-        let start = offset + rel;
-        if let Some(obj) = extract_json_object(&text[start..]) {
-            let obj_len = obj.len();
-            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&obj) {
-                let extracted: Option<(String, Option<&serde_json::Value>)> =
-                    if let Some(tc) = parsed.get("tool_call") {
-                        tc.get("name")
-                            .and_then(|v| v.as_str())
-                            .filter(|n| !n.trim().is_empty())
-                            .map(|name| {
-                                (
-                                    name.to_string(),
-                                    tc.get("arguments").or_else(|| tc.get("parameters")),
-                                )
-                            })
-                    } else if let (Some(map), Some(tools)) = (parsed.as_object(), allowed_tools) {
-                        let only_tool_keys = map.keys().all(|k| {
-                            matches!(k.as_str(), "name" | "arguments" | "parameters" | "type")
-                        });
-                        if only_tool_keys {
-                            map.get("name")
-                                .and_then(|v| v.as_str())
-                                .filter(|name| tools.iter().any(|t| t.function.name == *name))
-                                .map(|name| {
-                                    (
-                                        name.to_string(),
-                                        map.get("arguments").or_else(|| map.get("parameters")),
-                                    )
-                                })
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                if let Some((name, raw_args)) = extracted {
-                    first_call_start.get_or_insert(start);
-                    let arguments = normalize_tool_arguments(raw_args);
-                    calls.push(ToolCall {
-                        id: format!("call_{}", &uuid::Uuid::new_v4().to_string()[..8]),
-                        call_type: "function".to_string(),
-                        function: ToolCallFunction { name, arguments },
-                    });
-                    offset = start + obj_len;
-                    continue;
-                }
-            }
-        }
-        offset = start + 1;
-    }
-    if calls.is_empty() {
-        None
-    } else {
-        let mut s = text[..first_call_start.unwrap_or(0)].trim_end();
-        if let Some(stripped) = s.strip_suffix("<tool_call>") {
-            s = stripped.trim_end();
-        }
-        if let Some(fence_pos) = s.rfind("```") {
-            let after = &s[fence_pos + 3..];
-            if after.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-                s = s[..fence_pos].trim_end();
-            }
-        }
-        Some((s.to_string(), calls))
-    }
+    let defs = allowed_tools.map(local_tools_to_defs_unchecked);
+    let (prose, parsed) = cortex::structured::tools::parse_tool_calls(text, defs.as_deref())?;
+    let calls = parsed
+        .into_iter()
+        .map(|c| ToolCall {
+            id: format!("call_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+            call_type: "function".to_string(),
+            function: ToolCallFunction {
+                name: c.name,
+                arguments: c.arguments,
+            },
+        })
+        .collect();
+    Some((prose, calls))
 }
 
 #[allow(dead_code)]
@@ -699,31 +768,9 @@ fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
     parse_tool_calls_for(text, None).map(|(_, calls)| calls)
 }
 
+#[allow(dead_code)]
 fn extract_json_object(s: &str) -> Option<String> {
-    let start = s.find('{')?;
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escape = false;
-
-    for (i, ch) in s[start..].char_indices() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_string => escape = true,
-            '"' => in_string = !in_string,
-            '{' if !in_string => depth += 1,
-            '}' if !in_string => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(s[start..start + i + 1].to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    cortex::structured::tools::extract_json_object(s)
 }
 
 fn rand_seed() -> u64 {
@@ -749,9 +796,56 @@ mod tests {
             max_tokens: 80,
             temperature: 0.0,
             tools: None,
+            tool_choice: None,
             response_format,
             continue_final_message: false,
         }
+    }
+
+    /// Real Qwen 2.5 GGUF end-to-end test proving `tool_choice` + shared
+    /// `cortex-grammar` schema constraining guarantees valid tool name,
+    /// required keys, and JSON argument types!
+    #[test]
+    fn tool_choice_grammar_constrains_in_process_tool_arguments() {
+        let Some(local) = qwen() else { return };
+        let tools = vec![Tool {
+            tool_type: "function".into(),
+            function: ToolFunction {
+                name: "lookup_part".into(),
+                description: "Look up a shop part by part number and quantity".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "part": { "type": "string", "minLength": 1 },
+                        "quantity": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["part", "quantity"]
+                }),
+            },
+        }];
+        let req = ChatRequest {
+            model: None,
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: Some("Look up 50 pcs of part 1042-B.".into()),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            max_tokens: 80,
+            temperature: 0.0,
+            tools: Some(tools),
+            tool_choice: Some(serde_json::json!("required")),
+            response_format: None,
+            continue_final_message: false,
+        };
+        let r = local.complete(&req).unwrap();
+        assert_eq!(r.choices[0].finish_reason, "tool_calls");
+        let calls = r.choices[0].message.tool_calls.as_ref().expect("tool_calls present");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "lookup_part");
+        let args: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert!(args["part"].is_string() && args["quantity"].is_i64(), "args: {args}");
+        assert_eq!(args.as_object().unwrap().len(), 2, "no hallucinated keys: {args}");
     }
 
     /// In-process structured output: the reply parses and matches the
