@@ -79,7 +79,7 @@ const ANNOTATIONS: &[&str] = &[
 ///
 /// # Errors
 /// [`SchemaError`] naming the unsupported keyword or invalid part. A
-/// schema cortex cannot enforce is rejected, not loosened.
+/// schema that cannot be enforced is rejected, not loosened.
 pub fn compile(schema: &Value) -> Result<Node, SchemaError> {
     let node = compile_at(schema, "#", 0)?;
     check_sizes(&node, "#")?;
@@ -275,8 +275,6 @@ fn compile_object(obj: &serde_json::Map<String, Value>, at: &str, depth: usize) 
                     return Err(invalid(at, "`required` names a property that is not in `properties`"));
                 }
             }
-            // A set, so many properties times many `required` entries stays
-            // linear (a Vec lookup per property was quadratic).
             let required_set: std::collections::HashSet<&str> = required.iter().copied().collect();
             let mut out = Vec::with_capacity(props.len());
             for (name, sub) in props {

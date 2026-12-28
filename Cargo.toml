@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "cortex-grammar",
     "cortex",
     "cortex-cloud",
     "cortex-local",

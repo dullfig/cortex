@@ -229,7 +229,6 @@ fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\n' | b'\r' | b'\t')
 }
 
-/// Consume whitespace at a position that allows it.
 /// Bit of `Stack::ws` set once the current whitespace run has a newline.
 const WS_NEWLINE: u16 = 0x8000;
 
@@ -415,7 +414,6 @@ fn str_feed(mut s: Stack, b: u8, out: &mut Vec<Stack>) {
             let Some(d) = hex_nibble(b) else { return };
             let next_val = (val << 4) | d;
             if need_low {
-                // Low surrogate must be in 0xDC00..=0xDFFF; prune early so no dead end exists.
                 if rem == 4 && d != 0xD {
                     return;
                 }
@@ -423,14 +421,12 @@ fn str_feed(mut s: Stack, b: u8, out: &mut Vec<Stack>) {
                     return;
                 }
             } else if rem == 3 && (0xDC..=0xDF).contains(&(next_val & 0xFF)) {
-                // Lone low surrogate `\uDC00..=\uDFFF` is invalid JSON for strict parsers.
                 return;
             }
             if rem == 1 {
                 if need_low {
                     *esc = Esc::None;
                 } else if (0xD800..=0xDBFF).contains(&next_val) {
-                    // High surrogate: require a matching low surrogate next.
                     *esc = Esc::SurrogateSlash;
                 } else if (0xDC00..=0xDFFF).contains(&next_val) {
                     return;
@@ -464,8 +460,6 @@ fn lit_start(mut s: Stack, cands: Vec<Arc<[u8]>>, b: u8, out: &mut Vec<Stack>) {
 
 fn lit_feed(mut s: Stack, b: u8, out: &mut Vec<Stack>) {
     let Some(Frame::Lit { cands, pos }) = s.frames.last().cloned() else { unreachable!() };
-    // A literal that is already complete may end here: the byte then
-    // belongs to the parent (e.g. enum [1, 12] after "1").
     if cands.iter().any(|c| c.len() == pos) {
         step(child_done(s.clone()), b, out);
     }
@@ -491,13 +485,9 @@ fn num_start(mut s: Stack, integer: bool, b: u8, out: &mut Vec<Stack>) {
 fn num_feed(mut s: Stack, b: u8, out: &mut Vec<Stack>) {
     let Some(Frame::Num { integer, st, len, neg }) = s.frames.last().cloned() else { unreachable!() };
     if st.is_final() {
-        // The number may end; the byte goes to the parent.
         step(child_done(s.clone()), b, out);
     }
     if let Some(n) = st.next(b, integer) {
-        // Never enter a state that cannot be finished within the bound.
-        // Integers must fit in 64 bits: at most 18 digits (plus a sign), so
-        // ERP columns and JSON parsers never see an overflow.
         let sign = u16::from(neg || (st == NumSt::Start && b == b'-'));
         let limit = if integer { MAX_INTEGER_DIGITS + sign } else { MAX_NUMBER_LEN };
         if len + 1 + n.to_final() <= limit {
@@ -516,8 +506,6 @@ fn schema_props(node: &Node) -> &[Prop] {
     }
 }
 
-/// Property indices that may come next: from `next` up to and including
-/// the first required one (a required property cannot be skipped).
 fn next_keys(props: &[Prop], next: usize) -> Vec<usize> {
     let mut v = Vec::new();
     for (i, p) in props.iter().enumerate().skip(next) {
@@ -575,8 +563,6 @@ fn obj_feed(mut s: Stack, kind: ObjKind, ph: ObjPh, b: u8, out: &mut Vec<Stack>)
             let done = cands.iter().copied().find(|&i| props[i].key_tail.len() == pos + 1);
             let (node, next) = (Arc::clone(node), *next);
             match done {
-                // The key tail ends with the closing quote, so a finished
-                // candidate is the only one left.
                 Some(i) => set(&mut s, ObjKind::Schema { node, next: i + 1, chosen: i }, ObjPh::AfterKey),
                 None => set(&mut s, ObjKind::Schema { node, next, chosen: 0 }, ObjPh::Key { cands, pos: pos + 1 }),
             }
@@ -688,9 +674,7 @@ pub fn shortest_value(node: &Node) -> Vec<u8> {
 }
 
 /// `shortest_value(node).len()`, computed without building the bytes
-/// (saturating). The schema compiler bounds every node with this, so a
-/// request cannot make `shortest_value` allocate an unbounded buffer
-/// (e.g. `minItems: 4000000000`, or nested `minItems` multiplying).
+/// (saturating).
 pub fn shortest_len(node: &Node) -> usize {
     match node {
         Node::Any | Node::Number { .. } => 1,
@@ -698,17 +682,14 @@ pub fn shortest_len(node: &Node) -> usize {
             let (n, sum) = props
                 .iter()
                 .filter(|p| p.required)
-                // `"` + key_tail + `:` + value
                 .fold((0usize, 0usize), |(n, s), p| {
                     (n + 1, s.saturating_add(p.key_tail.len() + 2).saturating_add(shortest_len(&p.node)))
                 });
-            // `{` + `}` + commas between properties
             sum.saturating_add(2).saturating_add(n.saturating_sub(1))
         }
         Node::FreeObject { .. } => 2,
         Node::Array { items, min, .. } => {
             let item = shortest_len(items);
-            // `[` + `]` + min items + commas between them
             item.saturating_mul(*min).saturating_add(min.saturating_sub(1)).saturating_add(2)
         }
         Node::String { .. } => 2,
@@ -719,7 +700,6 @@ pub fn shortest_len(node: &Node) -> usize {
     }
 }
 
-/// `"key":value` with the shortest value.
 fn push_prop(v: &mut Vec<u8>, p: &Prop) {
     v.push(b'"');
     v.extend_from_slice(&p.key_tail);
@@ -727,7 +707,6 @@ fn push_prop(v: &mut Vec<u8>, p: &Prop) {
     v.extend_from_slice(&shortest_value(&p.node));
 }
 
-/// `,"k":v` for every required property from `from`, then `}`.
 fn close_schema_obj(props: &[Prop], from: usize) -> Vec<u8> {
     let mut v = Vec::new();
     for p in props[from.min(props.len())..].iter().filter(|p| p.required) {
@@ -738,12 +717,10 @@ fn close_schema_obj(props: &[Prop], from: usize) -> Vec<u8> {
     v
 }
 
-/// Bytes that close one frame, assuming any child above it is closed.
 fn close_frame(f: &Frame) -> Vec<u8> {
     match f {
         Frame::Value(node) => shortest_value(node),
         Frame::Str { utf8, .. } if utf8.need > 0 => {
-            // Finish the character with the smallest valid continuation.
             let mut v = vec![utf8.lo];
             v.extend(std::iter::repeat_n(0x80u8, utf8.need as usize - 1));
             v.push(b'"');
@@ -755,13 +732,10 @@ fn close_frame(f: &Frame) -> Vec<u8> {
             Esc::Hex { rem, val, need_low } => {
                 let mut v = Vec::new();
                 if need_low {
-                    // Complete `\uDC00` from remaining hex digits.
                     let suffix = b"DC00";
                     v.extend_from_slice(&suffix[4 - rem as usize..]);
                     v.push(b'"');
                 } else {
-                    // Finish with zeros; if already committed to a high surrogate
-                    // (`\uD8..`..`\uDB..`), append `\uDC00` to form a valid pair.
                     let finished = val.checked_shl(4 * rem as u32).unwrap_or(0);
                     v.extend(std::iter::repeat_n(b'0', rem as usize));
                     if (0xD800..=0xDBFF).contains(&finished) {
@@ -811,9 +785,6 @@ fn close_frame(f: &Frame) -> Vec<u8> {
                     }
                     ObjPh::AfterValue | ObjPh::Value => close_schema_obj(props, *next),
                     ObjPh::AfterComma => {
-                        // A key must follow: the first required one if any
-                        // remain (optional ones before it may be skipped),
-                        // else the next optional one.
                         let i = props[*next..].iter().position(|p| p.required).map(|o| next + o).unwrap_or(*next);
                         let mut v = Vec::new();
                         push_prop(&mut v, &props[i]);
@@ -873,9 +844,7 @@ fn close_frame(f: &Frame) -> Vec<u8> {
 
 impl Matcher {
     /// The shortest bytes that complete the document from here, or `None`
-    /// if the state is already dead (cannot happen for a state returned by
-    /// [`Matcher::feed`]). Used to close the output when the token budget
-    /// is about to run out.
+    /// if the state is already dead.
     pub fn shortest_completion(&self) -> Option<Vec<u8>> {
         let mut best: Option<Vec<u8>> = None;
         for s in &self.alts {
@@ -883,7 +852,6 @@ impl Matcher {
             for f in s.frames.iter().rev() {
                 tail.extend(close_frame(f));
             }
-            // Verify: a completion that does not complete is never returned.
             let ok = Matcher { alts: vec![s.clone()] }.feed(&tail).is_some_and(|m| m.is_complete());
             if ok && best.as_ref().is_none_or(|b| tail.len() < b.len()) {
                 best = Some(tail);
@@ -893,10 +861,7 @@ impl Matcher {
     }
 
     /// When every alternative is inside a string with no escape pending,
-    /// plain text (no `"`, `\`, or control bytes) keeps it there. Returns
-    /// how many more characters every alternative still accepts
-    /// (`usize::MAX` if unbounded); `None` otherwise. Lets the token mask
-    /// skip walking the tens of thousands of plain-text tokens one by one.
+    /// plain text (no `"`, `\`, or control bytes) keeps it there.
     pub fn plain_string_room(&self) -> Option<usize> {
         let mut room = usize::MAX;
         for s in &self.alts {
@@ -911,8 +876,7 @@ impl Matcher {
     }
 
     /// Advance by plain string text of `chars` characters without
-    /// re-checking each byte. Only valid when [`Matcher::plain_string_room`]
-    /// returned at least `chars`.
+    /// re-checking each byte.
     pub fn advance_plain(&self, chars: usize) -> Matcher {
         let mut m = self.clone();
         for s in &mut m.alts {
@@ -923,39 +887,14 @@ impl Matcher {
         }
         m
     }
-}
 
-impl Matcher {
     /// The document is finished and nothing but trailing whitespace may
-    /// follow (unlike a top-level number or an `anyOf` where another branch
-    /// can still grow).
+    /// follow.
     pub fn is_closed(&self) -> bool {
         !self.alts.is_empty() && self.alts.iter().all(|s| s.frames.is_empty())
     }
-}
 
-/// Conservative upper bound on how much one opened token can add to the
-/// shortest completion (sums along nesting chains so multi-byte tokens
-/// opening nested containers cannot bypass the endgame check).
-pub fn max_shortest_value(node: &Node) -> usize {
-    let own = shortest_len(node);
-    let child = match node {
-        Node::Object { props } => {
-            props.iter().map(|p| max_shortest_value(&p.node).saturating_add(p.key_tail.len() + 3)).max().unwrap_or(0)
-        }
-        Node::FreeObject { values } => max_shortest_value(values).saturating_add(4),
-        Node::Array { items, .. } => max_shortest_value(items).saturating_add(1),
-        Node::AnyOf(alts) => alts.iter().map(|a| max_shortest_value(a)).max().unwrap_or(0),
-        _ => 0,
-    };
-    own.saturating_add(child)
-}
-
-impl Matcher {
-    /// Length of [`Matcher::shortest_completion`] without re-verifying it:
-    /// cheap enough to evaluate for many candidate tokens per step. The
-    /// verified version is the one used to actually close the output (and
-    /// the tests check every reachable state's completion verifies).
+    /// Length of [`Matcher::shortest_completion`] without re-verifying it.
     pub fn completion_len(&self) -> usize {
         self.alts
             .iter()
@@ -963,12 +902,8 @@ impl Matcher {
             .min()
             .unwrap_or(0)
     }
-}
 
-impl Matcher {
-    /// Where the output currently is, as a JSON path (`$.operations[2].seq`):
-    /// the property or item whose value is being written. Free-form keys
-    /// show as `*`. Uses the first alternative (they share the structure).
+    /// Where the output currently is, as a JSON path (`$.operations[2].seq`).
     pub fn path(&self) -> String {
         let mut p = String::from("$");
         let Some(s) = self.alts.first() else { return p };
@@ -997,12 +932,7 @@ impl Matcher {
         p
     }
 
-    /// Where the output currently is, as an RFC 6901 JSON Pointer
-    /// (`/operations/2/seq`): the same location as [`Matcher::path`], in
-    /// the form callers can resolve against the parsed output. `~` and `/`
-    /// in property names are escaped as `~0` and `~1`. A free-form
-    /// object's key is not tracked and shows as the segment `*`. The
-    /// document root is the empty pointer.
+    /// Where the output currently is, as an RFC 6901 JSON Pointer (`/operations/2/seq`).
     pub fn pointer(&self) -> String {
         let mut p = String::new();
         let Some(s) = self.alts.first() else { return p };
@@ -1031,32 +961,23 @@ impl Matcher {
         }
         p
     }
-}
 
-impl Matcher {
     /// Whether the output is inside a value (string, number, literal, or
-    /// about to start one), as opposed to choosing structure: the next key,
-    /// a comma, closing an object or array. Confidence is only meaningful
-    /// for values: there the model's preference is about the content.
+    /// about to start one), as opposed to choosing structure.
     pub fn writing_value(&self) -> bool {
         let Some(s) = self.alts.first() else { return false };
         let n = s.frames.len();
         match s.frames.last() {
-            // Opening an object or array is structure, not content (the
-            // model may "want" a code fence or preamble there instead).
             Some(Frame::Value(node)) => {
                 !matches!(**node, Node::Object { .. } | Node::FreeObject { .. } | Node::Array { .. })
             }
             Some(Frame::Num { .. } | Frame::Lit { .. }) => true,
-            // A string is a value unless it is a free-form object's key.
             Some(Frame::Str { .. }) => !matches!(n.checked_sub(2).and_then(|i| s.frames.get(i)), Some(Frame::Obj { ph: ObjPh::KeyStr, .. })),
             _ => false,
         }
     }
 
-    /// True when the matcher is right after an object key (expecting `:`),
-    /// where a single multi-byte token like `:0` or `:true` can emit both
-    /// the colon and the value.
+    /// True when the matcher is right after an object key (expecting `:`).
     pub fn before_colon(&self) -> bool {
         let Some(s) = self.alts.first() else { return false };
         match s.frames.last() {
@@ -1078,11 +999,25 @@ impl Matcher {
         self.alts.first().is_some_and(|s| matches!(s.frames.last(), Some(Frame::Value(_))))
     }
 
-    /// True when every alternative is inside an active string or number
-    /// frame (the only states where non-structural bytes cannot open a new
-    /// key or long enum literal).
+    /// True when every alternative is inside an active string or number frame.
     pub fn in_leaf_continuation(&self) -> bool {
         !self.alts.is_empty()
             && self.alts.iter().all(|s| matches!(s.frames.last(), Some(Frame::Str { .. } | Frame::Num { .. })))
     }
+}
+
+/// Conservative upper bound on how much one opened token can add to the
+/// shortest completion.
+pub fn max_shortest_value(node: &Node) -> usize {
+    let own = shortest_len(node);
+    let child = match node {
+        Node::Object { props } => {
+            props.iter().map(|p| max_shortest_value(&p.node).saturating_add(p.key_tail.len() + 3)).max().unwrap_or(0)
+        }
+        Node::FreeObject { values } => max_shortest_value(values).saturating_add(4),
+        Node::Array { items, .. } => max_shortest_value(items).saturating_add(1),
+        Node::AnyOf(alts) => alts.iter().map(|a| max_shortest_value(a)).max().unwrap_or(0),
+        _ => 0,
+    };
+    own.saturating_add(child)
 }
