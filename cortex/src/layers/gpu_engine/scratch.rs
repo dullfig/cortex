@@ -772,15 +772,62 @@ mod chunk_size_tests {
         lim.embed = 16384;
         assert_eq!(prefill_chunk_size(0, &lim), 1023);
     }
+
+    #[test]
+    fn default_prefill_time_caps_bound_wide_and_long_context_submissions() {
+        use super::{
+            default_prefill_time_cap_at, DEFAULT_PREFILL_MAX_CHUNK,
+            WIDE_MODEL_LONG_CTX_PREFILL_MAX_CHUNK, WIDE_MODEL_PREFILL_MAX_CHUNK,
+        };
+        // Compact models (< 3072 embed_dim, e.g. Qwen 0.5B..3B) default to 64.
+        assert_eq!(default_prefill_time_cap_at(896, 0), DEFAULT_PREFILL_MAX_CHUNK);
+        assert_eq!(default_prefill_time_cap_at(2048, 4096), DEFAULT_PREFILL_MAX_CHUNK);
+        // 7B/8B+ models (embed_dim >= 3072: Phi-3 3072, Qwen 7B 3584,
+        // Ministral/Llama 8B 4096, Qwen 14B 5120) cap to 16 (`TILE_N = 16`)
+        // below 2048 context tokens and 8 at >= 2048 context tokens so WDDM
+        // 2.0s TDR never trips on 8 GB Windows GPUs (`c-085`).
+        assert_eq!(default_prefill_time_cap_at(3584, 0), WIDE_MODEL_PREFILL_MAX_CHUNK);
+        assert_eq!(default_prefill_time_cap_at(4096, 2047), WIDE_MODEL_PREFILL_MAX_CHUNK);
+        assert_eq!(
+            default_prefill_time_cap_at(4096, 2048),
+            WIDE_MODEL_LONG_CTX_PREFILL_MAX_CHUNK
+        );
+        assert_eq!(
+            default_prefill_time_cap_at(5120, 8192),
+            WIDE_MODEL_LONG_CTX_PREFILL_MAX_CHUNK
+        );
+    }
 }
 
 /// Default upper bound on tokens per prefill submission for compact models
-/// (`embed_dim < 4096`; see [`prefill_time_cap_for`]).
-pub const DEFAULT_PREFILL_MAX_CHUNK: usize = 128;
-/// Tighter default prefill chunk cap for 8B+ models (`embed_dim >= 4096`) so
-/// each submission stays well under ~250 ms even on mid-range/Turing GPUs
-/// (10x below Windows' 2.0s WDDM TDR watchdog).
-pub const WIDE_MODEL_PREFILL_MAX_CHUNK: usize = 64;
+/// (`embed_dim < 3072`; see [`prefill_time_cap_at`]).
+pub const DEFAULT_PREFILL_MAX_CHUNK: usize = 64;
+/// Default prefill chunk cap for 7B/8B+ models (`embed_dim >= 3072`, matching
+/// `matmul_shared`'s `TILE_N = 16` tile width) below `2048` context tokens.
+/// Measured on RTX 2080 SUPER + `Ministral-3-8B` (`c-085`): 64-token chunks
+/// reached `1.68s` at `start_pos = 1536` and crossed Windows' 2.0s WDDM TDR
+/// reset past `start_pos ≈ 2000`; 16-token chunks keep submissions at
+/// `280..915 ms` with `<1%` submit overhead.
+pub const WIDE_MODEL_PREFILL_MAX_CHUNK: usize = 16;
+/// Long-context (`start_pos >= 2048`) prefill chunk cap for 7B/8B+ models
+/// (`embed_dim >= 3072`), keeping per-submit GPU hold time `< 1.1s` even when
+/// an 8K KV slab experiences WDDM PCIe paging on an 8 GB Windows GPU.
+pub const WIDE_MODEL_LONG_CTX_PREFILL_MAX_CHUNK: usize = 8;
+
+const WIDE_MODEL_EMBED_THRESHOLD: usize = 3072;
+const WIDE_MODEL_LONG_CTX_START_POS: usize = 2048;
+
+fn default_prefill_time_cap_at(embed_dim: usize, start_pos: usize) -> usize {
+    if embed_dim >= WIDE_MODEL_EMBED_THRESHOLD {
+        if start_pos >= WIDE_MODEL_LONG_CTX_START_POS {
+            WIDE_MODEL_LONG_CTX_PREFILL_MAX_CHUNK
+        } else {
+            WIDE_MODEL_PREFILL_MAX_CHUNK
+        }
+    } else {
+        DEFAULT_PREFILL_MAX_CHUNK
+    }
+}
 
 /// Upper bound on tokens per prefill GPU submission, by TIME rather than
 /// memory. One submission cannot be interrupted; on Windows, holding the
@@ -792,15 +839,16 @@ pub fn prefill_time_cap() -> usize {
     prefill_time_cap_for(0)
 }
 
-/// Width-aware [`prefill_time_cap`]: defaults to `64` tokens when
-/// `embed_dim >= 4096` (8B+ class models) and `128` otherwise, unless
-/// overridden by `CORTEX_PREFILL_MAX_CHUNK`.
+/// Width-aware [`prefill_time_cap`] at `start_pos = 0`.
 pub fn prefill_time_cap_for(embed_dim: usize) -> usize {
-    let default_cap = if embed_dim >= 4096 {
-        WIDE_MODEL_PREFILL_MAX_CHUNK
-    } else {
-        DEFAULT_PREFILL_MAX_CHUNK
-    };
+    prefill_time_cap_at(embed_dim, 0)
+}
+
+/// Width- and context-position-aware [`prefill_time_cap`]: defaults to `16`
+/// tokens (`8` once `start_pos >= 2048`) when `embed_dim >= 3072` (7B/8B+
+/// models) and `64` otherwise, unless overridden by `CORTEX_PREFILL_MAX_CHUNK`.
+pub fn prefill_time_cap_at(embed_dim: usize, start_pos: usize) -> usize {
+    let default_cap = default_prefill_time_cap_at(embed_dim, start_pos);
     std::env::var("CORTEX_PREFILL_MAX_CHUNK")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -822,7 +870,7 @@ impl GpuEngine {
     /// whatever the heaps are sized to, on any GPU.
     pub fn safe_prefill_chunk_size(&self, start_pos: usize) -> usize {
         prefill_chunk_size(start_pos, &self.chunk_limits(false))
-            .min(prefill_time_cap_for(self.embed_dim()))
+            .min(prefill_time_cap_at(self.embed_dim(), start_pos))
     }
 
     /// The f32 lane geometry for this model. `from_capacity` sizes the
