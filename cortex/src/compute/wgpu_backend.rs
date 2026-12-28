@@ -781,16 +781,49 @@ impl VramHeapId {
 /// `CORTEX_VRAM_OS_RESERVE_MB`). Prevents `vram-heap` from committing up to
 /// 100% of physical VRAM on shared desktop GPUs and forcing WDDM PCIe paging +
 /// 2s TDR `DEVICE_LOST` (`c-068`).
-pub(crate) const DEFAULT_WINDOWS_OS_RESERVE_MB: u64 = 1024;
+/// Default minimum VRAM headroom (from physical card total) reserved for the OS
+/// compositor / desktop apps on Windows WDDM when `CORTEX_VRAM_TOTAL_MB` is not
+/// explicitly set (overridable via `CORTEX_VRAM_OS_RESERVE_MB`).
+pub const DEFAULT_WINDOWS_OS_RESERVE_MB: u64 = 1024;
+/// Minimum WDDM safety margin kept below Vulkan `VK_EXT_memory_budget`'s live
+/// `heapBudget` on Windows so desktop/Electron frame allocations during
+/// inference never push WDDM into PCIe paging.
+pub const DEFAULT_WINDOWS_DRIVER_CUSHION_MB: u64 = 256;
 
-/// Compute usable `vram-heap` budget bytes from physical adapter VRAM when
-/// `CORTEX_VRAM_TOTAL_MB` is not set. Caps the OS reserve at 25% of physical
-/// VRAM so small cards keep at least 75% of their capacity.
-pub(crate) fn usable_auto_vram_bytes(physical_bytes: u64, os_reserve_mb: u64) -> u64 {
+/// Compute usable `vram-heap` budget bytes when `CORTEX_VRAM_TOTAL_MB` is not
+/// set, combining physical adapter VRAM (`physical_bytes`, when known) with the
+/// driver's live budget (`driver_budget_bytes`, e.g. Vulkan
+/// `VK_EXT_memory_budget` which already subtracts current OS/desktop usage):
+/// - When `explicit_os_reserve_mb` is `Some(r)`, subtracts `r` (capped at 25%
+///   of `driver_budget_bytes`) directly from `driver_budget_bytes`.
+/// - Otherwise on Windows (`default_os_reserve_mb > 0`), avoids double-counting
+///   what `VK_EXT_memory_budget` already subtracted (`physical - driver_budget`),
+///   ensuring at least `default_os_reserve_mb` total headroom below physical
+///   VRAM and at least [`DEFAULT_WINDOWS_DRIVER_CUSHION_MB`] below the live
+///   driver budget.
+pub fn usable_auto_vram_bytes(
+    physical_bytes: Option<u64>,
+    driver_budget_bytes: u64,
+    default_os_reserve_mb: u64,
+    explicit_os_reserve_mb: Option<u64>,
+) -> u64 {
     const MB: u64 = 1024 * 1024;
-    let phys_mb = physical_bytes / MB;
-    let capped_reserve_mb = os_reserve_mb.min(phys_mb / 4);
-    phys_mb.saturating_sub(capped_reserve_mb).max(256) * MB
+    let budget_mb = driver_budget_bytes / MB;
+    let extra_reserve_mb = match explicit_os_reserve_mb {
+        Some(r) => r,
+        None if default_os_reserve_mb == 0 => 0,
+        None => match physical_bytes.map(|b| b / MB) {
+            Some(phys_mb) if phys_mb > budget_mb => {
+                let already_reserved = phys_mb - budget_mb;
+                default_os_reserve_mb
+                    .saturating_sub(already_reserved)
+                    .max(DEFAULT_WINDOWS_DRIVER_CUSHION_MB)
+            }
+            _ => default_os_reserve_mb,
+        },
+    };
+    let capped_reserve_mb = extra_reserve_mb.min(budget_mb / 4);
+    budget_mb.saturating_sub(capped_reserve_mb).max(256) * MB
 }
 
 /// Derive `(lane_a_mb, lane_b_mb, lane_c_mb)` from post-weights VRAM headroom.
@@ -799,7 +832,7 @@ pub(crate) fn usable_auto_vram_bytes(physical_bytes: u64, os_reserve_mb: u64) ->
 /// `128 MiB` floor (`384 MiB` total) so maximum VRAM remains available for KV
 /// caches; `safe_prefill_chunk_size` already bounds prefill chunks to 64–128
 /// tokens.
-pub(crate) fn derive_transient_lane_mbs(headroom_mb: u64) -> (u64, u64, u64) {
+pub fn derive_transient_lane_mbs(headroom_mb: u64) -> (u64, u64, u64) {
     if headroom_mb < 3072 {
         return (128, 128, 128);
     }
@@ -816,7 +849,7 @@ pub(crate) fn derive_transient_lane_mbs(headroom_mb: u64) -> (u64, u64, u64) {
 /// estimate rounds). Without: the smaller of 7 GB (the old fixed size,
 /// enough for Qwen 3B in f16) and half the VRAM budget, so device-only
 /// callers (tests) still start on an 8 GB card.
-pub(crate) fn weights_heap_mb(weights_bytes: Option<u64>, total_mb: u64) -> u64 {
+pub fn weights_heap_mb(weights_bytes: Option<u64>, total_mb: u64) -> u64 {
     const MB: u64 = 1024 * 1024;
     match weights_bytes {
         Some(b) => (b + b * 3 / 100).div_ceil(MB) + 128,
@@ -957,22 +990,26 @@ impl GpuDevice {
         } else {
             0
         };
-        let os_reserve_mb: u64 = std::env::var("CORTEX_VRAM_OS_RESERVE_MB")
+        let explicit_os_reserve_mb: Option<u64> = std::env::var("CORTEX_VRAM_OS_RESERVE_MB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok());
+        let driver_budget_bytes = profile.vram_budget_or(8192 * 1024 * 1024);
+        let vram_budget = match std::env::var("CORTEX_VRAM_TOTAL_MB")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(default_os_reserve_mb);
-        let vram_budget = match std::env::var("CORTEX_VRAM_TOTAL_MB")
-            .ok().and_then(|s| s.parse::<u64>().ok())
         {
             Some(mb) => ::vram_heap::DeviceBudget::explicit(mb * 1024 * 1024),
             None => ::vram_heap::DeviceBudget::explicit(usable_auto_vram_bytes(
-                profile.vram_budget_or(8192 * 1024 * 1024),
-                os_reserve_mb,
+                profile.vram_total_bytes,
+                driver_budget_bytes,
+                default_os_reserve_mb,
+                explicit_os_reserve_mb,
             )),
         };
         tracing::info!(
             total_mb = vram_budget.total() / (1024 * 1024),
-            os_reserve_mb,
+            driver_budget_mb = driver_budget_bytes / (1024 * 1024),
+            physical_mb = ?profile.vram_total_bytes.map(|b| b / (1024 * 1024)),
             source = ?vram_budget.source(),
             "device VRAM budget",
         );
@@ -1553,14 +1590,34 @@ mod tests {
     #[test]
     fn auto_vram_os_reserve_and_tight_headroom_scratch_clamp() {
         const MB: u64 = 1024 * 1024;
-        // 8 GB card with 1 GiB Windows desktop reserve -> 7,168 MiB usable.
-        assert_eq!(usable_auto_vram_bytes(8192 * MB, 1024), 7168 * MB);
-        // 16 GB card with 1 GiB Windows desktop reserve -> 15,360 MiB usable.
-        assert_eq!(usable_auto_vram_bytes(16384 * MB, 1024), 15360 * MB);
+        // Driver without VK_EXT_memory_budget (budget == physical = 8192 MiB):
+        // subtracts full 1024 MiB Windows reserve -> 7,168 MiB usable.
+        assert_eq!(
+            usable_auto_vram_bytes(Some(8192 * MB), 8192 * MB, 1024, None),
+            7168 * MB
+        );
+        // Driver WITH VK_EXT_memory_budget (physical = 8201 MiB, live driver
+        // budget = 7219 MiB because 982 MiB is already used by desktop):
+        // avoids double-subtracting 1024 MiB, keeping a 256 MiB WDDM cushion -> 6,963 MiB.
+        assert_eq!(
+            usable_auto_vram_bytes(Some(8201 * MB), 7219 * MB, 1024, None),
+            6963 * MB
+        );
+        // 16 GB card without live budget -> 15,360 MiB usable.
+        assert_eq!(
+            usable_auto_vram_bytes(Some(16384 * MB), 16384 * MB, 1024, None),
+            15360 * MB
+        );
         // Small 2 GB card caps OS reserve at 25% (512 MiB) -> 1,536 MiB usable.
-        assert_eq!(usable_auto_vram_bytes(2048 * MB, 1024), 1536 * MB);
-        // Headless Linux (0 reserve) keeps full capacity.
-        assert_eq!(usable_auto_vram_bytes(8192 * MB, 0), 8192 * MB);
+        assert_eq!(
+            usable_auto_vram_bytes(Some(2048 * MB), 2048 * MB, 1024, None),
+            1536 * MB
+        );
+        // Headless Linux (0 reserve) keeps full driver budget.
+        assert_eq!(
+            usable_auto_vram_bytes(Some(8192 * MB), 8192 * MB, 0, None),
+            8192 * MB
+        );
 
         // Tight post-weight headroom (< 3 GiB, e.g. 8B model on 8 GB card)
         // pins all three scratch lanes to 128 MiB (384 MiB total) instead of
