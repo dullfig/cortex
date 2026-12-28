@@ -1,0 +1,10 @@
+[package]
+name = "cortex-grammar"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Engine-agnostic pure-Rust JSON Schema constrained decoding (token-trie logit masking, budget-aware shortest closure, and token-probability confidence scoring)."
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"

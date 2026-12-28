@@ -1,26 +1,46 @@
 //! Token-level guidance: which tokens may come next under a [`Constraint`].
 //!
-//! [`TokenIndex`] is built once per model from the tokenizer: every token's
-//! raw bytes in a trie, plus the list of "plain" tokens (no `"`, `\` or
-//! control bytes), which inside a JSON string are always allowed and need
-//! no per-byte check. [`Guide`] holds one generation's state: it masks
+//! [`TokenIndex`] is built once per model from any engine's vocabulary
+//! ([`TokenIndex::from_vocab`] or [`TokenIndex::new`] via [`Vocab`]): every
+//! text token's raw bytes in a trie, plus the list of "plain" tokens (no `"`,
+//! `\` or control bytes), which inside a JSON string are always allowed and
+//! need no per-byte check. [`Guide`] holds one generation's state: it masks
 //! logits before sampling and advances on the chosen token.
 //!
-//! Guarantees (see the plan's "blocked mid-output" analysis):
+//! Guarantees:
 //! - no dead ends: the constraint never enters a state it cannot finish,
-//!   and every byte has a single-byte token (checked at index build), so
-//!   some token always continues;
+//!   and every byte `0x00..=0xFF` has a single-byte token (checked at index
+//!   build), so some token always continues;
 //! - budget-aware close: when the tokens left reach the length of the
 //!   shortest completion, only tokens on that completion are allowed, so
 //!   output is complete JSON even when `max_tokens` is tight;
-//! - end only when complete: EOS is masked until the document is complete,
-//!   and once it is closed nothing but EOS is allowed.
+//! - end only when complete: EOS tokens are masked until the document is
+//!   complete, and once it is closed nothing but EOS is allowed.
 
 use std::sync::Arc;
 
 use super::matcher::Matcher;
 use super::schema::Node;
-use crate::tokenizer::Tokenizer;
+
+/// Minimal engine-agnostic vocabulary view used to build a [`TokenIndex`] once
+/// at model load.
+///
+/// Engines that prefer not to implement a trait can call
+/// [`TokenIndex::from_vocab`] directly with a closure `|token_id| -> Option<Vec<u8>>`.
+pub trait Vocab {
+    /// Number of token IDs (`0..vocab_size()`).
+    fn vocab_size(&self) -> usize;
+    /// Primary end-of-sequence token ID.
+    fn eos_token_id(&self) -> u32;
+    /// All end-of-sequence / end-of-turn token IDs allowed to terminate a
+    /// completed JSON document (defaults to `[self.eos_token_id()]`).
+    fn eos_token_ids(&self) -> Vec<u32> {
+        vec![self.eos_token_id()]
+    }
+    /// Raw bytes emitted by `id`, or `None` (or empty) for control/special
+    /// tokens that must never appear inside constrained JSON text.
+    fn token_bytes(&self, id: u32) -> Option<Vec<u8>>;
+}
 
 /// A constraint on generated output: the interface between the token mask
 /// and whatever defines valid output (JSON schema today; a choice list,
@@ -104,6 +124,8 @@ const NON_STRUCTURAL_GROWTH: usize = 4;
 pub enum GuideError {
     #[error("the vocabulary has no single-byte token for byte 0x{0:02X}; constrained output could stall")]
     MissingByteToken(u8),
+    #[error("at least one in-range EOS token id is required (vocab_size = {n_vocab})")]
+    MissingEosToken { n_vocab: usize },
     #[error("max_tokens ({max_tokens}) is too small for this schema: the shortest valid output needs {needed} bytes")]
     BudgetTooSmall { max_tokens: usize, needed: usize },
 }
@@ -173,6 +195,7 @@ impl Trie {
 pub struct TokenIndex {
     n_vocab: usize,
     eos: u32,
+    eos_ids: Vec<u32>,
     /// All text tokens.
     all: Trie,
     /// Tokens that are not plain text (contain `"`, `\` or control bytes).
@@ -186,15 +209,10 @@ pub struct TokenIndex {
     structural: Vec<bool>,
     /// Longest token, in bytes.
     max_token_len: usize,
-    /// Raw bytes of every text token (`None` for control tokens).
+    /// Raw bytes of every text token (`None` for control / EOS tokens).
     bytes: Vec<Option<Arc<[u8]>>>,
 }
 
-/// Plain text: self-contained valid UTF-8 with no quote, backslash or
-/// control byte. Inside a JSON string (no escape or partial character
-/// pending) such a token is always valid and leaves the state "in text".
-/// Tokens holding part of a multi-byte character are not plain: the
-/// matcher checks them byte by byte.
 fn is_plain(bytes: &[u8]) -> bool {
     !bytes.is_empty()
         && std::str::from_utf8(bytes).is_ok()
@@ -206,13 +224,37 @@ fn char_count(bytes: &[u8]) -> u32 {
 }
 
 impl TokenIndex {
-    /// Builds the index for a tokenizer.
+    /// Builds the index from any [`Vocab`] implementation.
     ///
     /// # Errors
-    /// [`GuideError::MissingByteToken`] when some byte has no single-byte
-    /// token: guided output could then stall, so it is refused up front.
-    pub fn new(tokenizer: &Tokenizer) -> Result<Self, GuideError> {
-        let n_vocab = tokenizer.vocab_size();
+    /// [`GuideError::MissingEosToken`] if no in-range EOS token is supplied;
+    /// [`GuideError::MissingByteToken`] when some byte `0x00..=0xFF` has no
+    /// single-byte token.
+    pub fn new<V: Vocab + ?Sized>(vocab: &V) -> Result<Self, GuideError> {
+        let eos_ids = vocab.eos_token_ids();
+        Self::from_vocab(vocab.vocab_size(), &eos_ids, |id| vocab.token_bytes(id))
+    }
+
+    /// Engine-agnostic constructor from `n_vocab`, `eos_token_ids`, and a
+    /// `token_id -> Option<bytes>` lookup closure (no trait required).
+    ///
+    /// Any token listed in `eos_token_ids` is automatically treated as a
+    /// non-text control token even if `token_bytes` returns `Some(...)` for it.
+    pub fn from_vocab<B: AsRef<[u8]>>(
+        n_vocab: usize,
+        eos_token_ids: &[u32],
+        mut token_bytes_fn: impl FnMut(u32) -> Option<B>,
+    ) -> Result<Self, GuideError> {
+        let mut eos_ids: Vec<u32> = Vec::new();
+        for &id in eos_token_ids {
+            if (id as usize) < n_vocab && !eos_ids.contains(&id) {
+                eos_ids.push(id);
+            }
+        }
+        let Some(&primary_eos) = eos_ids.first() else {
+            return Err(GuideError::MissingEosToken { n_vocab });
+        };
+
         let mut all = Trie::new();
         let mut special = Trie::new();
         let mut plain = Vec::new();
@@ -222,8 +264,19 @@ impl TokenIndex {
         let mut structural = vec![false; n_vocab];
         let mut max_token_len = 1;
         for id in 0..n_vocab as u32 {
-            let b = tokenizer.token_bytes(id).filter(|b| !b.is_empty());
-            if let Some(b) = &b {
+            let raw = if eos_ids.contains(&id) {
+                None
+            } else {
+                token_bytes_fn(id).and_then(|b| {
+                    let s = b.as_ref();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(Arc::<[u8]>::from(s))
+                    }
+                })
+            };
+            if let Some(ref b) = raw {
                 all.insert(b, id);
                 if b.len() == 1 {
                     single[b[0] as usize] = true;
@@ -237,14 +290,15 @@ impl TokenIndex {
                     special.insert(b, id);
                 }
             }
-            bytes.push(b.map(Arc::from));
+            bytes.push(raw);
         }
         if let Some(missing) = (0..=255u8).find(|&b| !single[b as usize]) {
             return Err(GuideError::MissingByteToken(missing));
         }
         Ok(Self {
             n_vocab,
-            eos: tokenizer.eos_token_id(),
+            eos: primary_eos,
+            eos_ids,
             all,
             special,
             plain,
@@ -255,29 +309,43 @@ impl TokenIndex {
         })
     }
 
-    /// Bytes a token writes (`None` for control tokens).
+    /// Number of token IDs indexed (`0..vocab_size()`).
+    pub fn vocab_size(&self) -> usize {
+        self.n_vocab
+    }
+
+    /// Bytes a token writes (`None` for control / EOS tokens).
     pub fn token_bytes(&self, id: u32) -> Option<&[u8]> {
         self.bytes.get(id as usize).and_then(|b| b.as_deref())
     }
 
-    /// End-of-sequence token id.
+    /// Primary end-of-sequence token id.
     pub fn eos(&self) -> u32 {
         self.eos
     }
 
-    #[cfg(test)]
-    pub(crate) fn n_vocab_for_tests(&self) -> usize {
-        self.n_vocab
+    /// All end-of-sequence / end-of-turn token ids registered on this index.
+    pub fn eos_token_ids(&self) -> &[u32] {
+        &self.eos_ids
     }
 
-    #[cfg(test)]
-    pub(crate) fn first_prefix_token_for_tests(&self, bytes: &[u8]) -> (u32, usize) {
-        self.all.longest_prefix_token(bytes).expect("every byte has a token")
+    /// Whether `id` is one of the registered EOS / EOT tokens.
+    pub fn is_eos(&self, id: u32) -> bool {
+        self.eos_ids.contains(&id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn first_token_for_tests(&self, bytes: &[u8]) -> Option<u32> {
-        self.all.longest_prefix_token(bytes).filter(|&(_, n)| n == bytes.len()).map(|(t, _)| t)
+    /// Longest single text token whose bytes are a prefix of `bytes`, with its
+    /// byte length.
+    pub fn longest_prefix_token(&self, bytes: &[u8]) -> Option<(u32, usize)> {
+        self.all.longest_prefix_token(bytes)
+    }
+
+    /// First text token whose raw bytes equal `bytes` exactly, if any.
+    pub fn exact_token(&self, bytes: &[u8]) -> Option<u32> {
+        self.all
+            .longest_prefix_token(bytes)
+            .filter(|&(_, n)| n == bytes.len())
+            .map(|(t, _)| t)
     }
 
     /// Allowed-token mask for `state` (EOS excluded; the guide adds it).
@@ -310,15 +378,11 @@ pub struct Guide<C: Constraint> {
     /// Tokens forced onto the shortest completion so far.
     forced: usize,
     /// Per JSON path: the lowest share of the model's own probability that
-    /// fell on allowed tokens. Low = the model wanted to write something
-    /// the schema forbids (e.g. "unknown" where a number belongs), so the
-    /// value there was forced: a field to review.
+    /// fell on allowed tokens.
     confidence: std::collections::BTreeMap<String, f32>,
     /// Per JSON Pointer of a leaf value: the lowest probability the model
     /// itself gave (full vocabulary, temperature 1) to a token actually
-    /// written in that value: method [`VALUE_CONFIDENCE_METHOD`]. Low = the
-    /// model was unsure of what was written, whether because the schema
-    /// forced it or because it was torn between allowed choices.
+    /// written in that value (`VALUE_CONFIDENCE_METHOD`).
     values: std::collections::BTreeMap<String, f32>,
     /// The step being decided while writing a value: where, and the
     /// model's raw distribution, so `accept` can score the chosen token.
@@ -332,13 +396,9 @@ pub const VALUE_CONFIDENCE_METHOD: &str = "min_token_prob";
 /// The model's raw distribution at one step inside (or crossing into) a value.
 struct PendingValue {
     pointer: String,
-    /// True if captured right before `:` (`ObjPh::AfterKey`): only score
-    /// the token if it actually writes value bytes after `:`.
     from_colon: bool,
-    /// Unmasked logits, as the model produced them.
     logits: Vec<f32>,
     max: f32,
-    /// Sum of `exp(logit - max)` over every finite logit.
     sum: f64,
 }
 
@@ -352,7 +412,6 @@ impl PendingValue {
         (sum > 0.0).then(|| Self { pointer, from_colon, logits: logits.to_vec(), max, sum })
     }
 
-    /// The model's probability of `token` at this step (0 if unknown).
     fn prob(&self, token: u32) -> f32 {
         match self.logits.get(token as usize) {
             Some(&l) if l.is_finite() => (((l - self.max) as f64).exp() / self.sum) as f32,
@@ -388,8 +447,6 @@ impl Guide<Matcher> {
     /// [`GuideError::BudgetTooSmall`] when even the shortest valid output
     /// cannot fit (the check is conservative: one token per byte).
     pub fn json(index: Arc<TokenIndex>, root: Arc<Node>, max_tokens: usize) -> Result<Self, GuideError> {
-        // One token adds at most its own bytes plus the shortest form of
-        // whatever value it opens; the largest such value bounds the jump.
         let endgame = super::matcher::max_shortest_value(&root) + index.max_token_len + 2;
         let state = Matcher::new(root);
         let needed = state.shortest_completion().map_or(0, |c| c.len());
@@ -407,16 +464,36 @@ impl Guide<Matcher> {
             pending: None,
         })
     }
+
+    /// One-step request compiler: parses an OpenAI `response_format` JSON
+    /// value and builds a `Guide<Matcher>` for `max_tokens` (or returns
+    /// `Ok(None)` when `response_format` is `None` or `{"type": "text"}`).
+    ///
+    /// # Errors
+    /// Returns the human-readable `invalid_response_format` message string
+    /// when `response_format` is invalid, uses an unsupported JSON Schema
+    /// keyword, or `max_tokens` is too small for the schema's shortest value.
+    pub fn from_response_format(
+        index: Arc<TokenIndex>,
+        rf: Option<&serde_json::Value>,
+        max_tokens: usize,
+    ) -> Result<Option<Self>, String> {
+        let Some(root) = super::response_format::parse(rf)? else {
+            return Ok(None);
+        };
+        Self::json(index, root, max_tokens).map(Some).map_err(|e| format!("response_format: {e}"))
+    }
 }
 
 impl<C: Constraint> Guide<C> {
+    /// Reference to the underlying [`TokenIndex`].
+    pub fn token_index(&self) -> &Arc<TokenIndex> {
+        &self.index
+    }
+
     /// Masks `logits` in place: disallowed tokens become `-inf`.
     pub fn mask_logits(&mut self, logits: &mut [f32]) -> Step {
-        let eos = self.index.eos as usize;
         self.pending = None;
-        // Inside a value (or right before `:`, where a multi-byte token like
-        // `:0` or `:true` writes the value): keep the model's unmasked
-        // distribution so `accept` can score the chosen token.
         if !self.state.is_closed() && (self.state.writing_value() || self.state.before_colon()) {
             self.pending = PendingValue::capture(
                 self.state.pointer(),
@@ -424,10 +501,10 @@ impl<C: Constraint> Guide<C> {
                 logits,
             );
         }
-        // Closed: only end of sequence.
+        // Closed: only registered end-of-sequence token(s).
         if self.state.is_closed() {
             for (i, l) in logits.iter_mut().enumerate() {
-                if i != eos {
+                if !self.index.is_eos(i as u32) {
                     *l = f32::NEG_INFINITY;
                 }
             }
@@ -447,10 +524,6 @@ impl<C: Constraint> Guide<C> {
             }
         }
         let mut allowed = self.index.mask(&self.state);
-        // Endgame: near the end of the budget, a token may not leave more
-        // to write than the tokens that will be left after it. (A token
-        // can grow the work: opening a list item needs that item's required
-        // fields.) Plain text inside a string never changes the work left.
         if self.remaining <= need.len() + self.endgame {
             let left_after = self.remaining.saturating_sub(1);
             let in_text = self.state.plain_text_room().is_some();
@@ -460,11 +533,8 @@ impl<C: Constraint> Guide<C> {
                     continue;
                 }
                 *ok = if in_text && self.index.is_plain[id] {
-                    // Plain text inside a string: the work left is unchanged.
                     need.len() <= left_after
                 } else if in_leaf && !self.index.structural[id] && need.len() + NON_STRUCTURAL_GROWTH <= left_after {
-                    // Inside an active string or number, non-structural bytes
-                    // cannot open a key or enum literal; grows work by <= 4.
                     true
                 } else {
                     let bytes = self.index.token_bytes(id as u32).unwrap_or_default();
@@ -472,8 +542,12 @@ impl<C: Constraint> Guide<C> {
                 };
             }
         }
-        if self.state.is_complete() && eos < allowed.len() {
-            allowed[eos] = true;
+        if self.state.is_complete() {
+            for &eos_id in &self.index.eos_ids {
+                if (eos_id as usize) < allowed.len() {
+                    allowed[eos_id as usize] = true;
+                }
+            }
         }
         if self.state.writing_value() {
             self.record_confidence(logits, &allowed);
@@ -483,17 +557,12 @@ impl<C: Constraint> Guide<C> {
                 *l = f32::NEG_INFINITY;
             }
         }
-        // Tokens beyond the vocabulary the index knows (padding rows).
         for l in logits.iter_mut().skip(allowed.len()) {
             *l = f32::NEG_INFINITY;
         }
         Step::Free
     }
 
-    /// Share of the model's probability (softmax at temperature 1 over the
-    /// unmasked logits) on the allowed tokens, kept per JSON path.
-    /// Reuses `self.pending`'s precomputed `(max, sum)` when available so we
-    /// only sum over the allowed tokens instead of re-exponentiating all 152K.
     fn record_confidence(&mut self, logits: &[f32], allowed: &[bool]) {
         let (max, all) = match self.pending.as_ref() {
             Some(p) if !p.from_colon => (p.max, p.sum),
@@ -522,8 +591,9 @@ impl<C: Constraint> Guide<C> {
 
     /// The report returned to callers (`cortex.structured` in responses):
     /// `low_confidence` paths below `threshold`, lowest first, each with
-    /// the share of the model's probability that was allowed, and how many
-    /// tokens the budget-aware close forced.
+    /// the share of the model's probability that was allowed, plus
+    /// `forced_tokens`, per-pointer leaf `confidence`, `confidence_method`,
+    /// and `overall_confidence`.
     pub fn report(&self, threshold: f32) -> serde_json::Value {
         let low: Vec<serde_json::Value> = self
             .low_confidence(threshold)
@@ -543,8 +613,7 @@ impl<C: Constraint> Guide<C> {
     }
 
     /// Per leaf value, keyed by JSON Pointer: the lowest probability the
-    /// model gave to a token written in that value (method
-    /// [`VALUE_CONFIDENCE_METHOD`]). Every value written is present.
+    /// model gave to a token written in that value.
     pub fn value_confidence(&self) -> &std::collections::BTreeMap<String, f32> {
         &self.values
     }
@@ -564,28 +633,18 @@ impl<C: Constraint> Guide<C> {
 
     /// Advances on the token that was generated.
     ///
-    /// Returns `true` when generation should stop (EOS chosen with the
-    /// document complete). A token the mask did not allow is a caller bug
-    /// and is reported as `Err` rather than corrupting the state.
+    /// Returns `Ok(true)` when generation should stop (an allowed EOS token
+    /// was chosen with the document complete). A token the mask did not allow
+    /// is reported as `Err` rather than corrupting the state.
     pub fn accept(&mut self, token: u32, step: Step) -> Result<bool, &'static str> {
         if step == Step::Forced {
             self.forced += 1;
         }
         self.remaining = self.remaining.saturating_sub(1);
         if let Some(p) = self.pending.take() {
-            // Decide whether this token actually wrote content into the value:
-            // - From `before_colon` (`:`): only if non-whitespace bytes follow `:`.
-            // - From `writing_value()`:
-            //   - Skip pure leading whitespace before a value starts (`: 50`).
-            //   - Skip tokens starting with closing/separator structure (`,`, `}`, `]`,
-            //     e.g. `,` ending a number `50`).
-            //   - Score everything else — including 1-byte literals (`1`) and
-            //     the final byte of a literal (`2` in `12`, `e` in `true`) even
-            //     though advancing past that byte pops the Lit frame.
             let is_ws_byte = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
             let in_value = self.index.token_bytes(token).is_some_and(|bytes| {
                 if p.from_colon {
-                    // Find `:` and check whether a value byte (not `{`/`[`/ws) follows.
                     bytes
                         .iter()
                         .position(|&b| b == b':')
@@ -608,8 +667,12 @@ impl<C: Constraint> Guide<C> {
                 *e = e.min(prob);
             }
         }
-        if token == self.index.eos {
-            return if self.state.is_complete() { Ok(true) } else { Err("EOS before the output was complete") };
+        if self.index.is_eos(token) {
+            return if self.state.is_complete() {
+                Ok(true)
+            } else {
+                Err("EOS before the output was complete")
+            };
         }
         let bytes = self.index.token_bytes(token).ok_or("a control token inside constrained output")?;
         self.state = self.state.advance(bytes).ok_or("a token outside the constraint")?;
