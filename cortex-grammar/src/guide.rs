@@ -524,6 +524,32 @@ impl Guide<Matcher> {
         let node = super::schema::compile_str(schema_json)?;
         Self::json(index, Arc::new(node), max_tokens).map_err(|e| format!("response_format: {e}"))
     }
+
+    /// Construct a `Guide<Matcher>` from an already-partially-fed [`Matcher`]
+    /// (used when a mid-stream `<tool_call>` trigger fires on a multi-byte
+    /// token that already emitted trailing bytes such as `>\n{`).
+    ///
+    /// Never fails on a tight `remaining_tokens` budget: if `remaining_tokens`
+    /// is at or below `state.shortest_completion().len()`, the guide immediately
+    /// enters [`Step::Forced`] shortest-completion closure.
+    pub fn from_matcher_clamped(
+        index: Arc<TokenIndex>,
+        root: &Node,
+        state: Matcher,
+        remaining_tokens: usize,
+    ) -> Self {
+        let endgame = super::matcher::max_shortest_value(root) + index.max_token_len + 2;
+        Self {
+            index,
+            state,
+            remaining: remaining_tokens,
+            endgame,
+            forced: 0,
+            confidence: Default::default(),
+            values: Default::default(),
+            pending: None,
+        }
+    }
 }
 
 impl<C: Constraint> Guide<C> {
@@ -737,6 +763,12 @@ impl<C: Constraint> Guide<C> {
     /// The output so far is complete.
     pub fn is_complete(&self) -> bool {
         self.state.is_complete()
+    }
+
+    /// The output is closed (`}` / `]` / literal finished; nothing but
+    /// trailing whitespace or EOS may follow).
+    pub fn is_closed(&self) -> bool {
+        self.state.is_closed()
     }
 
     /// Tokens that were forced onto the shortest completion.

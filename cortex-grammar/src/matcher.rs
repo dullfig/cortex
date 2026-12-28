@@ -169,6 +169,7 @@ enum Frame {
 struct Stack {
     frames: Vec<Frame>,
     ws: u16,
+    allow_root_ws: bool,
 }
 
 /// Matcher state for one generation. Cheap to clone.
@@ -178,9 +179,30 @@ pub struct Matcher {
 }
 
 impl Matcher {
-    /// A matcher at the start of a document for `root`.
+    /// A matcher at the start of a document for `root` (no leading whitespace
+    /// before the root JSON value).
     pub fn new(root: Arc<Node>) -> Self {
-        Self { alts: vec![Stack { frames: vec![Frame::Value(root)], ws: 0 }] }
+        Self {
+            alts: vec![Stack {
+                frames: vec![Frame::Value(root)],
+                ws: 0,
+                allow_root_ws: false,
+            }],
+        }
+    }
+
+    /// A matcher for `root` that permits bounded leading whitespace (up to one
+    /// newline and spaces, `MAX_WS_RUN`) before the root JSON value — used for
+    /// mid-stream `<tool_call>\n{...}</tool_call>` payloads and SentencePiece
+    /// `▁{` tokens.
+    pub fn new_allowing_leading_ws(root: Arc<Node>) -> Self {
+        Self {
+            alts: vec![Stack {
+                frames: vec![Frame::Value(root)],
+                ws: 0,
+                allow_root_ws: true,
+            }],
+        }
     }
 
     /// The state after `bytes`, or `None` if they cannot continue a valid
@@ -263,8 +285,8 @@ fn step(mut s: Stack, b: u8, out: &mut Vec<Stack>) {
     match top {
         Frame::Value(node) => {
             if ws {
-                // No whitespace before the document itself starts.
-                if s.frames.len() == 1 {
+                // No whitespace before the document itself starts unless explicitly enabled.
+                if s.frames.len() == 1 && !s.allow_root_ws {
                     return;
                 }
                 return take_ws(s, b, out);

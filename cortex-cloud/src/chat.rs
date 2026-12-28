@@ -19,7 +19,9 @@ use cortex::layers::gpu_engine::{GpuEngine, HiddenCaptures};
 use cortex::wgpu;
 use cortex::layers::gpu_kv_cache::GpuKvCache;
 use cortex::layers::sampler::{Sampler, SamplerConfig};
-use cortex::structured::{Guide, Matcher, Node, TokenIndex};
+use cortex::structured::{
+    Guide, Matcher, Node, TokenIndex, ToolChoice, ToolDef, ToolGrammarSession, ToolStepOutcome,
+};
 use cortex::{ForwardTrace, ModelConfig, Tokenizer};
 
 use crate::metrics;
@@ -57,6 +59,16 @@ pub(crate) fn apply_chat_template_with_options(
     continue_final_message: bool,
     tokenizer: &Tokenizer,
 ) -> Vec<u32> {
+    apply_chat_template_full(messages, tools, &ToolChoice::Auto, continue_final_message, tokenizer)
+}
+
+pub(crate) fn apply_chat_template_full(
+    messages: &[ChatMessage],
+    tools: Option<&[Tool]>,
+    choice: &ToolChoice,
+    continue_final_message: bool,
+    tokenizer: &Tokenizer,
+) -> Vec<u32> {
     // The format (ChatML for Qwen, Llama 3 headers, ...) is detected from
     // the tokenizer; `cortex::ChatFormat::encode` keeps review #2: template
     // scaffolding is special-parsed, every client string (role, content,
@@ -64,41 +76,37 @@ pub(crate) fn apply_chat_template_with_options(
     // control token. ChatML output is token-identical to the old builder.
     let mut owned: Vec<(String, String)> = Vec::with_capacity(messages.len() + 1);
     for msg in messages {
-        let mut content = msg.content.clone().unwrap_or_default();
-        // Preserve assistant tool_calls in multi-turn conversations so the
-        // model sees what it previously called.
-        if msg.role == "assistant" {
-            if let Some(ref calls) = msg.tool_calls {
-                for call in calls {
-                    if !content.is_empty() {
-                        content.push('\n');
-                    }
-                    let args_val: serde_json::Value = serde_json::from_str(&call.function.arguments)
-                        .unwrap_or_else(|_| serde_json::Value::String(call.function.arguments.clone()));
-                    let obj = serde_json::json!({
-                        "tool_call": {
-                            "name": call.function.name,
-                            "arguments": args_val,
-                        }
-                    });
-                    content.push_str(&obj.to_string());
-                }
+        let content = if msg.role == "assistant" {
+            if let Some(ref calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
+                let pairs: Vec<(&str, &str)> = calls
+                    .iter()
+                    .map(|c| (c.function.name.as_str(), c.function.arguments.as_str()))
+                    .collect();
+                cortex::structured::tools::format_assistant_tool_calls(
+                    msg.content.as_deref(),
+                    &pairs,
+                )
+            } else {
+                msg.content.clone().unwrap_or_default()
             }
-        }
-        // For tool result messages, include the tool_call_id context
-        if msg.role == "tool" {
-            if let Some(ref id) = msg.tool_call_id {
-                content.push_str(&format!("\n[tool_call_id: {id}]"));
-            }
-        }
+        } else if msg.role == "tool" {
+            cortex::structured::tools::format_tool_result(
+                msg.content.as_deref(),
+                msg.tool_call_id.as_deref(),
+            )
+        } else {
+            msg.content.clone().unwrap_or_default()
+        };
         owned.push((msg.role.clone(), content));
     }
 
-    // If tools are provided, merge their definitions into the leading system
-    // turn (or prepend one at index 0) to respect ChatML/Llama3 turn ordering.
-    if let Some(tools) = tools {
-        if !tools.is_empty() {
-            let instr = tool_instructions(tools);
+    // If tools are active, merge the shared `cortex-grammar` tool prompt block
+    // into the leading system turn (or prepend one at index 0) to respect
+    // ChatML / Llama 3 / Phi-4 / Mistral turn ordering.
+    if let Some(tools) = tools.filter(|t| !t.is_empty()) {
+        let defs = tools_to_defs_unchecked(tools);
+        let instr = cortex::structured::tools::system_instruction_with_choice(&defs, choice);
+        if !instr.is_empty() {
             match owned.first_mut().filter(|(role, _)| role == "system") {
                 Some((_, sys)) => {
                     if !sys.is_empty() {
@@ -120,22 +128,6 @@ pub(crate) fn apply_chat_template_with_options(
         &turns,
         continue_final_message,
     )
-}
-
-/// The system-turn text that tells the model which tools it may call and
-/// the JSON shape to call them with (parsed back by the response builder).
-fn tool_instructions(tools: &[Tool]) -> String {
-    let mut body = String::new();
-    body.push_str("You have access to the following tools. To call a tool, respond with a JSON object in this exact format:\n");
-    body.push_str("{\"tool_call\": {\"name\": \"<function_name>\", \"arguments\": {<args>}}}\n\n");
-    body.push_str("Available tools:\n");
-    for tool in tools {
-        if let Ok(json) = serde_json::to_string_pretty(&tool.function) {
-            body.push_str(&json);
-            body.push('\n');
-        }
-    }
-    body
 }
 
 // ---------------------------------------------------------------------------
@@ -203,17 +195,104 @@ pub(crate) fn structured_report(g: &Guide<Matcher>) -> serde_json::Value {
     g.report(LOW_CONFIDENCE_THRESHOLD)
 }
 
-/// Samples the next token, masked by the guide when there is one. A token
-/// the guide rejects (a bug) ends the output instead of corrupting it.
-pub(crate) fn guided_sample(sampler: &mut Sampler, guide: &mut Option<Guide<Matcher>>, logits: &mut [f32], eos: u32) -> u32 {
-    let Some(g) = guide.as_mut() else { return sampler.sample(logits) };
-    let step = g.mask_logits(logits);
-    let t = sampler.sample(logits);
-    match g.accept(t, step) {
-        Ok(_) => t,
+/// Samples the next token, masked by `guide` (`response_format`) or an active
+/// mid-stream tool-call schema (`tool_session`) when constraining is engaged.
+/// Returns `(token, force_stop_turn)`.
+pub(crate) fn constrained_sample(
+    sampler: &mut Sampler,
+    guide: &mut Option<Guide<Matcher>>,
+    tool_session: &mut Option<ToolGrammarSession>,
+    logits: &mut [f32],
+    eos: u32,
+) -> (u32, bool) {
+    if let Some(g) = guide.as_mut() {
+        let step = g.mask_logits(logits);
+        let t = sampler.sample(logits);
+        return match g.accept(t, step) {
+            Ok(_) => (t, false),
+            Err(e) => {
+                tracing::error!(error = e, "structured output: the guide rejected the sampled token");
+                (eos, true)
+            }
+        };
+    }
+    if let Some(ts) = tool_session.as_mut() {
+        if let Some(step) = ts.mask_logits(logits) {
+            let t = sampler.sample(logits);
+            return match ts.accept_token(t, step) {
+                Ok(ToolStepOutcome::Continue) => (t, false),
+                Ok(ToolStepOutcome::StopTurn) => (eos, true),
+                Err(e) => {
+                    tracing::error!(error = e, "tool grammar: the guide rejected the sampled token");
+                    (eos, true)
+                }
+            };
+        }
+    }
+    (sampler.sample(logits), false)
+}
+
+fn tools_err(message: String) -> ApiErr {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "error": {
+                "type": cortex::structured::tools::ERROR_TYPE,
+                "message": message,
+            }
+        })),
+    )
+}
+
+pub(crate) fn tools_to_defs_unchecked(tools: &[Tool]) -> Vec<ToolDef> {
+    tools
+        .iter()
+        .map(|t| ToolDef {
+            name: t.function.name.clone(),
+            description: t.function.description.clone(),
+            parameters: if t.function.parameters.is_object() {
+                t.function.parameters.clone()
+            } else {
+                serde_json::json!({ "type": "object", "properties": {} })
+            },
+        })
+        .collect()
+}
+
+pub(crate) fn validate_tools_and_choice(
+    tools: Option<&[Tool]>,
+    tool_choice: Option<&serde_json::Value>,
+) -> Result<(Vec<ToolDef>, ToolChoice), ApiErr> {
+    validate_tools(tools)?;
+    let defs = tools.map(tools_to_defs_unchecked).unwrap_or_default();
+    let choice = ToolChoice::from_value(tool_choice, &defs).map_err(tools_err)?;
+    Ok((defs, choice))
+}
+
+fn build_tool_grammar_session(
+    state: &ServerState,
+    tool_defs: &[ToolDef],
+    choice: &ToolChoice,
+    budget: usize,
+) -> Result<Option<ToolGrammarSession>, ApiErr> {
+    if tool_defs.is_empty() || matches!(choice, ToolChoice::None) {
+        return Ok(None);
+    }
+    let index_res = state
+        .token_index
+        .get_or_init(|| TokenIndex::new(&state.tokenizer).map(Arc::new).map_err(|e| e.to_string()));
+    match index_res {
+        Ok(index) => ToolGrammarSession::new(Arc::clone(index), tool_defs, choice.clone(), budget)
+            .map_err(tools_err),
         Err(e) => {
-            tracing::error!(error = e, "structured output: the guide rejected the sampled token");
-            eos
+            if matches!(choice, ToolChoice::Required | ToolChoice::Function(_)) {
+                Err(tools_err(format!(
+                    "tool_choice grammar constraining is not available for this model: {e}"
+                )))
+            } else {
+                tracing::warn!(error = %e, "token index unavailable; falling back to unconstrained tool generation");
+                Ok(None)
+            }
         }
     }
 }
@@ -662,6 +741,7 @@ pub(crate) fn request_text_bytes(req: &ChatRequest) -> usize {
         .sum();
     messages
         .saturating_add(req.tools.as_ref().map_or(0, |t| json_len(t)))
+        .saturating_add(req.tool_choice.as_ref().map_or(0, |c| json_len(c)))
         .saturating_add(req.response_format.as_ref().map_or(0, |r| json_len(r)))
 }
 
@@ -832,33 +912,6 @@ pub(crate) fn cache_pool_full_err(
     )
 }
 
-/// Normalize a parsed tool-call `arguments` value so `function.arguments` is
-/// always a valid JSON object string (`"{...}"`), never `""` or a
-/// double-encoded string literal.
-pub(crate) fn normalize_tool_arguments(val: Option<&serde_json::Value>) -> String {
-    match val {
-        None | Some(serde_json::Value::Null) => "{}".to_string(),
-        Some(serde_json::Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                "{}".to_string()
-            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                if v.is_object() {
-                    serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string())
-                } else {
-                    serde_json::json!({ "value": v }).to_string()
-                }
-            } else {
-                serde_json::json!({ "value": s }).to_string()
-            }
-        }
-        Some(v @ serde_json::Value::Object(_)) => {
-            serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
-        }
-        Some(other) => serde_json::json!({ "value": other }).to_string(),
-    }
-}
-
 /// Validate caller-provided `tools` definitions up front.
 pub(crate) fn validate_tools(
     tools: Option<&[Tool]>,
@@ -902,23 +955,6 @@ pub(crate) fn validate_tools(
     Ok(())
 }
 
-/// Strip trailing tool-call wrapper markers (`<tool_call>`, opening markdown
-/// fences ```` ```json ```` / ```` ``` ````) from prose preceding a parsed tool
-/// call JSON object.
-fn clean_leading_tool_prose(raw: &str) -> String {
-    let mut s = raw.trim_end();
-    if let Some(stripped) = s.strip_suffix("<tool_call>") {
-        s = stripped.trim_end();
-    }
-    if let Some(fence_pos) = s.rfind("```") {
-        let after = &s[fence_pos + 3..];
-        if after.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-            s = s[..fence_pos].trim_end();
-        }
-    }
-    s.to_string()
-}
-
 /// Upper bound on `critical_section_tokens` (grace window past `max_tokens` to
 /// finish an active tool-call / `response_format` JSON block).
 pub(crate) const MAX_CRITICAL_SECTION_TOKENS: u32 = 2048;
@@ -957,227 +993,48 @@ pub(crate) fn check_preemption_options(
     Ok(slack as usize)
 }
 
-/// Find the byte offset of an unclosed top-level `{` in `s` (respecting JSON
-/// string quotes and backslash escapes), if any.
-fn find_unclosed_json_start(s: &str) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escape = false;
-    let mut open_idx = None;
-    for (i, ch) in s.char_indices() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_string => escape = true,
-            '"' => in_string = !in_string,
-            '{' if !in_string => {
-                if depth == 0 {
-                    open_idx = Some(i);
-                }
-                depth += 1;
-            }
-            '}' if !in_string => {
-                if depth > 0 {
-                    depth -= 1;
-                    if depth == 0 {
-                        open_idx = None;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if depth > 0 { open_idx } else { None }
-}
-
-/// Whether `text` is currently mid-way through a tool-call JSON block (an
-/// unclosed `{"tool_call": ...` or declared `{"name": "<tool>", ...` object,
-/// an unclosed `<tool_call>` tag, or a just-opened ```` ```json ```` fence),
-/// while returning `false` for ordinary braces in prose or source code (e.g.
-/// `fn main() {`). Used by critical-section non-preemption (`c-054`).
+/// Whether `text` is currently mid-way through a tool-call JSON block (shared
+/// via [`cortex::structured::tools::is_in_critical_section`]).
 pub(crate) fn is_in_tool_critical_section(
     text: &str,
     allowed_tools: Option<&[Tool]>,
 ) -> bool {
-    if let Some(open_idx) = find_unclosed_json_start(text) {
-        let inner = text[open_idx + 1..].trim_start();
-        if inner.is_empty() {
-            return true;
-        }
-        if "\"tool_call\"".starts_with(inner) || inner.starts_with("\"tool_call\"") {
-            return true;
-        }
-        if let Some(tools) = allowed_tools.filter(|t| !t.is_empty()) {
-            if "\"name\"".starts_with(inner) {
-                return true;
-            }
-            if let Some(after_key) = inner.strip_prefix("\"name\"") {
-                let after_key = after_key.trim_start();
-                if after_key.is_empty() {
-                    return true;
-                }
-                if let Some(after_colon) = after_key.strip_prefix(':') {
-                    let val_start = after_colon.trim_start();
-                    if val_start.is_empty() {
-                        return true;
-                    }
-                    if let Some(name_rest) = val_start.strip_prefix('"') {
-                        return match name_rest.find('"') {
-                            Some(end_q) => {
-                                let candidate = &name_rest[..end_q];
-                                tools.iter().any(|t| t.function.name == candidate)
-                            }
-                            None => tools.iter().any(|t| t.function.name.starts_with(name_rest)),
-                        };
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
-    if let Some(tag) = text.rfind("<tool_call>") {
-        let after = &text[tag + "<tool_call>".len()..];
-        if !after.contains("</tool_call>") {
-            return true;
-        }
-    }
-    if let Some(lt) = text.rfind('<') {
-        let tail = &text[lt..];
-        if tail.len() < "<tool_call>".len() && "<tool_call>".starts_with(tail) {
-            return true;
-        }
-    }
-    if let Some(fence) = text.rfind("```") {
-        let tail = &text[fence + 3..];
-        if tail.len() <= 12 && (tail.trim().is_empty() || "json".starts_with(tail.trim())) {
-            return true;
-        }
-    }
-    false
+    let defs = allowed_tools.map(tools_to_defs_unchecked);
+    cortex::structured::tools::is_in_critical_section(text, defs.as_deref())
 }
 
 /// Prefix of `s` guaranteed not to contain the start of a tool-call JSON object
-/// (`{`), markdown code fence (`` ` ``), or `<tool_call>` tag (`<`), used while
-/// live-streaming prose on `stream: true` requests that carry `tools`.
+/// (`{`), markdown code fence (`` ` ``), or `<tool_call>` tag (`<`).
 pub(crate) fn tool_stream_safe_prefix(s: &str) -> &str {
-    match s.find(['{', '`', '<']) {
-        Some(idx) => s[..idx].trim_end(),
-        None => s,
-    }
+    cortex::structured::tools::stream_safe_prose_prefix(s)
 }
 
 /// Try to parse one or more tool calls from generated text, returning
-/// `(leading_prose, tool_calls)`.
-///
-/// Recognizes:
-/// 1. Explicit `{"tool_call": {"name": "...", "arguments"|"parameters": ...}}`
-///    (always recognized, even on a typoed name so the agent harness can return
-///    an unknown-tool error for model self-correction);
-/// 2. Unwrapped `{"name": "...", "arguments"|"parameters": ...}` (inside
-///    `<tool_call>...</tool_call>`, ```` ```json ... ``` ````, or bare) when
-///    `allowed_tools` is provided and `name` matches a declared tool.
+/// `(leading_prose, tool_calls)` (delegates to shared `cortex-grammar`).
 pub(crate) fn parse_tool_calls_for(
     text: &str,
     allowed_tools: Option<&[Tool]>,
 ) -> Option<(String, Vec<ToolCall>)> {
-    let mut calls = Vec::new();
-    let mut first_call_start: Option<usize> = None;
-    let mut offset = 0usize;
-    while offset < text.len() {
-        let Some(rel) = text[offset..].find('{') else { break };
-        let start = offset + rel;
-        if let Some(obj) = extract_json_object(&text[start..]) {
-            let obj_len = obj.len();
-            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&obj) {
-                let extracted: Option<(String, Option<&serde_json::Value>)> =
-                    if let Some(tc) = parsed.get("tool_call") {
-                        tc.get("name")
-                            .and_then(|v| v.as_str())
-                            .filter(|n| !n.trim().is_empty())
-                            .map(|name| {
-                                (
-                                    name.to_string(),
-                                    tc.get("arguments").or_else(|| tc.get("parameters")),
-                                )
-                            })
-                    } else if let (Some(map), Some(tools)) = (parsed.as_object(), allowed_tools) {
-                        let only_tool_keys = map.keys().all(|k| {
-                            matches!(k.as_str(), "name" | "arguments" | "parameters" | "type")
-                        });
-                        if only_tool_keys {
-                            map.get("name")
-                                .and_then(|v| v.as_str())
-                                .filter(|name| tools.iter().any(|t| t.function.name == *name))
-                                .map(|name| {
-                                    (
-                                        name.to_string(),
-                                        map.get("arguments").or_else(|| map.get("parameters")),
-                                    )
-                                })
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                if let Some((name, raw_args)) = extracted {
-                    first_call_start.get_or_insert(start);
-                    let arguments = normalize_tool_arguments(raw_args);
-                    calls.push(ToolCall {
-                        id: format!("call_{}", &uuid::Uuid::new_v4().to_string()[..8]),
-                        call_type: "function".to_string(),
-                        function: ToolCallFunction { name, arguments },
-                    });
-                    offset = start + obj_len;
-                    continue;
-                }
-            }
-        }
-        offset = start + 1;
-    }
-    if calls.is_empty() {
-        None
-    } else {
-        let prose = clean_leading_tool_prose(&text[..first_call_start.unwrap_or(0)]);
-        Some((prose, calls))
-    }
+    let defs = allowed_tools.map(tools_to_defs_unchecked);
+    let (prose, parsed) =
+        cortex::structured::tools::parse_tool_calls(text, defs.as_deref())?;
+    let calls = parsed
+        .into_iter()
+        .map(|c| ToolCall {
+            id: format!("call_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+            call_type: "function".to_string(),
+            function: ToolCallFunction {
+                name: c.name,
+                arguments: c.arguments,
+            },
+        })
+        .collect();
+    Some((prose, calls))
 }
 
 /// Try to parse one or more tool calls from generated text.
 pub(crate) fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
     parse_tool_calls_for(text, None).map(|(_, calls)| calls)
-}
-
-/// Extract a balanced JSON object starting from the first `{`.
-pub(crate) fn extract_json_object(s: &str) -> Option<String> {
-    let start = s.find('{')?;
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escape = false;
-
-    for (i, ch) in s[start..].char_indices() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_string => escape = true,
-            '"' => in_string = !in_string,
-            '{' if !in_string => depth += 1,
-            '}' if !in_string => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(s[start..start + i + 1].to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// Generate tokens with an existing KV cache. Prefills the prompt tokens
@@ -1481,6 +1338,7 @@ pub(crate) fn generate_stateless_gpu(
         inject_deltas,
         should_stop,
         guide,
+        None,
     );
     Ok((tokens, report))
 }
@@ -1507,6 +1365,7 @@ pub(crate) fn generate_stateless_gpu_with_cache(
     inject_deltas: &[Option<wgpu::Buffer>],
     should_stop: &dyn Fn() -> bool,
     mut guide: Option<Guide<Matcher>>,
+    mut tool_session: Option<ToolGrammarSession>,
 ) -> (Vec<u32>, Option<serde_json::Value>, u32) {
     let allow_prefix = inject_deltas.is_empty();
     let n = prompt_tokens.len();
@@ -1542,11 +1401,11 @@ pub(crate) fn generate_stateless_gpu_with_cache(
     let mut sampler = Sampler::new(sampler_config.clone(), seed);
     let embed_dim = engine.embed_dim();
     let has_steers = !steers.is_empty();
-    // Greedy / top-64 GPU LM-head fast paths are incompatible with steers
-    // (steers mutate hidden BEFORE the projection) and structured output
-    // (the guide needs full logits to mask disallowed tokens).
-    let greedy_gpu = !has_steers && guide.is_none() && lm_head_greedy_eligible(&sampler_config);
-    let topk_gpu = !has_steers && guide.is_none() && !greedy_gpu && lm_head_topk_eligible(&sampler_config);
+    // Greedy / top-64 GPU LM-head fast paths run whenever neither steers nor
+    // active grammar masking (`response_format` or mid-stream `<tool_call>`
+    // JSON schema constraining) is engaged on the current step.
+    let greedy_eligible = !has_steers && lm_head_greedy_eligible(&sampler_config);
+    let topk_eligible = !has_steers && !greedy_eligible && lm_head_topk_eligible(&sampler_config);
 
     if n - 1 > prefix {
         let mut rest = &prompt_tokens[prefix..n - 1];
@@ -1571,20 +1430,22 @@ pub(crate) fn generate_stateless_gpu_with_cache(
     }
     let prompt_tokens = &prompt_tokens[n - 1..];
 
-    let mut next_token = if has_steers {
+    let prefill_constraining =
+        guide.is_some() || tool_session.as_ref().is_some_and(|s| s.is_constraining());
+    let (mut next_token, force_stop_0) = if has_steers {
         let mut prefill_hidden = engine.forward_full_gpu_with_cache_inject_returning_hidden(
             prompt_tokens, cache, inject_deltas,
         );
         let last_off = (prompt_tokens.len() - 1) * embed_dim;
         let last_slice = &mut prefill_hidden[last_off..last_off + embed_dim];
         apply_steers_inplace(steers, last_slice);
-        let last_logits = engine.cpu().finalize_logits(last_slice, 1);
-        sampler.sample(&last_logits)
-    } else if greedy_gpu {
+        let mut last_logits = engine.cpu().finalize_logits(last_slice, 1);
+        constrained_sample(&mut sampler, &mut guide, &mut tool_session, &mut last_logits, eos)
+    } else if !prefill_constraining && greedy_eligible {
         if let Some(tok) = engine.forward_full_gpu_with_cache_inject_argmax_greedy(
             prompt_tokens, cache, inject_deltas,
         ) {
-            tok
+            (tok, false)
         } else {
             let prefill_hidden = engine.forward_full_gpu_with_cache_inject_returning_hidden(
                 prompt_tokens, cache, inject_deltas,
@@ -1592,24 +1453,24 @@ pub(crate) fn generate_stateless_gpu_with_cache(
             let last_off = (prompt_tokens.len() - 1) * embed_dim;
             let last_slice = &prefill_hidden[last_off..last_off + embed_dim];
             let last_logits = engine.cpu().finalize_logits(last_slice, 1);
-            sampler.sample(&last_logits)
+            (sampler.sample(&last_logits), false)
         }
-    } else if topk_gpu {
+    } else if !prefill_constraining && topk_eligible {
         if let Some(cands) = engine.forward_full_gpu_with_cache_inject_topk(
             prompt_tokens, cache, inject_deltas,
         ) {
-            sampler.sample_top_k_candidates(&cands)
+            (sampler.sample_top_k_candidates(&cands), false)
         } else {
             let mut last_logits = engine.forward_full_gpu_with_cache_inject(
                 prompt_tokens, cache, inject_deltas,
             );
-            guided_sample(&mut sampler, &mut guide, &mut last_logits, eos)
+            constrained_sample(&mut sampler, &mut guide, &mut tool_session, &mut last_logits, eos)
         }
     } else {
         let mut last_logits = engine.forward_full_gpu_with_cache_inject(
             prompt_tokens, cache, inject_deltas,
         );
-        guided_sample(&mut sampler, &mut guide, &mut last_logits, eos)
+        constrained_sample(&mut sampler, &mut guide, &mut tool_session, &mut last_logits, eos)
     };
     if allow_prefix {
         cached_tokens.extend_from_slice(prompt_tokens);
@@ -1620,7 +1481,7 @@ pub(crate) fn generate_stateless_gpu_with_cache(
     };
 
     let mut out: Vec<u32> = Vec::new();
-    if is_stop(next_token, guide.is_some()) {
+    if force_stop_0 || is_stop(next_token, prefill_constraining) {
         if !allow_prefix {
             cache.clear();
             cached_tokens.clear();
@@ -1628,17 +1489,30 @@ pub(crate) fn generate_stateless_gpu_with_cache(
         return (out, guide.as_ref().map(structured_report), prefix as u32);
     }
     out.push(next_token);
+    if !prefill_constraining {
+        if let (Some(ts), Some(tk)) = (tool_session.as_mut(), tokenizer_for_cs) {
+            let decoded = tk.decode(&out);
+            ts.observe_step(
+                next_token,
+                Some(tk.token(next_token)),
+                &decoded,
+                hard_max.saturating_sub(out.len()),
+            );
+        }
+    }
 
     while out.len() < hard_max {
         if out.len() >= effective_max {
-            let keep_going = match tokenizer_for_cs {
-                Some(tk) => {
-                    let decoded = tk.decode(&out);
-                    (decoded.ends_with('\u{FFFD}') && out.len() < utf8_max)
-                        || (has_tools_cs && is_in_tool_critical_section(&decoded, tools_for_cs))
-                }
-                None => false,
-            };
+            let tool_constraining = tool_session.as_ref().is_some_and(|s| s.is_constraining());
+            let keep_going = tool_constraining
+                || match tokenizer_for_cs {
+                    Some(tk) => {
+                        let decoded = tk.decode(&out);
+                        (decoded.ends_with('\u{FFFD}') && out.len() < utf8_max)
+                            || (has_tools_cs && is_in_tool_critical_section(&decoded, tools_for_cs))
+                    }
+                    None => false,
+                };
             if !keep_going {
                 break;
             }
@@ -1652,48 +1526,62 @@ pub(crate) fn generate_stateless_gpu_with_cache(
         }
         test_hook_panic_after(out.len());
         let fed_tok = next_token;
-        next_token = if has_steers {
+        let constraining_now =
+            guide.is_some() || tool_session.as_ref().is_some_and(|s| s.is_constraining());
+        let force_stop;
+        (next_token, force_stop) = if has_steers {
             let mut hidden = engine.forward_full_gpu_with_cache_inject_returning_hidden(
                 &[fed_tok], cache, inject_deltas,
             );
             apply_steers_inplace(steers, &mut hidden);
-            let logits = engine.cpu().finalize_logits(&hidden, 1);
-            sampler.sample(&logits)
-        } else if greedy_gpu {
+            let mut logits = engine.cpu().finalize_logits(&hidden, 1);
+            constrained_sample(&mut sampler, &mut guide, &mut tool_session, &mut logits, eos)
+        } else if !constraining_now && greedy_eligible {
             if let Some(tok) = engine.forward_full_gpu_with_cache_inject_argmax_greedy(
                 &[fed_tok], cache, inject_deltas,
             ) {
-                tok
+                (tok, false)
             } else {
                 let logits = engine.forward_full_gpu_with_cache_inject(
                     &[fed_tok], cache, inject_deltas,
                 );
-                sampler.sample(&logits)
+                (sampler.sample(&logits), false)
             }
-        } else if topk_gpu {
+        } else if !constraining_now && topk_eligible {
             if let Some(cands) = engine.forward_full_gpu_with_cache_inject_topk(
                 &[fed_tok], cache, inject_deltas,
             ) {
-                sampler.sample_top_k_candidates(&cands)
+                (sampler.sample_top_k_candidates(&cands), false)
             } else {
                 let logits = engine.forward_full_gpu_with_cache_inject(
                     &[fed_tok], cache, inject_deltas,
                 );
-                sampler.sample(&logits)
+                (sampler.sample(&logits), false)
             }
         } else {
             let mut logits = engine.forward_full_gpu_with_cache_inject(
                 &[fed_tok], cache, inject_deltas,
             );
-            guided_sample(&mut sampler, &mut guide, &mut logits, eos)
+            constrained_sample(&mut sampler, &mut guide, &mut tool_session, &mut logits, eos)
         };
         if allow_prefix {
             cached_tokens.push(fed_tok);
         }
-        if is_stop(next_token, guide.is_some()) {
+        if force_stop || is_stop(next_token, constraining_now) {
             break;
         }
         out.push(next_token);
+        if !constraining_now {
+            if let (Some(ts), Some(tk)) = (tool_session.as_mut(), tokenizer_for_cs) {
+                let decoded = tk.decode(&out);
+                ts.observe_step(
+                    next_token,
+                    Some(tk.token(next_token)),
+                    &decoded,
+                    hard_max.saturating_sub(out.len()),
+                );
+            }
+        }
     }
     if !allow_prefix {
         cache.clear();
@@ -1819,10 +1707,20 @@ async fn chat_completions_inner(
         req.repetition_penalty,
     )?;
     let stop_sequences = validate_stop_sequences(req.stop.clone())?;
-    validate_tools(req.tools.as_deref())?;
-    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let (tool_defs, tool_choice) =
+        validate_tools_and_choice(req.tools.as_deref(), req.tool_choice.as_ref())?;
+    let tools_offered = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let has_tools = tools_offered && !matches!(tool_choice, ToolChoice::None);
 
     let uses_cache = req.cache_shards.as_ref().is_some_and(|v| !v.is_empty()) || req.cache_id.is_some();
+    if matches!(tool_choice, ToolChoice::Required | ToolChoice::Function(_))
+        && (uses_cache || is_retrieve)
+    {
+        return Err(tools_err(
+            "tool_choice 'required' / function is supported for stateless chat only (no cache_shards / retrieve)"
+                .into(),
+        ));
+    }
     if uses_cache && !state.cache_enabled {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1877,10 +1775,12 @@ async fn chat_completions_inner(
         (Some(_), Some(rf)) => with_structured_instruction(&req.messages, &structured_instruction(rf)),
         _ => req.messages.clone(),
     };
+    let effective_tools_for_prompt = if has_tools { req.tools.as_deref() } else { None };
     let prompt_tokens = tokio::task::block_in_place(|| {
-        apply_chat_template_with_options(
+        apply_chat_template_full(
             &messages,
-            req.tools.as_deref(),
+            effective_tools_for_prompt,
+            &tool_choice,
             req.continue_final_message,
             &state.tokenizer,
         )
@@ -3015,9 +2915,13 @@ async fn chat_completions_inner(
         // the GPU permit, so this future is droppable — a disconnect trips
         // `cancel` and the loop stops at its next step, releasing the
         // permit only then.
+        let room = state.max_seq_len.saturating_sub(prompt_tokens.len());
+        let tool_budget = max_tokens.saturating_add(critical_section_tokens).min(room);
+        let tool_session = build_tool_grammar_session(&state, &tool_defs, &tool_choice, tool_budget)?;
+        let active_tools = if has_tools { req.tools.clone() } else { None };
         let (st, sid, prompt, steers, injects, req_tools, permit, stop) = (
             state.clone(), session_id, prompt_tokens.clone(), active_steers, inject_deltas,
-            req.tools.clone(), gpu_permit, stop_when(cancel.flag(), deadline),
+            active_tools, gpu_permit, stop_when(cancel.flag(), deadline),
         );
         let (generated, _report, reused) = run_generation(move || {
             let _permit = permit;
@@ -3029,7 +2933,7 @@ async fn chat_completions_inner(
                 st.tokenizer.stop_token_ids(),
                 max_tokens, critical_section_tokens,
                 Some(&st.tokenizer), req_tools.as_deref(),
-                st.max_seq_len, &steers, &injects, &stop, None,
+                st.max_seq_len, &steers, &injects, &stop, None, tool_session,
             ))
         })
         .await?
@@ -3047,12 +2951,13 @@ async fn chat_completions_inner(
         // is equivalent semantically to the prior CPU path (greedy/temp=0
         // matches; sampling differs only in float-order accumulation).
         // Review #24: same droppable-task shape as the shim path above.
+        let active_tools = if has_tools { req.tools.clone() } else { None };
         let (st, sid, prompt, req_tools, permit, stop) = (
-            state.clone(), session_id, prompt_tokens.clone(), req.tools.clone(),
+            state.clone(), session_id, prompt_tokens.clone(), active_tools,
             gpu_permit, stop_when(cancel.flag(), deadline),
         );
-        // Structured output: plan the guide's close against the tokens this
-        // generation can really produce (`max_tokens + critical_section_tokens`,
+        // Structured output / tool grammar: plan the guide's close against the
+        // tokens this generation can really produce (`max_tokens + critical_section_tokens`,
         // or the context left).
         let room = state.max_seq_len.saturating_sub(prompt_tokens.len());
         let guide_budget = max_tokens.saturating_add(critical_section_tokens).min(room);
@@ -3060,6 +2965,7 @@ async fn chat_completions_inner(
             effective_max_tokens = guide_budget;
         }
         let guide = structured.as_ref().map(|n| structured_guide(&state, n, guide_budget)).transpose()?;
+        let tool_session = build_tool_grammar_session(&state, &tool_defs, &tool_choice, guide_budget)?;
         let (generated, report, reused) = run_generation(move || {
             let _permit = permit;
             let mut kv = st.checkout_stateless_kv_for(sid.as_deref(), &prompt, true)?;
@@ -3069,7 +2975,7 @@ async fn chat_completions_inner(
                 st.tokenizer.stop_token_ids(),
                 max_tokens, critical_section_tokens,
                 Some(&st.tokenizer), req_tools.as_deref(),
-                st.max_seq_len, &[], &[], &stop, guide,
+                st.max_seq_len, &[], &[], &stop, guide, tool_session,
             ))
         })
         .await?
@@ -3291,8 +3197,12 @@ pub(crate) async fn chat_completions_stream(
     let hard_max = max_tokens.saturating_add(cs_slack).min(room);
     let utf8_max = max_tokens.saturating_add(cs_slack.min(3)).min(room);
     let mut guide = structured.as_ref().map(|n| structured_guide(&state, n, budget)).transpose()?;
-    let req_tools = req.tools.clone();
-    let has_tools = req_tools.as_ref().is_some_and(|t| !t.is_empty());
+    let (stream_tool_defs, stream_tool_choice) =
+        validate_tools_and_choice(req.tools.as_deref(), req.tool_choice.as_ref())?;
+    let mut tool_session =
+        build_tool_grammar_session(&state, &stream_tool_defs, &stream_tool_choice, hard_max)?;
+    let has_tools = !stream_tool_defs.is_empty() && !matches!(stream_tool_choice, ToolChoice::None);
+    let req_tools = if has_tools { req.tools.clone() } else { None };
     let keepalive_interval = std::time::Duration::from_secs(
         std::env::var("CORTEX_STREAM_KEEPALIVE_SECS")
             .ok()
@@ -3307,10 +3217,10 @@ pub(crate) async fn chat_completions_stream(
         let mut sampler = Sampler::new(sampler_config.clone(), seed);
         let embed_dim = state_for_gen.engine.embed_dim();
         let has_steers = !steers_for_gen.is_empty();
-        // Greedy / top-64 GPU LM-head fast paths are incompatible with steers
-        // and structured output.
-        let greedy_gpu = !has_steers && guide.is_none() && lm_head_greedy_eligible(&sampler_config);
-        let topk_gpu = !has_steers && guide.is_none() && !greedy_gpu && lm_head_topk_eligible(&sampler_config);
+        // Greedy / top-64 GPU LM-head fast paths run whenever neither steers nor
+        // active grammar masking is engaged on the current step.
+        let greedy_eligible = !has_steers && lm_head_greedy_eligible(&sampler_config);
+        let topk_eligible = !has_steers && !greedy_eligible && lm_head_topk_eligible(&sampler_config);
 
         // Send a message to the SSE channel with bounded backpressure AND
         // `timeout_ms` enforcement so a stalled TCP reader can never hold
@@ -3406,20 +3316,22 @@ pub(crate) async fn chat_completions_stream(
         //  - no steers, no inject: existing direct-projection fast path.
         //  - no steers, has inject: inject-aware forward returns logits
         //    directly (one projection inside), sample.
-        let mut next_token = if has_steers {
+        let prefill_constraining =
+            guide.is_some() || tool_session.as_ref().is_some_and(|s| s.is_constraining());
+        let (mut next_token, force_stop_0) = if has_steers {
             let mut hidden = state_for_gen.engine.forward_full_gpu_with_cache_inject_returning_hidden(
                 &prompt_tokens, &mut cache, &inject_for_gen,
             );
             let last_off = (prompt_tokens.len() - 1) * embed_dim;
             let last_slice = &mut hidden[last_off..last_off + embed_dim];
             apply_steers_inplace(&steers_for_gen, last_slice);
-            let logits = state_for_gen.engine.cpu().finalize_logits(last_slice, 1);
-            sampler.sample(&logits)
-        } else if greedy_gpu {
+            let mut logits = state_for_gen.engine.cpu().finalize_logits(last_slice, 1);
+            constrained_sample(&mut sampler, &mut guide, &mut tool_session, &mut logits, eos)
+        } else if !prefill_constraining && greedy_eligible {
             if let Some(tok) = state_for_gen.engine.forward_full_gpu_with_cache_inject_argmax_greedy(
                 &prompt_tokens, &mut cache, &inject_for_gen,
             ) {
-                tok
+                (tok, false)
             } else {
                 let prefill_hidden = state_for_gen.engine.forward_full_gpu_with_cache_inject_returning_hidden(
                     &prompt_tokens, &mut cache, &inject_for_gen,
@@ -3427,18 +3339,18 @@ pub(crate) async fn chat_completions_stream(
                 let last_off = (prompt_tokens.len() - 1) * embed_dim;
                 let last_slice = &prefill_hidden[last_off..last_off + embed_dim];
                 let last_logits = state_for_gen.engine.cpu().finalize_logits(last_slice, 1);
-                sampler.sample(&last_logits)
+                (sampler.sample(&last_logits), false)
             }
-        } else if topk_gpu {
+        } else if !prefill_constraining && topk_eligible {
             if let Some(cands) = state_for_gen.engine.forward_full_gpu_with_cache_inject_topk(
                 &prompt_tokens, &mut cache, &inject_for_gen,
             ) {
-                sampler.sample_top_k_candidates(&cands)
+                (sampler.sample_top_k_candidates(&cands), false)
             } else {
                 let mut last_logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
                     prompt_tokens, &mut cache, &inject_for_gen,
                 );
-                guided_sample(&mut sampler, &mut guide, &mut last_logits, eos)
+                constrained_sample(&mut sampler, &mut guide, &mut tool_session, &mut last_logits, eos)
             }
         } else {
             // `prompt_tokens` is the final 1 token after chunked advance_only
@@ -3447,7 +3359,7 @@ pub(crate) async fn chat_completions_stream(
             let mut last_logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
                 prompt_tokens, &mut cache, &inject_for_gen,
             );
-            guided_sample(&mut sampler, &mut guide, &mut last_logits, eos)
+            constrained_sample(&mut sampler, &mut guide, &mut tool_session, &mut last_logits, eos)
         };
         if allow_prefix {
             cache.record_fed(prompt_tokens);
@@ -3528,8 +3440,19 @@ pub(crate) async fn chat_completions_stream(
         };
 
         let effective_max = budget;
-        if effective_max > 0 && !is_stop(next_token, guide.is_some()) {
+        if effective_max > 0 && !force_stop_0 && !is_stop(next_token, prefill_constraining) {
             generated.push(next_token);
+            if !prefill_constraining {
+                if let Some(ts) = tool_session.as_mut() {
+                    let decoded = state_for_gen.tokenizer.decode(&generated);
+                    ts.observe_step(
+                        next_token,
+                        Some(state_for_gen.tokenizer.token(next_token)),
+                        &decoded,
+                        hard_max.saturating_sub(generated.len()),
+                    );
+                }
+            }
             // Record TTFT now: the first sampled token is about to land in
             // the stream channel. Even if the receiver hasn't read yet,
             // this is the GPU-side definition of "first token ready".
@@ -3549,9 +3472,13 @@ pub(crate) async fn chat_completions_stream(
             if !hit_stop_seq {
                 while generated.len() < hard_max {
                     if generated.len() >= effective_max {
-                        let decoded = state_for_gen.tokenizer.decode(&generated);
-                        let in_cs = (decoded.ends_with('\u{FFFD}') && generated.len() < utf8_max)
-                            || (has_tools && is_in_tool_critical_section(&decoded, req_tools.as_deref()));
+                        let tool_constraining =
+                            tool_session.as_ref().is_some_and(|s| s.is_constraining());
+                        let in_cs = tool_constraining || {
+                            let decoded = state_for_gen.tokenizer.decode(&generated);
+                            (decoded.ends_with('\u{FFFD}') && generated.len() < utf8_max)
+                                || (has_tools && is_in_tool_critical_section(&decoded, req_tools.as_deref()))
+                        };
                         if !in_cs {
                             break;
                         }
@@ -3571,48 +3498,62 @@ pub(crate) async fn chat_completions_stream(
                     }
                     test_hook_panic_after(generated.len());
                     let fed_tok = next_token;
-                    next_token = if has_steers {
+                    let constraining_now =
+                        guide.is_some() || tool_session.as_ref().is_some_and(|s| s.is_constraining());
+                    let force_stop;
+                    (next_token, force_stop) = if has_steers {
                         let mut hidden = state_for_gen.engine.forward_full_gpu_with_cache_inject_returning_hidden(
                             &[fed_tok], &mut cache, &inject_for_gen,
                         );
                         apply_steers_inplace(&steers_for_gen, &mut hidden);
-                        let logits = state_for_gen.engine.cpu().finalize_logits(&hidden, 1);
-                        sampler.sample(&logits)
-                    } else if greedy_gpu {
+                        let mut logits = state_for_gen.engine.cpu().finalize_logits(&hidden, 1);
+                        constrained_sample(&mut sampler, &mut guide, &mut tool_session, &mut logits, eos)
+                    } else if !constraining_now && greedy_eligible {
                         if let Some(tok) = state_for_gen.engine.forward_full_gpu_with_cache_inject_argmax_greedy(
                             &[fed_tok], &mut cache, &inject_for_gen,
                         ) {
-                            tok
+                            (tok, false)
                         } else {
                             let logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
                                 &[fed_tok], &mut cache, &inject_for_gen,
                             );
-                            sampler.sample(&logits)
+                            (sampler.sample(&logits), false)
                         }
-                    } else if topk_gpu {
+                    } else if !constraining_now && topk_eligible {
                         if let Some(cands) = state_for_gen.engine.forward_full_gpu_with_cache_inject_topk(
                             &[fed_tok], &mut cache, &inject_for_gen,
                         ) {
-                            sampler.sample_top_k_candidates(&cands)
+                            (sampler.sample_top_k_candidates(&cands), false)
                         } else {
                             let logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
                                 &[fed_tok], &mut cache, &inject_for_gen,
                             );
-                            sampler.sample(&logits)
+                            (sampler.sample(&logits), false)
                         }
                     } else {
                         let mut logits = state_for_gen.engine.forward_full_gpu_with_cache_inject(
                             &[fed_tok], &mut cache, &inject_for_gen,
                         );
-                        guided_sample(&mut sampler, &mut guide, &mut logits, eos)
+                        constrained_sample(&mut sampler, &mut guide, &mut tool_session, &mut logits, eos)
                     };
                     if allow_prefix {
                         cache.record_fed(&[fed_tok]);
                     }
-                    if is_stop(next_token, guide.is_some()) {
+                    if force_stop || is_stop(next_token, constraining_now) {
                         break;
                     }
                     generated.push(next_token);
+                    if !constraining_now {
+                        if let Some(ts) = tool_session.as_mut() {
+                            let decoded = state_for_gen.tokenizer.decode(&generated);
+                            ts.observe_step(
+                                next_token,
+                                Some(state_for_gen.tokenizer.token(next_token)),
+                                &decoded,
+                                hard_max.saturating_sub(generated.len()),
+                            );
+                        }
+                    }
                     match push_delta(&generated, &mut emitted_text, &tx, false) {
                         Ok(true) => {
                             hit_stop_seq = true;
@@ -4633,6 +4574,33 @@ mod tests {
         let (code, body) = validate_tools(Some(&[bad_tool])).unwrap_err();
         assert_eq!(code, StatusCode::BAD_REQUEST);
         assert_eq!(body.0["error"]["type"], "invalid_tools");
+
+        // tool_choice validation: auto, none, required, and named function.
+        let ok_tool: Tool = serde_json::from_value(serde_json::json!({
+            "type": "function",
+            "function": { "name": "ping" }
+        }))
+        .unwrap();
+        let (_, c_auto) = validate_tools_and_choice(Some(std::slice::from_ref(&ok_tool)), None).unwrap();
+        assert_eq!(c_auto, ToolChoice::Auto);
+        let (_, c_none) = validate_tools_and_choice(
+            Some(std::slice::from_ref(&ok_tool)),
+            Some(&serde_json::json!("none")),
+        )
+        .unwrap();
+        assert_eq!(c_none, ToolChoice::None);
+        let (_, c_fn) = validate_tools_and_choice(
+            Some(std::slice::from_ref(&ok_tool)),
+            Some(&serde_json::json!({"type": "function", "function": {"name": "ping"}})),
+        )
+        .unwrap();
+        assert_eq!(c_fn, ToolChoice::Function("ping".into()));
+        assert!(validate_tools_and_choice(None, Some(&serde_json::json!("required"))).is_err());
+        assert!(validate_tools_and_choice(
+            Some(&[ok_tool]),
+            Some(&serde_json::json!({"type": "function", "function": {"name": "missing"}})),
+        )
+        .is_err());
 
         // Non-streaming Usage carries prompt_tokens_details.cached_tokens,
         // matching the terminal SSE stream usage object.

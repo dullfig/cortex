@@ -147,6 +147,10 @@ pub struct ChatRequest {
     pub(crate) timeout_ms: Option<u64>,
     #[serde(default)]
     pub(crate) tools: Option<Vec<Tool>>,
+    /// Optional OpenAI `tool_choice` (`"auto"`, `"none"`, `"required"`, or
+    /// `{"type": "function", "function": {"name": "..."}}`).
+    #[serde(default)]
+    pub(crate) tool_choice: Option<serde_json::Value>,
     /// Ordered list of cache shard names to compose for this request.
     /// Cortex looks up each shard in the pool, composes them in the given
     /// order (with correct RoPE positions via sequential token replay),
